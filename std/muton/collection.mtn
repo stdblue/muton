@@ -1,0 +1,80 @@
+// muton standard collection & dictionary contracts and library (`import muton.collection;`)
+//
+// In muton, every object / namespace is inherently a hierarchical Dictionary.
+// Runtime primitives (`:keys`, `:delete`, `:count`, `:len`, `:push`, `obj[key]`)
+// stay minimal inside `mutonse`, while collection operations live here as
+// `contract` + generic `func<T : Contract>` definitions.
+
+public contract Collection {
+    func count;
+}
+
+public contract Dictionary {
+    func keys;
+    func delete(key);
+}
+
+public func size<T : Collection> {
+    out << T:count;
+}
+
+public func is_empty<T : Collection> {
+    out << (T:count == 0);
+}
+
+public func has<T : Dictionary>(key) {
+    var found = false;
+    foreach (var k in T:keys) {
+        if (k == key) {
+            found = true;
+            break;
+        }
+    }
+    out << found;
+}
+
+public func get<T : Dictionary>(key) {
+    out << T[key];
+}
+
+public func get_or<T : Dictionary>(key, fallback) {
+    var found = false;
+    foreach (var k in T:keys) {
+        if (k == key) {
+            found = true;
+            break;
+        }
+    }
+    if (found) {
+        out << T[key];
+    } else {
+        out << fallback;
+    }
+}
+
+public func set<T : Dictionary>(key, value) {
+    T[key] = value;
+    out << value;
+}
+
+public func remove<T : Dictionary>(key) {
+    out << T:delete(key);
+}
+
+public func values<T : Dictionary> {
+    var result = [];
+    foreach (var k in T:keys) {
+        result:push(T[k]);
+    }
+    out << result;
+}
+
+public func clear<T : Dictionary> {
+    var removed = 0;
+    foreach (var k in T:keys) {
+        if (T:delete(k)) {
+            removed = removed + 1;
+        }
+    }
+    out << removed;
+}

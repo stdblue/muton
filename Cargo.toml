@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/muton-lang",
+    "crates/muton-str",
+    "crates/muton-math",
+    "crates/mutonse",
+    "crates/muton-cli",
+    "crates/muton-plugin-curl",
+    "crates/muton-plugin-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "muton : The Multi-Threaded Object Notation"

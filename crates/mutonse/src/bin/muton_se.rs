@@ -1,0 +1,266 @@
+//! `muton_se` — muton script execution environment & gRPC object server.
+//!
+//! Execution modes:
+//! - One-shot script execution (default):
+//!     `muton_se <file.mtn>` (shorthand for `muton_se --load <file.mtn>`)
+//! - Permanent server mode:
+//!     `muton_se --permanent [--config <file>] [--listen <host:port>]`
+//! - Boot script + server mode:
+//!     `muton_se --permanent --load <file.mtn>` (or `muton_se --permanent <file.mtn>`)
+//!   Executes the script(s), then serves over gRPC until Ctrl+C (gracefully saving state).
+
+use std::env;
+use std::process;
+use std::sync::Arc;
+
+use mutonse::config::RuntimeConfig;
+use mutonse::jit::ExecutionMode;
+use mutonse::{Engine, ENGINE_VERSION};
+
+fn print_usage() {
+    eprintln!("muton_se v{ENGINE_VERSION} — muton script execution environment");
+    eprintln!("Usage:");
+    eprintln!("  muton_se [options] [<file.mtn>...]");
+    eprintln!("  muton_se --permanent [options] [--load <file.mtn>]");
+    eprintln!();
+    eprintln!("Options:");
+    eprintln!("  --load <file.mtn>      Execute a script file (positional <file> is shorthand for --load; repeatable)");
+    eprintln!("  --permanent            Stay running in gRPC server mode until Ctrl+C (saves state on exit)");
+    eprintln!("  --config <file>        Load runtime configuration file (key = value)");
+    eprintln!("  --engine-id <id>       Set explicit mutonse engine ID");
+    eprintln!("  --listen <endpoint>    gRPC bind endpoint for --permanent mode (default: pipe://muton_se_<id>)");
+    eprintln!("                         Supports pipe://<name>, \\\\.\\pipe\\<name>, unix://<path>, or <host:port>");
+    eprintln!("  --mode <interp|jit>    Execution mode (default: interpreter)");
+    eprintln!("  --jit                  Shorthand for --mode jit");
+    eprintln!("  --state <file>         Root state snapshot file (default: .mutonse_state.bin)");
+    eprintln!("  --no-state             Disable startup state restore and shutdown auto-save");
+    eprintln!("  --search-path <dir>    Add a module search directory (repeatable)");
+    eprintln!("  --peer <url|id>        Connect to a peer muton_se in --permanent mode (repeatable)");
+    eprintln!("  -h, --help             Show this help message");
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    // First pass: check for --help or --config so CLI flags can override config file values.
+    let mut config_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            "--config" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("error: missing path after '--config'");
+                    process::exit(1);
+                };
+                config_path = Some(path.clone());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut cfg = match config_path {
+        Some(ref path) => match RuntimeConfig::from_file(path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        },
+        None => RuntimeConfig::default(),
+    };
+
+    // Second pass: apply CLI overrides & positional script files (shorthand for `--load`).
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+            }
+            "--permanent" => {
+                cfg.permanent = true;
+            }
+            "--load" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing script path after '--load'");
+                    process::exit(1);
+                };
+                cfg.load_scripts.push(v.clone());
+            }
+            "--engine-id" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing value after '--engine-id'");
+                    process::exit(1);
+                };
+                cfg.engine_id = Some(v.clone());
+            }
+            "--listen" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing value after '--listen'");
+                    process::exit(1);
+                };
+                cfg.listen = Some(v.clone());
+            }
+            "--jit" => cfg.mode = ExecutionMode::LlvmJit,
+            "--mode" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing value after '--mode'");
+                    process::exit(1);
+                };
+                match v.to_ascii_lowercase().as_str() {
+                    "interpreter" | "interp" => cfg.mode = ExecutionMode::Interpreter,
+                    "jit" | "llvm" | "llvm-jit" => cfg.mode = ExecutionMode::LlvmJit,
+                    other => {
+                        eprintln!("error: unknown mode '{other}' (expected 'interpreter' or 'jit')");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--state" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing path after '--state'");
+                    process::exit(1);
+                };
+                cfg.state_file = Some(v.clone());
+            }
+            "--no-state" => cfg.state_file = None,
+            "--search-path" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing directory after '--search-path'");
+                    process::exit(1);
+                };
+                cfg.search_paths.push(v.clone());
+            }
+            "--peer" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing peer endpoint after '--peer'");
+                    process::exit(1);
+                };
+                cfg.peers.push(v.clone());
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option '{other}'");
+                print_usage();
+                process::exit(1);
+            }
+            positional_file => {
+                // Default positional file argument is shorthand for `--load <file>`.
+                cfg.load_scripts.push(positional_file.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    if !cfg.permanent && cfg.load_scripts.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+
+    let engine = Arc::new(match cfg.engine_id {
+        Some(ref id) => Engine::with_mode(id.clone(), cfg.mode),
+        None => Engine::spawn_with_mode(cfg.mode),
+    });
+
+    for dir in &cfg.search_paths {
+        engine.add_search_path(dir);
+    }
+
+    if let Some(ref sf) = cfg.state_file {
+        match engine.enable_state_file(sf) {
+            Ok(n) if n > 0 && cfg.permanent => {
+                println!("muton_se: restored {n} root object(s) from {sf}");
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("warning: failed to restore state from '{sf}': {err}"),
+        }
+    }
+
+    // Execute any `--load` (or positional) script files first.
+    for script in &cfg.load_scripts {
+        match engine.run_file(script) {
+            Ok(out) => {
+                if !out.stdout.is_empty() {
+                    print!("{}", out.stdout);
+                }
+                if !out.stderr.is_empty() {
+                    eprint!("{}", out.stderr);
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                process::exit(1);
+            }
+        }
+    }
+
+    // One-shot mode: exit cleanly after executing script(s) (state auto-saves on Drop / explicit save).
+    if !cfg.permanent {
+        if let Some(ref sf) = cfg.state_file {
+            if let Err(err) = engine.save_state(sf) {
+                eprintln!("warning: failed to save state to '{sf}': {err}");
+            }
+        }
+        return;
+    }
+
+    // Permanent server mode: expose over gRPC (default: `pipe://muton_se_<id>`) and wait for Ctrl+C.
+    let listen_target = cfg
+        .listen
+        .clone()
+        .unwrap_or_else(|| mutonse::mesh::default_pipe_endpoint(&engine.id));
+
+    let (bound_endpoint, _server_handle) = match engine.serve_grpc_endpoint(&listen_target).await {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: failed to start muton_se gRPC server: {err}");
+            process::exit(1);
+        }
+    };
+
+    for peer in &cfg.peers {
+        match engine.connect_peer(peer).await {
+            Ok(info) => println!(
+                "muton_se: connected to peer mutonse.{} ({})",
+                info.engine_id, info.endpoint
+            ),
+            Err(err) => eprintln!("warning: failed to connect to peer '{peer}': {err}"),
+        }
+    }
+
+    println!(
+        "muton_se v{ENGINE_VERSION} listening on {bound_endpoint} (id: {}, mode: {:?})",
+        engine.id,
+        engine.mode()
+    );
+    if mutonse::mesh::is_pipe_endpoint(&bound_endpoint) {
+        println!("Attach with: muton_cli attach {}", engine.id);
+    } else {
+        println!("Attach with: muton_cli attach {bound_endpoint}");
+    }
+    println!("Press Ctrl+C to stop.");
+
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        eprintln!("warning: failed to listen for Ctrl+C: {err}");
+    }
+
+    println!("\nmuton_se: shutting down...");
+    if let Some(ref sf) = cfg.state_file {
+        match engine.save_state(sf) {
+            Ok(n) => println!("muton_se: saved {n} root object(s) to {sf}"),
+            Err(err) => eprintln!("warning: failed to save state to '{sf}': {err}"),
+        }
+    }
+}

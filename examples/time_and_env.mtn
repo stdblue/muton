@@ -1,0 +1,21 @@
+// muton v0.1.0 Example: UTC Calendar/Time arithmetic + muton.env as Dictionary
+import muton.collection;
+import muton.time;
+import muton.env;
+
+// Leap-year date arithmetic via pipeline
+var next_day = "2024-02-28T12:30:00Z"
+    >> muton.time:parse_iso
+    >> muton.time:add_days(1);
+
+stdout << "Leap day: " << (next_day >> muton.time:iso)
+       << " (" << (next_day >> muton.time:weekday_name) << ")" << endl;
+
+// `muton.env` behaves as a read-only Dictionary boundary
+stdout << "OS=" << muton.env:os
+       << ", ARCH=" << muton.env:arch
+       << ", has(PATH)=" << muton.env:has("PATH") << endl;
+
+var api_key = muton.env["__MUTON_DEMO_API_KEY__"]
+    >> recover (err) { out << "dev_fallback_key"; };
+stdout << "API Key: " << api_key << endl;

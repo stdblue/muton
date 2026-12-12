@@ -1,0 +1,319 @@
+pub mod ast;
+pub mod header;
+pub mod ir;
+pub mod lexer;
+pub mod parser;
+pub mod token;
+pub mod uml;
+
+use std::fmt;
+
+use ast::Program;
+use lexer::{LexError, Lexer};
+use parser::{ParseError, Parser};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileError {
+    Lex(LexError),
+    Parse(ParseError),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CompileError::Lex(e) => write!(f, "{e}"),
+            CompileError::Parse(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+impl From<LexError> for CompileError {
+    fn from(e: LexError) -> Self {
+        CompileError::Lex(e)
+    }
+}
+
+impl From<ParseError> for CompileError {
+    fn from(e: ParseError) -> Self {
+        CompileError::Parse(e)
+    }
+}
+
+pub fn parse(source: &str) -> Result<Program, CompileError> {
+    let tokens = Lexer::new(source).tokenize()?;
+    let mut parser = Parser::new(tokens);
+    Ok(parser.parse_program()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::*;
+    use crate::token::TokenKind;
+
+    #[test]
+    fn lex_numeric_literals_with_underscores() {
+        let tokens = Lexer::new("0 12321 12_321 1_2345 037 0_3 051_272 0x5b 0X5B 0x_3 0x_FF_8B")
+            .tokenize()
+            .unwrap();
+        let ints: Vec<i64> = tokens
+            .into_iter()
+            .filter_map(|t| match t.kind {
+                TokenKind::Int(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ints,
+            vec![
+                0,
+                12321,
+                12321,
+                12345,
+                0o37,
+                0o3,
+                0o51272,
+                0x5b,
+                0x5B,
+                0x3,
+                0xFF8B
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_invalid_numeric_literals() {
+        assert!(Lexer::new("0x").tokenize().is_err());
+        assert!(Lexer::new("0x_").tokenize().is_err());
+        assert!(Lexer::new("0_").tokenize().is_err());
+        assert!(Lexer::new("08").tokenize().is_err());
+    }
+
+    #[test]
+    fn parse_hello_world() {
+        let src = r#"
+/** Sample script Hello world
+ *
+ */
+
+import muton.io.console;
+
+stdout << "Hello, World!" << endl;
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 2);
+        assert!(matches!(
+            &prog.items[0],
+            Item::Import { path, .. } if path == &["muton", "io", "console"]
+        ));
+    }
+
+    #[test]
+    fn parse_echo_example() {
+        let src = r#"
+import muton.stdio;
+loop { stdout << stdin; }
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 2);
+        assert!(matches!(&prog.items[1], Item::Stmt(Stmt::Loop { .. })));
+    }
+
+    #[test]
+    fn parse_module_and_var_with_optional_type() {
+        let src = r#"
+public module my.programs.memory.space
+{
+    var count : integer = 0;
+    public var ratio = 1.25e-2;
+}
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 1);
+        match &prog.items[0] {
+            Item::Module {
+                visibility,
+                path,
+                items,
+                ..
+            } => {
+                assert_eq!(*visibility, Visibility::Public);
+                assert_eq!(path, &["my", "programs", "memory", "space"]);
+                assert_eq!(items.len(), 2);
+            }
+            other => panic!("expected Module, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_loop_and_modifiers() {
+        let src = r#"
+strict loop {
+    define var i = 0;
+    condition i < 10;
+    i += 1;
+}
+unwarded while (i < 10) {
+    i = (integer)i + 1;
+}
+/-- dash comment --/
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 2);
+        assert!(matches!(
+            &prog.items[0],
+            Item::Stmt(Stmt::Loop {
+                modifiers: BlockModifiers {
+                    strict: true,
+                    unwarded: false
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            &prog.items[1],
+            Item::Stmt(Stmt::While {
+                modifiers: BlockModifiers {
+                    strict: false,
+                    unwarded: true
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_control_flow_and_operators() {
+        let src = r#"
+if (a == 1) {
+    x = ~y;
+} else if (a == 2) {
+    x = !z;
+} else {
+    x++;
+}
+switch (a) {
+    case 1 { y = 10; }
+    default { y = 0; }
+}
+foreach (var item in items) {
+    stdout << item;
+}
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 3);
+    }
+
+    #[test]
+    fn ir_desugars_while_and_builds_promise_dag() {
+        let src = r#"
+var i = 0;
+i = i + 5;
+
+while (i < 10) {
+    i = i + 1;
+}
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s0");
+        assert_eq!(ir.blocks.len(), 2);
+
+        let b0 = &ir.blocks[0];
+        assert_eq!(b0.init_vars.len(), 1);
+        assert_eq!(b0.init_vars[0].path, "mutonse.eng0.s0.i");
+        assert_eq!(b0.init_vars[0].inferred_type, ir::InferredType::Integer);
+        assert_eq!(b0.outputs, vec!["mutonse.eng0.s0.i"]);
+        assert!(b0.depends_on.is_empty());
+
+        let b1 = &ir.blocks[1];
+        assert!(b1.is_loop);
+        assert!(b1.before_loop_condition.is_some());
+        assert!(b1.after_loop_condition.is_some());
+        assert_eq!(b1.inputs, vec!["mutonse.eng0.s0.i"]);
+        assert_eq!(b1.outputs, vec!["mutonse.eng0.s0.i"]);
+        assert_eq!(b1.depends_on, vec![0]);
+    }
+
+    #[test]
+    fn ir_parallel_independent_blocks_and_warding() {
+        let src = r#"
+strict {
+    my.space.a = 1;
+}
+unwarded {
+    other.space.b = 2;
+}
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s1");
+        assert_eq!(ir.blocks.len(), 2);
+        // Independent blocks have no Promise dependency -> run in parallel!
+        assert!(ir.blocks[0].depends_on.is_empty());
+        assert!(ir.blocks[1].depends_on.is_empty());
+        // Block 0 uses warding (parent boundary `my.space`) with strict lock
+        assert_eq!(ir.blocks[0].lock_targets[0].target_path, "my.space");
+        assert!(ir.blocks[0].lock_targets[0].warding);
+        assert_eq!(ir.blocks[0].lock_targets[0].mode, ir::LockMode::Strict);
+        // Block 1 is unwarded -> individual variable lock `other.space.b`
+        assert_eq!(ir.blocks[1].lock_targets[0].target_path, "other.space.b");
+        assert!(!ir.blocks[1].lock_targets[0].warding);
+        assert_eq!(ir.blocks[1].lock_targets[0].mode, ir::LockMode::Write);
+    }
+
+    #[test]
+    fn ward_vs_object_lock_granularity() {
+        let src = r#"
+ward Guarded { var a = 0; }
+object OpenPool { var b = 0; }
+{ Guarded.a = 1; }
+{ OpenPool.b = 2; }
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s2");
+        assert_eq!(ir.blocks.len(), 2);
+        // `ward` -> boundary lock on `Guarded`
+        assert_eq!(ir.blocks[0].lock_targets[0].target_path, "Guarded");
+        assert!(ir.blocks[0].lock_targets[0].warding);
+        // `object` -> per-variable lock on `OpenPool.b`
+        assert_eq!(ir.blocks[1].lock_targets[0].target_path, "OpenPool.b");
+        assert!(!ir.blocks[1].lock_targets[0].warding);
+    }
+
+    #[test]
+    fn uml_generation_all_kinds_and_formats() {
+        let src = r#"
+import muton.io.console;
+public module my.space {
+    var count = 0;
+}
+var i = 0;
+while (i < 10) {
+    i = i + 1;
+}
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "demo");
+
+        let obj_m = uml::generate_uml(&ir, uml::UmlKind::Object, uml::UmlFormat::Mermaid);
+        assert!(obj_m.contains("classDiagram"));
+        assert!(obj_m.contains("my.space"));
+        assert!(obj_m.contains("muton.io.console"));
+
+        let obj_p = uml::generate_uml(&ir, uml::UmlKind::Object, uml::UmlFormat::PlantUml);
+        assert!(obj_p.contains("@startuml"));
+        assert!(obj_p.contains("my.space"));
+
+        let seq_m = uml::generate_uml(&ir, uml::UmlKind::Sequence, uml::UmlFormat::Mermaid);
+        assert!(seq_m.contains("sequenceDiagram"));
+        assert!(seq_m.contains("[out] attach"));
+
+        let dag_m = uml::generate_uml(&ir, uml::UmlKind::Dag, uml::UmlFormat::Mermaid);
+        assert!(dag_m.contains("flowchart TD"));
+        assert!(dag_m.contains("B0 -->|Promise| B1"));
+
+        let dag_p = uml::generate_uml(&ir, uml::UmlKind::Dag, uml::UmlFormat::PlantUml);
+        assert!(dag_p.contains("B0 --> B1 : Promise"));
+    }
+}

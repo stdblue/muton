@@ -1,0 +1,15 @@
+[package]
+name = "muton-plugin-curl"
+version.workspace = true
+edition.workspace = true
+description = "Reference gRPC curl plugin for mutonse"
+
+[[bin]]
+name = "muton-plugin-curl"
+path = "src/main.rs"
+
+[dependencies]
+mutonse = { path = "../mutonse" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.12"

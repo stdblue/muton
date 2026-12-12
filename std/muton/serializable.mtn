@@ -1,0 +1,30 @@
+// muton standard serialization contract and library (`import muton.serializable;`)
+//
+// Every object / namespace provides default `:serialize` and `:restore` primitives,
+// so any object satisfies `Serializable` out of the box—and individual objects may
+// override `func serialize` / `func restore(data)` via module-scoped resolution.
+
+public contract Serializable {
+    func serialize;
+    func restore(data);
+}
+
+public func to_text<T : Serializable> {
+    out << T:serialize;
+}
+
+public func to_binary<T : Serializable> {
+    out << T:serialize("binary");
+}
+
+public func save_text<T : Serializable>(path) {
+    out << T:serialize("text", path);
+}
+
+public func save_binary<T : Serializable>(path) {
+    out << T:serialize("binary", path);
+}
+
+public func load<T : Serializable>(path_or_data) {
+    out << T:restore(path_or_data);
+}

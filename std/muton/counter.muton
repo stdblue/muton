@@ -1,0 +1,23 @@
+/** muton standard library: muton.counter
+ *
+ * Demonstrates a pure-muton library providing a structural `contract`
+ * and reusable generic `func` functors.
+ */
+
+contract Countable {
+    var count : integer;
+}
+
+func read<T : Countable> {
+    out << T.count;
+}
+
+func increment<T : Countable>(delta) {
+    T.count += delta;
+    out << T.count;
+}
+
+func reset<T : Countable> {
+    T.count = 0;
+    out << T.count;
+}

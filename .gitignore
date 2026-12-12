@@ -1,0 +1,9 @@
+# Rust build artifacts
+/target/
+
+# Distribution packages
+/dist/
+
+# Runtime state snapshots
+.mutonse_state.bin
+*.mutonse_state.bin

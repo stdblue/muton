@@ -1,0 +1,33 @@
+// muton v0.1.0 Example: Transactional try / retry / recover (no `throw` jumps!)
+import muton.collection;
+import muton.json;
+
+account {
+    var balance = 100;
+    var status = "clean";
+}
+
+// 1. `try { ... } recover (err)` rolls back partial mutations on failure
+try {
+    account.balance = 9999;
+    stdout << "This stdout line will be rolled back!";
+    var boom = 10 / 0;
+} recover (err) {
+    account.status = "recovered";
+    stdout << "After try/recover -> balance=" << account.balance
+           << ", status=" << account.status << endl;
+}
+
+// 2. `retry(3)` rolls back each failed attempt and retries cleanly
+retry(3) {
+    account.balance = -1;
+    var fail = 1 / 0;
+} recover (err) {
+    stdout << "After retry(" << err.attempts << ") -> balance=" << account.balance << endl;
+}
+
+// 3. Pipeline `>> recover` returns a clean fallback value
+var host = "__MISSING_CONFIG_FILE__.json"
+    >> muton.fs:read
+    >> recover (err) { out << "localhost"; };
+stdout << "Fallback host: " << host << endl;

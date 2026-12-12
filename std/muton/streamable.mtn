@@ -1,0 +1,18 @@
+//! muton:version 0.1.0
+//! muton:encoding utf-8
+
+// Standard Streamable contract (`muton.streamable`).
+// Any object implementing `func write(val)` becomes a valid target for
+// `target << expr;` and `expr >> target;` stream operations.
+public contract Streamable {
+    func write(val);
+}
+
+public contract ReadableStream {
+    func read;
+}
+
+// Helper functor to write a value into any Streamable object.
+public func write_to<T : Streamable>(val) {
+    out << T:write(val);
+}

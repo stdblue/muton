@@ -1,0 +1,7 @@
+[package]
+name = "muton-lang"
+version.workspace = true
+edition.workspace = true
+description = "Frontend compiler (Lexer, Parser, AST, Block IR, UML) for muton script"
+
+[dependencies]

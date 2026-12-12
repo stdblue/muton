@@ -1,0 +1,19 @@
+// muton v0.1.0 Example: Perl-inspired string/regex pipeline + fast math & stats
+import muton.str;
+import muton.math;
+
+var raw_log = "  user_001: alice , user_002: bob , user_003: charlie  ";
+
+var formatted = raw_log
+    >> muton.str:trim
+    >> muton.str:replace_re("user_\\d+:\\s*", "")
+    >> muton.str:split_re("\\s*,\\s*")
+    >> muton.str:join(" & ")
+    >> muton.str:upper;
+
+stdout << "Users: " << formatted << endl;
+
+var scores = [72, 85, 90, 95, 88];
+stdout << "Mean: " << (scores >> muton.math:mean)
+       << ", StdDev: " << (scores >> muton.math:stddev)
+       << ", GCD(48,18): " << muton.math:gcd(48, 18) << endl;

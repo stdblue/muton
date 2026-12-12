@@ -1,0 +1,34 @@
+// muton v0.1.0 Example: Object-integrated Dictionary, JSON, and Freezable
+import muton.collection;
+import muton.freezable;
+import muton.json;
+
+// Every object / namespace is inherently a hierarchical Dictionary.
+user {
+    var name = "Alice";
+    var age = 30;
+    profile {
+        var email = "alice@example.com";
+    }
+}
+
+user["role"] = "admin";
+user:set("team", "core");
+
+stdout << "Size: " << user:size << endl;
+stdout << "has(role): " << user:has("role") << ", name: " << user["name"] << endl;
+
+// Serialize nested object space to JSON and clone into another object via pipeline
+var json_out = user:to_json;
+stdout << "JSON: " << json_out << endl;
+json_out >> clone_user:load_json;
+
+// Freeze clone_user so accidental writes fail fast
+clone_user:freeze;
+stdout << "clone_user frozen? " << clone_user:is_freezed << endl;
+
+try {
+    clone_user.age = 99;
+} recover (err) {
+    stdout << "Write blocked as expected: " << err.message << endl;
+}

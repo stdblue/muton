@@ -1,0 +1,364 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+
+use muton_lang::ast::{Literal, Visibility};
+use muton_lang::ir::IrProgram;
+
+use crate::executor::{FuncRegistry, RuntimeError};
+use crate::jit::{execute_block_with_mode, ExecutionMode};
+use crate::lock::LockManager;
+use crate::object_graph::ObjectGraph;
+use crate::stdio::StdioContext;
+use crate::value::Value;
+
+#[derive(Debug, Clone)]
+pub struct ScheduleResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub executed_blocks: usize,
+    pub anonymous_result: Option<(String, Value)>,
+    pub attached_changes: Vec<(String, Value)>,
+    pub attached_deletes: Vec<String>,
+    pub attached_freezes: Vec<(String, bool)>,
+}
+
+/// Multi-threaded Promise DAG scheduler executing blocks over an ObjectGraph + LockManager.
+pub fn run_program(
+    ir: &IrProgram,
+    graph: &Arc<RwLock<ObjectGraph>>,
+    locks: &Arc<LockManager>,
+    funcs: &Arc<RwLock<FuncRegistry>>,
+    stdio: &Arc<StdioContext>,
+    mode: ExecutionMode,
+    anon_counter: &Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<ScheduleResult, RuntimeError> {
+    let mut all_attached: Vec<(String, Value)> = Vec::new();
+
+    // Register module-scoped and standalone `func` / `contract` definitions into FuncRegistry
+    if !ir.funcs.is_empty()
+        || !ir.contracts.is_empty()
+        || ir.modules.iter().any(|m| !m.funcs.is_empty())
+    {
+        let mut reg = funcs.write().expect("func registry poisoned");
+        for c in &ir.contracts {
+            reg.contracts.insert(c.name.clone(), c.clone());
+        }
+        for f in &ir.funcs {
+            reg.register_standalone(&ir.script_id, f.clone());
+        }
+        for m in &ir.modules {
+            let ns = m.full_name();
+            for f in &m.funcs {
+                reg.module_funcs
+                    .insert((ns.clone(), f.name.clone()), f.clone());
+            }
+        }
+    }
+
+    // Initialize declared module variables into the Object Graph & record visibility
+    if !ir.modules.is_empty() {
+        let mut init_changes = BTreeMap::new();
+        let mut vis_to_mark: Vec<(String, Visibility)> = Vec::new();
+        let mut public_ns_to_mark = Vec::new();
+        let mut shared_ns_to_mark = Vec::new();
+        let mut const_to_mark = Vec::new();
+        {
+            let g = graph.read().expect("object graph poisoned");
+            for m in &ir.modules {
+                // Only `public` modules allow remote object extension; `protected` does not.
+                if m.visibility == Visibility::Public {
+                    public_ns_to_mark.push(m.full_name());
+                }
+                if m.is_shared {
+                    shared_ns_to_mark.push(m.full_name());
+                }
+                if m.is_const {
+                    const_to_mark.push(m.full_name());
+                }
+                for v in &m.vars {
+                    if v.is_const {
+                        const_to_mark.push(v.path.clone());
+                    }
+                    let effective = match (m.visibility, v.visibility) {
+                        (Visibility::Public, _) | (_, Visibility::Public) => Visibility::Public,
+                        (Visibility::Protected, _) | (_, Visibility::Protected) => {
+                            Visibility::Protected
+                        }
+                        _ => Visibility::Private,
+                    };
+                    if effective != Visibility::Private {
+                        vis_to_mark.push((v.path.clone(), effective));
+                    }
+                    if g.read(&v.path).is_none() {
+                        let init_val = match &v.init_literal {
+                            Some(Literal::Int(n)) => Value::Int(*n),
+                            Some(Literal::Float(f)) => Value::Float(*f),
+                            Some(Literal::String(s)) => Value::String(s.clone()),
+                            Some(Literal::Bool(b)) => Value::Bool(*b),
+                            Some(Literal::Null) | None => Value::Int(0),
+                        };
+                        init_changes.insert(v.path.clone(), init_val);
+                    }
+                }
+            }
+        }
+        if !init_changes.is_empty()
+            || !vis_to_mark.is_empty()
+            || !public_ns_to_mark.is_empty()
+            || !shared_ns_to_mark.is_empty()
+            || !const_to_mark.is_empty()
+        {
+            let mut g = graph.write().expect("object graph poisoned");
+            for ns in public_ns_to_mark {
+                g.mark_public_namespace(ns);
+            }
+            for ns in shared_ns_to_mark {
+                g.mark_shared_namespace(ns);
+            }
+            for cp in const_to_mark {
+                g.mark_const(cp);
+            }
+            for (p, vis) in vis_to_mark {
+                g.set_visibility(p, vis);
+            }
+            if !init_changes.is_empty() {
+                for (k, v) in &init_changes {
+                    all_attached.push((k.clone(), v.clone()));
+                }
+                g.attach("init_modules", init_changes);
+            }
+        }
+    }
+
+    // Also mark any top-level `public` / `protected` var declarations in blocks
+    {
+        let mut g = graph.write().expect("object graph poisoned");
+        for block in &ir.blocks {
+            for v in &block.init_vars {
+                if v.visibility != Visibility::Private {
+                    g.set_visibility(v.path.clone(), v.visibility);
+                }
+            }
+        }
+    }
+
+    let n = ir.blocks.len();
+    if n == 0 {
+        return Ok(ScheduleResult {
+            stdout: String::new(),
+            stderr: String::new(),
+            executed_blocks: 0,
+            anonymous_result: None,
+            attached_changes: all_attached,
+            attached_deletes: Vec::new(),
+            attached_freezes: Vec::new(),
+        });
+    }
+
+    let completed = Arc::new((Mutex::new(vec![false; n]), Condvar::new()));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let first_error: Arc<Mutex<Option<RuntimeError>>> = Arc::new(Mutex::new(None));
+    let block_stdouts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
+    let block_stderrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
+    let block_anons: Arc<Mutex<Vec<Option<(String, Value)>>>> =
+        Arc::new(Mutex::new(vec![None; n]));
+    let block_changes: Arc<Mutex<Vec<Vec<(String, Value)>>>> =
+        Arc::new(Mutex::new(vec![Vec::new(); n]));
+    let block_deletes: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![Vec::new(); n]));
+    let block_freezes: Arc<Mutex<Vec<Vec<(String, bool)>>>> =
+        Arc::new(Mutex::new(vec![Vec::new(); n]));
+
+    let funcs_snapshot = Arc::new(funcs.read().expect("func registry poisoned").clone());
+
+    thread::scope(|scope| {
+        for block in &ir.blocks {
+            let completed = Arc::clone(&completed);
+            let aborted = Arc::clone(&aborted);
+            let first_error = Arc::clone(&first_error);
+            let block_stdouts = Arc::clone(&block_stdouts);
+            let block_stderrs = Arc::clone(&block_stderrs);
+            let block_anons = Arc::clone(&block_anons);
+            let block_changes = Arc::clone(&block_changes);
+            let block_deletes = Arc::clone(&block_deletes);
+            let block_freezes = Arc::clone(&block_freezes);
+            let graph = Arc::clone(graph);
+            let locks = Arc::clone(locks);
+            let funcs_snapshot = Arc::clone(&funcs_snapshot);
+            let stdio = Arc::clone(stdio);
+            let anon_counter = Arc::clone(anon_counter);
+
+            scope.spawn(move || {
+                // 1. Wait for Promise dependencies (DAG)
+                {
+                    let (lock, cvar) = &*completed;
+                    let mut done = lock.lock().expect("completed mutex poisoned");
+                    while !aborted.load(Ordering::Acquire)
+                        && !block.depends_on.iter().all(|&d| done[d])
+                    {
+                        done = cvar.wait(done).expect("completed mutex poisoned");
+                    }
+                }
+
+                if aborted.load(Ordering::Acquire) {
+                    return;
+                }
+
+                // 2. Acquire hierarchical locks (`warding` / `unwarded` / `strict`)
+                let _guard = locks.acquire(&block.lock_targets);
+                if !block.modifiers.strict {
+                    locks.wait_if_strict_locked(&block.inputs);
+                }
+
+                // 3. Clone working copy & protection metadata from Object Graph (Step 4)
+                let (working_copy, const_paths, frozen_paths) = {
+                    let g = graph.read().expect("object graph poisoned");
+                    (g.clone_working_copy(), g.const_paths(), g.frozen_paths())
+                };
+
+                // 4. Execute block (Step 5) via selected backend (Interpreter or LLVM JIT)
+                match execute_block_with_mode(
+                    block,
+                    working_copy,
+                    const_paths,
+                    frozen_paths,
+                    mode,
+                    &ir.engine_id,
+                    &funcs_snapshot,
+                    &stdio,
+                ) {
+                    Ok(mut res) => {
+                        // If a bare expression produced a value without explicit outputs/stdout,
+                        // store it as an anonymous object in the Object Graph.
+                        if res.changes.is_empty() && res.stdout.is_empty() && res.stderr.is_empty() {
+                            if let Some(val) = res.last_expr_value.take() {
+                                let seq = anon_counter.fetch_add(1, Ordering::Relaxed);
+                                let anon_path = format!(
+                                    "mutonse.{}.{}.anonymous_{seq}",
+                                    ir.engine_id, ir.script_id
+                                );
+                                res.changes.insert(anon_path.clone(), val.clone());
+                                let mut anons = block_anons.lock().expect("anons mutex poisoned");
+                                anons[block.id] = Some((anon_path, val));
+                            }
+                        }
+
+                        // 5. Attach outputs, deletions, const & freeze state to Object Graph (Step 6)
+                        if !res.changes.is_empty()
+                            || !res.deleted.is_empty()
+                            || res.frozen_changed
+                            || !res.new_consts.is_empty()
+                        {
+                            let pairs: Vec<(String, Value)> = res
+                                .changes
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            let deleted_list: Vec<String> = res.deleted.iter().cloned().collect();
+                            let mut freeze_diffs: Vec<(String, bool)> = Vec::new();
+                            {
+                                let mut g = graph.write().expect("object graph poisoned");
+                                if res.frozen_changed {
+                                    let prev_frozen = g.frozen_paths();
+                                    for p in res.frozen_paths.difference(&prev_frozen) {
+                                        freeze_diffs.push((p.clone(), true));
+                                    }
+                                    for p in prev_frozen.difference(&res.frozen_paths) {
+                                        freeze_diffs.push((p.clone(), false));
+                                    }
+                                }
+                                for cp in res.new_consts {
+                                    g.mark_const(cp);
+                                }
+                                if !res.changes.is_empty()
+                                    || !res.deleted.is_empty()
+                                    || res.frozen_changed
+                                {
+                                    g.attach_full(
+                                        &block.label,
+                                        res.changes,
+                                        res.deleted,
+                                        res.frozen_paths,
+                                    );
+                                }
+                            }
+                            let mut ch = block_changes.lock().expect("changes mutex poisoned");
+                            ch[block.id] = pairs;
+                            let mut dl = block_deletes.lock().expect("deletes mutex poisoned");
+                            dl[block.id] = deleted_list;
+                            let mut fr = block_freezes.lock().expect("freezes mutex poisoned");
+                            fr[block.id] = freeze_diffs;
+                        }
+                        if !res.stdout.is_empty() {
+                            let mut outs = block_stdouts.lock().expect("stdout mutex poisoned");
+                            outs[block.id] = res.stdout;
+                        }
+                        if !res.stderr.is_empty() {
+                            let mut errs = block_stderrs.lock().expect("stderr mutex poisoned");
+                            errs[block.id] = res.stderr;
+                        }
+                    }
+                    Err(err) => {
+                        // Fail-fast: discard clone without attaching ("よく止まる、すぐ直る")
+                        aborted.store(true, Ordering::Release);
+                        let mut slot = first_error.lock().expect("error mutex poisoned");
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                    }
+                }
+
+                // 6. Release LockGuard (via Drop) & signal Promise completion
+                drop(_guard);
+                let (lock, cvar) = &*completed;
+                let mut done = lock.lock().expect("completed mutex poisoned");
+                done[block.id] = true;
+                cvar.notify_all();
+            });
+        }
+    });
+
+    if let Some(err) = first_error.lock().expect("error mutex poisoned").take() {
+        return Err(err);
+    }
+
+    let combined_stdout = block_stdouts
+        .lock()
+        .expect("stdout mutex poisoned")
+        .join("");
+
+    let combined_stderr = block_stderrs
+        .lock()
+        .expect("stderr mutex poisoned")
+        .join("");
+
+    let anonymous_result = block_anons
+        .lock()
+        .expect("anons mutex poisoned")
+        .iter()
+        .rev()
+        .find_map(|x| x.clone());
+
+    for batch in block_changes.lock().expect("changes mutex poisoned").iter() {
+        all_attached.extend(batch.iter().cloned());
+    }
+    let mut all_deleted = Vec::new();
+    for batch in block_deletes.lock().expect("deletes mutex poisoned").iter() {
+        all_deleted.extend(batch.iter().cloned());
+    }
+    let mut all_freezes = Vec::new();
+    for batch in block_freezes.lock().expect("freezes mutex poisoned").iter() {
+        all_freezes.extend(batch.iter().cloned());
+    }
+
+    Ok(ScheduleResult {
+        stdout: combined_stdout,
+        stderr: combined_stderr,
+        executed_blocks: n,
+        anonymous_result,
+        attached_changes: all_attached,
+        attached_deletes: all_deleted,
+        attached_freezes: all_freezes,
+    })
+}

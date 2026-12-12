@@ -1,0 +1,195 @@
+(* ============================================================================
+ * muton script 構文仕様 (EBNF v0.1)
+ * - muton : The Multi-Threaded Object Notation (v0.0.0)
+ * - これまでの最新設計（muton-script.md / mutonse.md）を優先し、
+ *   字句衝突・構文の曖昧さを解消したパーサ実装向けベースライン。
+ * ============================================================================ *)
+
+(* ----------------------------------------------------------------------------
+ * 1. 字句規則 (Lexical Grammar)
+ * ---------------------------------------------------------------------------- *)
+
+digit           := '0'..'9' ;
+nonzero_digit   := '1'..'9' ;
+oct_digit       := '0'..'7' ;
+hex_digit       := '0'..'9' | 'a'..'f' | 'A'..'F' ;
+sign            := '+' | '-' ;
+
+(* 整数定数: '_' は書式整理用として無視。各基数で有効数字 1 桁以上が必須 *)
+dec_literal     := '0'
+                 | nonzero_digit ( digit | '_' )* ;
+oct_literal     := '0' '_'* oct_digit ( oct_digit | '_' )* ;
+hex_literal     := ( "0x" | "0X" ) '_'* hex_digit ( hex_digit | '_' )* ;
+int_literal     := hex_literal | oct_literal | dec_literal ;
+
+(* 浮動小数点定数: 小数部または指数部を持つ。各数値部に 1 桁以上の数字が必須 *)
+dec_digits      := digit ( digit | '_' )* ;
+exponent        := ( 'e' | 'E' ) sign? '_'* dec_digits ;
+float_literal   := dec_digits '.' ( '_'* dec_digits )? exponent?
+                 | '.' '_'* dec_digits exponent?
+                 | dec_digits exponent ;
+
+(* 真偽値・null・文字列リテラル *)
+bool_literal    := "true" | "false" ;
+null_literal    := "null" ;
+string_literal  := '"' ( '\\' any_char | ( any_char - '"' - '\\' - newline ) )* '"' ;
+
+literal         := float_literal
+                 | int_literal
+                 | string_literal
+                 | bool_literal
+                 | null_literal ;
+
+(* 識別子: 記号・空白・先頭数字・キーワードを除外 *)
+ident_start     := 'a'..'z' | 'A'..'Z' | '_' | unicode_xid_start ;
+ident_cont      := ident_start | digit | unicode_xid_continue ;
+identifier      := ( ident_start ident_cont* ) - keyword ;
+
+qualified_ident := identifier ( '.' identifier )* ;
+
+(* コメント: 字句解析時にスキップ *)
+line_comment    := "//" ( any_char - newline )* ;
+block_comment   := "/*" ( any_char - "*/" )* "*/" ;
+dash_comment    := "/--" ( any_char - "--/" )* "--/" ;
+
+(* キーワード *)
+type_keyword    := "integer" | "real" | "string" | "bool" | "array" | "object" | "accessor" ;
+ctrl_keyword    := "loop" | "define" | "condition"
+                 | "if" | "else" | "switch" | "case" | "default"
+                 | "for" | "foreach" | "in" | "while" | "do"
+                 | "continue" | "break" | "return" ;
+mod_keyword     := "ward" | "module" | "import" | "var" | "func" | "contract" | "public" | "protected" | "private" | "strict" | "unwarded" ;
+lit_keyword     := "true" | "false" | "null" ;
+keyword         := type_keyword | ctrl_keyword | mod_keyword | lit_keyword ;
+
+(* ----------------------------------------------------------------------------
+ * 2. プログラム構造 (Program & Modules)
+ * ---------------------------------------------------------------------------- *)
+
+program         := item* EOF ;
+
+item            := import_stmt
+                 | module_decl
+                 | contract_decl
+                 | func_decl
+                 | statement ;
+
+import_stmt     := "import" qualified_ident ';' ;
+
+visibility      := "public" | "protected" | "private" ;
+
+space_keyword   := "ward" | "object" | "module" ;
+module_decl     := visibility? space_keyword? qualified_ident '{' item* '}' ;
+
+contract_member := "var" identifier type_annotation? ';'
+                 | "func" identifier ( '(' param_list? ')' )? ';' ;
+contract_decl   := visibility? "contract" identifier '{' contract_member* '}' ;
+
+param           := identifier type_annotation? ;
+param_list      := param ( ',' param )* ;
+func_decl       := visibility? block_modifier* "func" identifier
+                   ( '<' identifier ( ':' qualified_ident )? '>' )?
+                   ( '(' param_list? ')' )?
+                   '{' statement* '}' ;
+
+(* ----------------------------------------------------------------------------
+ * 3. 文・ブロック・修飾子 (Statements & Blocks)
+ * ---------------------------------------------------------------------------- *)
+
+(* ブロック修飾子: 組み合わせ可能（例: strict loop { ... }, strict unwarded { ... }） *)
+block_modifier  := "strict" | "unwarded" ;
+
+block           := block_modifier* '{' statement* '}' ;
+
+statement       := var_decl
+                 | define_stmt
+                 | condition_stmt
+                 | loop_stmt
+                 | while_stmt
+                 | do_while_stmt
+                 | for_stmt
+                 | foreach_stmt
+                 | if_stmt
+                 | switch_stmt
+                 | jump_stmt
+                 | block
+                 | expr_stmt
+                 | ';' ;
+
+(* 変数宣言: 動的型付け ＋ オプショナルな型サジェスチョン ＋ 完全修飾パス対応 *)
+type_annotation := ':' ( type_keyword | qualified_ident ) ;
+var_binding     := qualified_ident type_annotation? ( '=' expr )? ;
+var_decl        := visibility? "var" var_binding ( ',' var_binding )* ';' ;
+
+(* loop コア構文内の宣言部・条件部 *)
+define_stmt     := "define" var_decl ;
+condition_stmt  := "condition" expr ';' ;
+
+(* コア繰り返し構文: ブロック修飾子 loop *)
+loop_stmt       := block_modifier* "loop" '{' statement* '}' ;
+
+(* 糖衣構文（パーサ／脱糖フェーズで loop ブロックへ展開） *)
+while_stmt      := block_modifier* "while" '(' expr ')' '{' statement* '}' ;
+do_while_stmt   := block_modifier* "do" '{' statement* '}' "while" '(' expr ')' ';' ;
+for_init        := var_decl | expr? ';' ;
+for_stmt        := block_modifier* "for" '(' for_init expr? ';' expr? ')' '{' statement* '}' ;
+foreach_stmt    := block_modifier* "foreach" '(' "var"? identifier "in" expr ')' '{' statement* '}' ;
+
+(* 分岐構文: else if の曖昧さを排除 *)
+if_stmt         := block_modifier* "if" '(' expr ')' '{' statement* '}'
+                   ( "else" "if" '(' expr ')' '{' statement* '}' )*
+                   ( "else" '{' statement* '}' )? ;
+
+switch_stmt     := block_modifier* "switch" '(' expr ')' '{'
+                   ( "case" literal ':'? '{' statement* '}' )*
+                   ( "default" ':'? '{' statement* '}' )?
+                   '}' ;
+
+jump_stmt       := "break" ';'
+                 | "continue" ';'
+                 | "return" expr? ';' ;
+
+expr_stmt       := expr ';' ;
+
+(* ----------------------------------------------------------------------------
+ * 4. 式と演算子優先順位 (Expressions — 低い順から高い順)
+ * ---------------------------------------------------------------------------- *)
+
+expr            := assign_expr ;
+
+assign_op       := "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
+assign_expr     := or_expr ( assign_op assign_expr )? ;
+
+or_expr         := and_expr ( "||" and_expr )* ;
+and_expr        := equality_expr ( "&&" equality_expr )* ;
+equality_expr   := relational_expr ( ( "==" | "!=" ) relational_expr )* ;
+relational_expr := shift_expr ( ( '<' | "<=" | '>' | ">=" ) shift_expr )* ;
+
+(* ストリーム演算子・ビットシフト: stdout << "Hello" << endl は左結合 *)
+shift_expr      := add_expr ( ( "<<" | ">>" ) add_expr )* ;
+
+add_expr        := mul_expr ( ( '+' | '-' ) mul_expr )* ;
+mul_expr        := cast_expr ( ( '*' | '/' | '%' ) cast_expr )* ;
+
+cast_expr       := '(' type_keyword ')' cast_expr
+                 | unary_expr ;
+
+unary_expr      := "++" unary_expr
+                 | "--" unary_expr
+                 | ( '+' | '-' | '!' | '~' ) cast_expr
+                 | postfix_expr ;
+
+postfix_expr    := primary_expr postfix_op* ;
+postfix_op      := '[' expr ']'
+                 | '(' arg_list? ')'
+                 | '.' identifier
+                 | ':' identifier ( '(' arg_list? ')' )?
+                 | "++"
+                 | "--" ;
+
+arg_list        := expr ( ',' expr )* ;
+
+primary_expr    := identifier
+                 | literal
+                 | '(' expr ')'
+                 | '[' arg_list? ']' ;

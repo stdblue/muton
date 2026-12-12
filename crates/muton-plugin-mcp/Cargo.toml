@@ -1,0 +1,14 @@
+[package]
+name = "muton-plugin-mcp"
+version.workspace = true
+edition.workspace = true
+description = "Model Context Protocol (MCP) Server plugin for mutonse"
+
+[[bin]]
+name = "muton-plugin-mcp"
+path = "src/main.rs"
+
+[dependencies]
+mutonse = { path = "../mutonse" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net"] }
+tonic = "0.12"

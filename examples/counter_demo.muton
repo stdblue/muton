@@ -1,0 +1,8 @@
+import muton.io.console;
+import muton.counter;
+
+my_counter {
+    var count = 10;
+}
+
+stdout << my_counter:read << " -> " << my_counter:increment(5) << " -> " << my_counter:reset << endl;

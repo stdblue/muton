@@ -1,0 +1,1080 @@
+//! gRPC server, client, and Object Mesh synchronization for `mutonse`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::{BroadcastStream, TcpListenerStream};
+use tokio_stream::{Stream, StreamExt};
+use tonic::{Request, Response, Status};
+
+use crate::pb;
+use crate::value::Value;
+use crate::{Engine, ENGINE_VERSION};
+
+use pb::muton_plugin_client::MutonPluginClient;
+use pb::muton_plugin_server::{MutonPlugin, MutonPluginServer};
+use pb::mutonse_mesh_client::MutonseMeshClient;
+use pb::mutonse_mesh_server::{MutonseMesh, MutonseMeshServer};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceInfo {
+    pub service_name: String,
+    pub endpoint: String,
+    pub owner_engine_id: String,
+    pub unregister: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MeshUpdate {
+    Object {
+        origin_engine_id: String,
+        path: String,
+        value: Option<Value>,
+        is_shared: bool,
+        is_delete: bool,
+        hlc: u64,
+        freeze_op: u32,
+    },
+    Service(ServiceInfo),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerInfo {
+    pub engine_id: String,
+    pub endpoint: String,
+}
+
+pub fn value_to_proto(v: &Value) -> pb::ValueProto {
+    let kind = match v {
+        Value::Int(n) => pb::value_proto::Kind::IntVal(*n),
+        Value::Float(f) => pb::value_proto::Kind::FloatVal(*f),
+        Value::String(s) => pb::value_proto::Kind::StringVal(s.clone()),
+        Value::Bool(b) => pb::value_proto::Kind::BoolVal(*b),
+        Value::Null => pb::value_proto::Kind::NullVal(true),
+        Value::Array(items) => pb::value_proto::Kind::ArrayVal(pb::ValueList {
+            items: items.iter().map(value_to_proto).collect(),
+        }),
+    };
+    pb::ValueProto { kind: Some(kind) }
+}
+
+pub fn proto_to_value(p: &pb::ValueProto) -> Value {
+    match &p.kind {
+        Some(pb::value_proto::Kind::IntVal(n)) => Value::Int(*n),
+        Some(pb::value_proto::Kind::FloatVal(f)) => Value::Float(*f),
+        Some(pb::value_proto::Kind::StringVal(s)) => Value::String(s.clone()),
+        Some(pb::value_proto::Kind::BoolVal(b)) => Value::Bool(*b),
+        Some(pb::value_proto::Kind::NullVal(_)) | None => Value::Null,
+        Some(pb::value_proto::Kind::ArrayVal(list)) => {
+            Value::Array(list.items.iter().map(proto_to_value).collect())
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MeshService {
+    engine: Arc<Engine>,
+}
+
+#[tonic::async_trait]
+impl MutonPlugin for MeshService {
+    async fn call_message(
+        &self,
+        request: Request<pb::CallMessageRequest>,
+    ) -> Result<Response<pb::CallMessageResponse>, Status> {
+        let req = request.into_inner();
+        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
+        match self
+            .engine
+            .handle_remote_call(&req.target_path, &req.selector, &args)
+        {
+            Ok(val) => Ok(Response::new(pb::CallMessageResponse {
+                ok: true,
+                result: Some(value_to_proto(&val)),
+                error: String::new(),
+            })),
+            Err(err) => Ok(Response::new(pb::CallMessageResponse {
+                ok: false,
+                result: None,
+                error: err,
+            })),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl MutonseMesh for MeshService {
+    async fn handshake(
+        &self,
+        _request: Request<pb::HandshakeRequest>,
+    ) -> Result<Response<pb::HandshakeResponse>, Status> {
+        let services = self
+            .engine
+            .known_services()
+            .into_iter()
+            .map(|s| pb::ServiceEntry {
+                service_name: s.service_name,
+                endpoint: s.endpoint,
+                owner_engine_id: s.owner_engine_id,
+                unregister: false,
+            })
+            .collect();
+        Ok(Response::new(pb::HandshakeResponse {
+            engine_id: self.engine.id.clone(),
+            version: ENGINE_VERSION.to_string(),
+            services,
+        }))
+    }
+
+    async fn get_public_objects(
+        &self,
+        request: Request<pb::GetPublicRequest>,
+    ) -> Result<Response<pb::ObjectSnapshot>, Status> {
+        let prefix = request.into_inner().namespace_prefix;
+        let entries = self
+            .engine
+            .public_snapshot(&prefix)
+            .into_iter()
+            .map(|(path, value)| {
+                let is_shared = self.engine.is_shared(&path);
+                let hlc = self.engine.hlc_of(&path);
+                pb::ObjectEntry {
+                    path,
+                    value: Some(value_to_proto(&value)),
+                    is_shared,
+                    hlc,
+                }
+            })
+            .collect();
+
+        Ok(Response::new(pb::ObjectSnapshot {
+            engine_id: self.engine.id.clone(),
+            entries,
+        }))
+    }
+
+    async fn put_object(
+        &self,
+        request: Request<pb::PutObjectRequest>,
+    ) -> Result<Response<pb::PutObjectResponse>, Status> {
+        let req = request.into_inner();
+        let value = req.value.as_ref().map(proto_to_value);
+        if !req.is_delete && req.freeze_op == 0 && value.is_none() {
+            return Ok(Response::new(pb::PutObjectResponse {
+                ok: false,
+                error: "missing value".to_string(),
+            }));
+        }
+        match self.engine.apply_remote_put(
+            &req.sender_engine_id,
+            &req.path,
+            value,
+            req.hlc,
+            req.expected_etag,
+            req.is_delete,
+            req.freeze_op,
+        ) {
+            Ok(()) => Ok(Response::new(pb::PutObjectResponse {
+                ok: true,
+                error: String::new(),
+            })),
+            Err(err) => Ok(Response::new(pb::PutObjectResponse {
+                ok: false,
+                error: err,
+            })),
+        }
+    }
+
+    type JoinMeshStream = Pin<Box<dyn Stream<Item = Result<pb::MeshEvent, Status>> + Send>>;
+
+    async fn join_mesh(
+        &self,
+        request: Request<pb::JoinMeshRequest>,
+    ) -> Result<Response<Self::JoinMeshStream>, Status> {
+        let req = request.into_inner();
+        let client_id = req.client_engine_id;
+        let prefix = req.namespace_prefix;
+        let prefix_dot = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}.")
+        };
+
+        let rx = self.engine.subscribe_mesh();
+        let stream = BroadcastStream::new(rx).filter_map(move |item| {
+            let Ok(update) = item else {
+                return None;
+            };
+            match update {
+                MeshUpdate::Object {
+                    origin_engine_id,
+                    path,
+                    value,
+                    is_shared,
+                    is_delete,
+                    hlc,
+                    freeze_op,
+                } => {
+                    if origin_engine_id == client_id {
+                        return None;
+                    }
+                    if !prefix.is_empty() && path != prefix && !path.starts_with(&prefix_dot) {
+                        return None;
+                    }
+                    Some(Ok(pb::MeshEvent {
+                        origin_engine_id,
+                        path,
+                        value: value.as_ref().map(value_to_proto),
+                        service: None,
+                        is_shared,
+                        is_delete,
+                        hlc,
+                        freeze_op,
+                    }))
+                }
+                MeshUpdate::Service(svc) => {
+                    if svc.owner_engine_id == client_id {
+                        return None;
+                    }
+                    Some(Ok(pb::MeshEvent {
+                        origin_engine_id: svc.owner_engine_id.clone(),
+                        path: String::new(),
+                        value: None,
+                        service: Some(pb::ServiceEntry {
+                            service_name: svc.service_name,
+                            endpoint: svc.endpoint,
+                            owner_engine_id: svc.owner_engine_id,
+                            unregister: svc.unregister,
+                        }),
+                        is_shared: false,
+                        is_delete: false,
+                        hlc: 0,
+                        freeze_op: 0,
+                    }))
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn call_message(
+        &self,
+        request: Request<pb::CallMessageRequest>,
+    ) -> Result<Response<pb::CallMessageResponse>, Status> {
+        let req = request.into_inner();
+        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
+        match self
+            .engine
+            .handle_remote_call(&req.target_path, &req.selector, &args)
+        {
+            Ok(val) => Ok(Response::new(pb::CallMessageResponse {
+                ok: true,
+                result: Some(value_to_proto(&val)),
+                error: String::new(),
+            })),
+            Err(err) => Ok(Response::new(pb::CallMessageResponse {
+                ok: false,
+                result: None,
+                error: err,
+            })),
+        }
+    }
+
+    async fn announce_service(
+        &self,
+        request: Request<pb::ServiceEntry>,
+    ) -> Result<Response<pb::PutObjectResponse>, Status> {
+        let entry = request.into_inner();
+        self.engine.learn_remote_service(ServiceInfo {
+            service_name: entry.service_name,
+            endpoint: entry.endpoint,
+            owner_engine_id: entry.owner_engine_id,
+            unregister: entry.unregister,
+        });
+        Ok(Response::new(pb::PutObjectResponse {
+            ok: true,
+            error: String::new(),
+        }))
+    }
+
+    async fn exec_snippet(
+        &self,
+        request: Request<pb::ExecSnippetRequest>,
+    ) -> Result<Response<pb::ExecSnippetResponse>, Status> {
+        let req = request.into_inner();
+        let res = if req.interactive {
+            self.engine.run_interactive(&req.source)
+        } else {
+            self.engine.run_source(&req.source)
+        };
+        match res {
+            Ok(out) => {
+                let (anon_path, anon_val) = match out.anonymous_result {
+                    Some((p, v)) => (p, Some(value_to_proto(&v))),
+                    None => (String::new(), None),
+                };
+                Ok(Response::new(pb::ExecSnippetResponse {
+                    ok: true,
+                    stdout: out.stdout,
+                    stderr: out.stderr,
+                    anonymous_path: anon_path,
+                    anonymous_value: anon_val,
+                    error: String::new(),
+                }))
+            }
+            Err(err) => Ok(Response::new(pb::ExecSnippetResponse {
+                ok: false,
+                stdout: String::new(),
+                stderr: String::new(),
+                anonymous_path: String::new(),
+                anonymous_value: None,
+                error: err.to_string(),
+            })),
+        }
+    }
+
+    async fn exec_command(
+        &self,
+        request: Request<pb::ExecCommandRequest>,
+    ) -> Result<Response<pb::ExecCommandResponse>, Status> {
+        let req = request.into_inner();
+        match self.engine.execute_admin_command(&req.command).await {
+            Ok(output) => Ok(Response::new(pb::ExecCommandResponse {
+                ok: true,
+                output,
+                error: String::new(),
+            })),
+            Err(error) => Ok(Response::new(pb::ExecCommandResponse {
+                ok: false,
+                output: String::new(),
+                error,
+            })),
+        }
+    }
+}
+
+fn registry_dir() -> PathBuf {
+    std::env::temp_dir().join("mutonse_registry")
+}
+
+fn service_mesh_dir() -> PathBuf {
+    std::env::temp_dir().join("mutonse_services")
+}
+
+/// Register a local `mutonse` engine ID -> gRPC endpoint for discovery by `:connect mutonse.<id>`.
+pub fn register_local_endpoint(engine_id: &str, endpoint: &str) {
+    let dir = registry_dir();
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(dir.join(format!("{engine_id}.endpoint")), endpoint);
+    }
+}
+
+/// Remove a local `mutonse` engine ID endpoint file on shutdown so stale files do not linger.
+pub fn unregister_local_endpoint(engine_id: &str) {
+    let _ = fs::remove_file(registry_dir().join(format!("{engine_id}.endpoint")));
+}
+
+/// Register a gRPC plugin service into the Service Mesh registry (e.g. `ext.curl` -> `http://127.0.0.1:50052`).
+pub fn register_service(service_name: &str, endpoint: &str) {
+    let dir = service_mesh_dir();
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(dir.join(format!("{service_name}.service")), endpoint);
+    }
+}
+
+/// Unregister a gRPC plugin service from the Service Mesh registry.
+pub fn unregister_service(service_name: &str) {
+    let _ = fs::remove_file(service_mesh_dir().join(format!("{service_name}.service")));
+}
+
+/// Resolve a gRPC plugin service name from the Service Mesh registry.
+pub fn resolve_service(service_name: &str) -> Option<String> {
+    let file = service_mesh_dir().join(format!("{service_name}.service"));
+    fs::read_to_string(&file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// List all services currently registered in the local Service Mesh registry.
+pub fn list_services() -> Vec<(String, String)> {
+    let dir = service_mesh_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("service") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Ok(ep) = fs::read_to_string(&path) {
+                    let ep = ep.trim().to_string();
+                    if !ep.is_empty() {
+                        out.push((stem.to_string(), ep));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Prefix used for default local `muton_se` IPC pipes (`pipe://muton_se_<id>`).
+pub const PIPE_NAME_PREFIX: &str = "muton_se_";
+
+/// Format the default local pipe endpoint for an engine ID (`pipe://muton_se_<id>`).
+pub fn default_pipe_endpoint(engine_id: &str) -> String {
+    format!("pipe://{PIPE_NAME_PREFIX}{engine_id}")
+}
+
+/// Return `true` if `endpoint` refers to a local Named Pipe or Unix Domain Socket.
+pub fn is_pipe_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("pipe://")
+        || endpoint.starts_with(r"\\.\pipe\")
+        || endpoint.starts_with("unix://")
+}
+
+/// Normalize any pipe syntax (`pipe://name`, `\\.\pipe\name`, `unix:///path`) into a display endpoint.
+pub fn normalize_pipe_endpoint(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\.\pipe\") {
+        format!("pipe://{rest}")
+    } else {
+        raw.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn pipe_os_path(endpoint: &str) -> String {
+    if endpoint.starts_with(r"\\.\pipe\") {
+        endpoint.to_string()
+    } else if let Some(name) = endpoint.strip_prefix("pipe://") {
+        format!(r"\\.\pipe\{name}")
+    } else if let Some(path) = endpoint.strip_prefix("unix://") {
+        format!(r"\\.\pipe\{}", path.trim_start_matches('/'))
+    } else {
+        format!(r"\\.\pipe\{endpoint}")
+    }
+}
+
+#[cfg(unix)]
+fn pipe_os_path(endpoint: &str) -> PathBuf {
+    if let Some(path) = endpoint.strip_prefix("unix://") {
+        PathBuf::from(path)
+    } else if let Some(name) = endpoint.strip_prefix("pipe://") {
+        std::env::temp_dir().join(format!("{name}.sock"))
+    } else {
+        std::env::temp_dir().join(format!("{endpoint}.sock"))
+    }
+}
+
+/// List the engine IDs of all locally listening `muton_se` pipes (`pipe://muton_se_<id>`).
+pub fn list_local_pipe_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(entries) = fs::read_dir(r"\\.\pipe\") {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(id) = name.strip_prefix(PIPE_NAME_PREFIX) {
+                        if !id.is_empty() {
+                            ids.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(rest) = name.strip_prefix(PIPE_NAME_PREFIX) {
+                        if let Some(id) = rest.strip_suffix(".sock") {
+                            if !id.is_empty() {
+                                ids.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Resolve an explicit URL (`http://...`, `pipe://...`, `\\.\pipe\...`, `host:port`)
+/// or an engine ID (`<id>` / `mutonse.<id>`).
+pub fn resolve_endpoint(target: &str) -> Result<String, String> {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return Ok(target.to_string());
+    }
+    if is_pipe_endpoint(target) {
+        return Ok(normalize_pipe_endpoint(target));
+    }
+    if target.contains(':') && !target.contains("://") {
+        return Ok(format!("http://{target}"));
+    }
+    let engine_id = target.strip_prefix("mutonse.").unwrap_or(target);
+    // 1. Prefer an active local `pipe://muton_se_<id>` pipe if present
+    if list_local_pipe_ids().iter().any(|id| id == engine_id) {
+        return Ok(default_pipe_endpoint(engine_id));
+    }
+    // 2. Fall back to the local registry endpoint file (e.g. TCP `--listen`)
+    let file = registry_dir().join(format!("{engine_id}.endpoint"));
+    fs::read_to_string(&file)
+        .map(|s| s.trim().to_string())
+        .map_err(|_| {
+            format!(
+                "muton_se '{engine_id}' not found (run `muton_cli ps` to list active local instances, or pass `http://<host>:<port>`)"
+            )
+        })
+}
+
+/// Connect a `tonic::transport::Channel` to either a TCP HTTP/2 endpoint or a local Pipe/UDS endpoint.
+pub async fn connect_channel(endpoint: &str) -> Result<tonic::transport::Channel, String> {
+    if is_pipe_endpoint(endpoint) {
+        #[cfg(windows)]
+        {
+            let os_path = pipe_os_path(endpoint);
+            return tonic::transport::Endpoint::try_from("http://[::]:50051")
+                .map_err(|e| format!("invalid pipe transport URI: {e}"))?
+                .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                    let path = os_path.clone();
+                    async move {
+                        let mut attempts = 0u32;
+                        loop {
+                            match tokio::net::windows::named_pipe::ClientOptions::new().open(&path)
+                            {
+                                Ok(client) => return Ok(hyper_util::rt::TokioIo::new(client)),
+                                Err(e) if e.raw_os_error() == Some(231) && attempts < 50 => {
+                                    attempts += 1;
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                }))
+                .await
+                .map_err(|e| format!("failed to connect to pipe '{endpoint}': {e}"));
+        }
+        #[cfg(unix)]
+        {
+            let os_path = pipe_os_path(endpoint);
+            return tonic::transport::Endpoint::try_from("http://[::]:50051")
+                .map_err(|e| format!("invalid unix transport URI: {e}"))?
+                .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                    let path = os_path.clone();
+                    async move {
+                        let stream = tokio::net::UnixStream::connect(&path).await?;
+                        Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+                    }
+                }))
+                .await
+                .map_err(|e| format!("failed to connect to unix socket '{endpoint}': {e}"));
+        }
+    }
+
+    tonic::transport::Endpoint::new(endpoint.to_string())
+        .map_err(|e| format!("invalid endpoint '{endpoint}': {e}"))?
+        .connect()
+        .await
+        .map_err(|e| format!("failed to connect to '{endpoint}': {e}"))
+}
+
+#[cfg(windows)]
+struct PipeStream(tokio::net::windows::named_pipe::NamedPipeServer);
+
+#[cfg(windows)]
+impl tonic::transport::server::Connected for PipeStream {
+    type ConnectInfo = ();
+    fn connect_info(&self) -> Self::ConnectInfo {}
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncRead for PipeStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncWrite for PipeStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Start a gRPC server for `engine` on a local Named Pipe (Windows) or Unix Domain Socket (Unix).
+pub async fn serve_engine_pipe(
+    engine: Arc<Engine>,
+    endpoint: &str,
+) -> Result<(String, JoinHandle<()>), String> {
+    let normalized = normalize_pipe_endpoint(endpoint);
+    let svc = MeshService {
+        engine: Arc::clone(&engine),
+    };
+    let engine_id = engine.id.clone();
+
+    #[cfg(windows)]
+    {
+        let os_path = pipe_os_path(&normalized);
+        let first_server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&os_path)
+            .map_err(|e| format!("failed to create named pipe '{os_path}': {e}"))?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<PipeStream, std::io::Error>>(32);
+        let accept_path = os_path.clone();
+        tokio::spawn(async move {
+            let mut server = first_server;
+            loop {
+                if server.connect().await.is_err() {
+                    break;
+                }
+                let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&accept_path);
+                if tx.send(Ok(PipeStream(server))).await.is_err() {
+                    break;
+                }
+                match next {
+                    Ok(s) => server = s,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        register_local_endpoint(&engine_id, &normalized);
+        let incoming = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MutonseMeshServer::new(svc.clone()))
+                .add_service(MutonPluginServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+            unregister_local_endpoint(&engine_id);
+        });
+        Ok((normalized, handle))
+    }
+
+    #[cfg(unix)]
+    {
+        let os_path = pipe_os_path(&normalized);
+        let _ = fs::remove_file(&os_path);
+        let listener = tokio::net::UnixListener::bind(&os_path)
+            .map_err(|e| format!("failed to bind unix socket '{}': {e}", os_path.display()))?;
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+        register_local_endpoint(&engine_id, &normalized);
+        let cleanup_path = os_path.clone();
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MutonseMeshServer::new(svc.clone()))
+                .add_service(MutonPluginServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+            let _ = fs::remove_file(&cleanup_path);
+            unregister_local_endpoint(&engine_id);
+        });
+        Ok((normalized, handle))
+    }
+}
+
+/// Start a gRPC server for `engine` on either a Pipe endpoint (`pipe://...`, `\\.\pipe\...`, `unix://...`)
+/// or a TCP socket address (`host:port`).
+pub async fn serve_engine_endpoint(
+    engine: Arc<Engine>,
+    listen: &str,
+) -> Result<(String, JoinHandle<()>), String> {
+    if is_pipe_endpoint(listen) {
+        serve_engine_pipe(engine, listen).await
+    } else {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("invalid listen address '{listen}': {e}"))?;
+        let (bound, handle) = serve_engine(engine, addr).await?;
+        Ok((format!("http://{bound}"), handle))
+    }
+}
+
+/// Start a gRPC server for `engine` bound to `addr` (use port `0` for an ephemeral port).
+pub async fn serve_engine(
+    engine: Arc<Engine>,
+    addr: SocketAddr,
+) -> Result<(SocketAddr, JoinHandle<()>), String> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("failed to bind gRPC listener on {addr}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to query local_addr: {e}"))?;
+    register_local_endpoint(&engine.id, &format!("http://{local_addr}"));
+    let incoming = TcpListenerStream::new(listener);
+    let engine_id_cleanup = engine.id.clone();
+    let service = MeshService { engine };
+
+    let handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(MutonseMeshServer::new(service.clone()))
+            .add_service(MutonPluginServer::new(service))
+            .serve_with_incoming(incoming)
+            .await;
+        unregister_local_endpoint(&engine_id_cleanup);
+    });
+
+    Ok((local_addr, handle))
+}
+
+/// Connect `engine` to a remote `mutonse` endpoint (`http://...` or `mutonse.<engine_id>`),
+/// mount its `public` objects under `mutonse.<remote_engine_id>.*`, and subscribe to mesh updates.
+pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInfo, String> {
+    let endpoint = resolve_endpoint(&target)?;
+    let mut client = MutonseMeshClient::connect(endpoint.clone())
+        .await
+        .map_err(|e| format!("failed to connect to mutonse at '{endpoint}': {e}"))?;
+
+    let hs = client
+        .handshake(pb::HandshakeRequest {
+            client_engine_id: engine.id.clone(),
+        })
+        .await
+        .map_err(|e| format!("handshake failed: {e}"))?
+        .into_inner();
+
+    let remote_id = hs.engine_id;
+    // Import all services known by the remote engine into our distributed Service Mesh catalog
+    for svc in hs.services {
+        engine.learn_remote_service(ServiceInfo {
+            service_name: svc.service_name,
+            endpoint: svc.endpoint,
+            owner_engine_id: svc.owner_engine_id,
+            unregister: svc.unregister,
+        });
+    }
+
+    let snap = client
+        .get_public_objects(pb::GetPublicRequest {
+            namespace_prefix: String::new(),
+        })
+        .await
+        .map_err(|e| format!("get_public_objects failed: {e}"))?
+        .into_inner();
+
+    let mut mounted = BTreeMap::new();
+    let mut shared_entries = BTreeMap::new();
+    for entry in snap.entries {
+        if let Some(v) = entry.value {
+            if entry.is_shared {
+                shared_entries.insert(entry.path, proto_to_value(&v));
+            } else {
+                let mounted_path = format!("mutonse.{remote_id}.{}", entry.path);
+                mounted.insert(mounted_path, proto_to_value(&v));
+            }
+        }
+    }
+    engine.mount_peer_objects(&remote_id, &endpoint, mounted);
+    if !shared_entries.is_empty() {
+        engine.join_shared_objects(&remote_id, shared_entries);
+    }
+
+    // Subscribe to live mesh updates (both objects and newly announced services) from the remote peer
+    let mut stream = client
+        .join_mesh(pb::JoinMeshRequest {
+            client_engine_id: engine.id.clone(),
+            namespace_prefix: String::new(),
+        })
+        .await
+        .map_err(|e| format!("join_mesh failed: {e}"))?
+        .into_inner();
+
+    let engine_bg = Arc::clone(&engine);
+    let remote_id_bg = remote_id.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(event)) = stream.message().await {
+            if let Some(svc) = event.service {
+                engine_bg.learn_remote_service(ServiceInfo {
+                    service_name: svc.service_name,
+                    endpoint: svc.endpoint,
+                    owner_engine_id: svc.owner_engine_id,
+                    unregister: svc.unregister,
+                });
+            }
+            if event.is_delete || event.freeze_op != 0 || event.value.is_some() {
+                let is_shared = event.is_shared || engine_bg.is_shared(&event.path);
+                let target_path = if is_shared {
+                    event.path
+                } else {
+                    format!("mutonse.{remote_id_bg}.{}", event.path)
+                };
+                engine_bg.apply_mesh_replica_event(
+                    &event.origin_engine_id,
+                    target_path,
+                    event.value.as_ref().map(proto_to_value),
+                    event.hlc,
+                    is_shared,
+                    event.is_delete,
+                    event.freeze_op,
+                );
+            }
+        }
+        // Stream ended -> automatically clean up disconnected peer state
+        engine_bg.on_peer_disconnected(&remote_id_bg);
+    });
+
+    Ok(PeerInfo {
+        engine_id: remote_id,
+        endpoint,
+    })
+}
+
+/// Push a single object modification or deletion to a remote peer via gRPC `PutObject`.
+pub async fn push_remote_put(
+    endpoint: String,
+    sender_engine_id: String,
+    remote_path: String,
+    value: Option<Value>,
+    hlc: u64,
+    expected_etag: u64,
+    is_delete: bool,
+    freeze_op: u32,
+) -> Result<(), String> {
+    let mut client = MutonseMeshClient::connect(endpoint.clone())
+        .await
+        .map_err(|e| format!("failed to connect to peer '{endpoint}': {e}"))?;
+
+    let resp = client
+        .put_object(pb::PutObjectRequest {
+            sender_engine_id,
+            path: remote_path,
+            value: value.as_ref().map(value_to_proto),
+            hlc,
+            expected_etag,
+            is_delete,
+            freeze_op,
+        })
+        .await
+        .map_err(|e| format!("put_object RPC failed: {e}"))?
+        .into_inner();
+
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error)
+    }
+}
+
+/// Invoke `CallMessage` RPC via the minimal `MutonPlugin` interface
+/// (with automatic fallback to `MutonseMesh` for legacy endpoints).
+pub async fn call_remote_message(
+    endpoint: String,
+    sender_engine_id: String,
+    target_path: String,
+    selector: String,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let req = pb::CallMessageRequest {
+        sender_engine_id,
+        target_path,
+        selector,
+        args: args.iter().map(value_to_proto).collect(),
+    };
+
+    let mut plugin_client = MutonPluginClient::connect(endpoint.clone())
+        .await
+        .map_err(|e| format!("failed to connect to gRPC plugin/peer '{endpoint}': {e}"))?;
+
+    let resp = match plugin_client.call_message(req.clone()).await {
+        Ok(r) => r.into_inner(),
+        Err(status) if status.code() == tonic::Code::Unimplemented => {
+            let mut mesh_client = MutonseMeshClient::connect(endpoint.clone())
+                .await
+                .map_err(|e| format!("failed to connect to legacy peer '{endpoint}': {e}"))?;
+            mesh_client
+                .call_message(req)
+                .await
+                .map_err(|e| format!("call_message RPC failed: {e}"))?
+                .into_inner()
+        }
+        Err(e) => return Err(format!("call_message RPC failed: {e}")),
+    };
+
+    if resp.ok {
+        Ok(resp
+            .result
+            .as_ref()
+            .map(proto_to_value)
+            .unwrap_or(Value::Null))
+    } else {
+        Err(resp.error)
+    }
+}
+
+/// Synchronous wrapper for `call_remote_message` usable from block worker threads.
+pub fn call_remote_message_blocking(
+    endpoint: String,
+    sender_engine_id: String,
+    target_path: String,
+    selector: String,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to create gRPC client runtime: {e}"))?;
+    rt.block_on(call_remote_message(
+        endpoint,
+        sender_engine_id,
+        target_path,
+        selector,
+        args,
+    ))
+}
+
+/// Push a service announcement to a connected peer via `AnnounceService`.
+pub async fn push_service_announcement(endpoint: String, info: ServiceInfo) -> Result<(), String> {
+    let mut client = MutonseMeshClient::connect(endpoint.clone())
+        .await
+        .map_err(|e| format!("failed to connect to peer '{endpoint}': {e}"))?;
+    let resp = client
+        .announce_service(pb::ServiceEntry {
+            service_name: info.service_name,
+            endpoint: info.endpoint,
+            owner_engine_id: info.owner_engine_id,
+            unregister: info.unregister,
+        })
+        .await
+        .map_err(|e| format!("announce_service RPC failed: {e}"))?
+        .into_inner();
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error)
+    }
+}
+
+pub fn new_mesh_channel() -> broadcast::Sender<MeshUpdate> {
+    let (tx, _rx) = broadcast::channel(256);
+    tx
+}
+
+/// Result returned when executing a muton script on a remote `muton_se` via gRPC.
+#[derive(Debug, Clone)]
+pub struct RemoteExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub anonymous_result: Option<(String, Value)>,
+}
+
+/// gRPC client used by `muton_cli` to attach to a running `muton_se` server
+/// (local or over the network).
+#[derive(Clone)]
+pub struct RemoteClient {
+    pub endpoint: String,
+    pub engine_id: String,
+    pub version: String,
+    client: MutonseMeshClient<tonic::transport::Channel>,
+}
+
+impl RemoteClient {
+    /// Connect to a running `muton_se` by engine ID (`<id>` / `mutonse.<id>`),
+    /// pipe endpoint (`pipe://...` / `\\.\pipe\...`), or TCP URL (`http://host:port`).
+    pub async fn connect(target: &str) -> Result<Self, String> {
+        let endpoint = resolve_endpoint(target)?;
+        let channel = connect_channel(&endpoint).await?;
+        let mut client = MutonseMeshClient::new(channel);
+        let resp = client
+            .handshake(pb::HandshakeRequest {
+                client_engine_id: "muton_cli".to_string(),
+            })
+            .await
+            .map_err(|e| format!("handshake with '{endpoint}' failed: {e}"))?
+            .into_inner();
+        Ok(Self {
+            endpoint,
+            engine_id: resp.engine_id,
+            version: resp.version,
+            client,
+        })
+    }
+
+    /// Execute a muton script snippet on the attached `muton_se`.
+    pub async fn exec_snippet(
+        &mut self,
+        source: &str,
+        interactive: bool,
+    ) -> Result<RemoteExecOutput, String> {
+        let resp = self
+            .client
+            .exec_snippet(pb::ExecSnippetRequest {
+                source: source.to_string(),
+                interactive,
+            })
+            .await
+            .map_err(|e| format!("remote execution failed: {e}"))?
+            .into_inner();
+        if !resp.ok {
+            return Err(resp.error);
+        }
+        let anonymous_result = if !resp.anonymous_path.is_empty() {
+            resp.anonymous_value
+                .as_ref()
+                .map(|v| (resp.anonymous_path.clone(), proto_to_value(v)))
+        } else {
+            None
+        };
+        Ok(RemoteExecOutput {
+            stdout: resp.stdout,
+            stderr: resp.stderr,
+            anonymous_result,
+        })
+    }
+
+    /// Execute a `mutonse:<cmd>` administrative command on the attached `muton_se`.
+    pub async fn exec_command(&mut self, command: &str) -> Result<String, String> {
+        let resp = self
+            .client
+            .exec_command(pb::ExecCommandRequest {
+                command: command.to_string(),
+            })
+            .await
+            .map_err(|e| format!("remote command failed: {e}"))?
+            .into_inner();
+        if resp.ok {
+            Ok(resp.output)
+        } else {
+            Err(resp.error)
+        }
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "muton-str"
+version.workspace = true
+edition.workspace = true
+description = "High-performance string and cached regex library for muton (muton.str)"
+
+[dependencies]
+regex = "1"

@@ -1,0 +1,3384 @@
+//! muton script engine (`mutonse`)
+//!
+//! Runtime environment for muton : The Multi-Threaded Object Notation.
+
+pub mod config;
+pub mod executor;
+pub mod hlc;
+pub mod jit;
+pub mod lock;
+pub mod mesh;
+pub mod native;
+pub mod object_graph;
+pub mod pb;
+pub mod scheduler;
+pub mod serializer;
+pub mod stdio;
+pub mod value;
+pub mod wasm_plugin;
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use muton_lang::ir::IrProgram;
+use muton_lang::CompileError;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+use crate::executor::{FuncRegistry, RuntimeError};
+use crate::hlc::HlcClock;
+use crate::jit::ExecutionMode;
+use crate::lock::LockManager;
+use crate::mesh::{MeshUpdate, PeerInfo, ServiceInfo};
+use crate::object_graph::ObjectGraph;
+use crate::stdio::StdioContext;
+use crate::value::Value;
+
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_STATE_FILE: &str = ".mutonse_state.bin";
+const STATE_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug)]
+pub enum EngineError {
+    Compile(CompileError),
+    Runtime(RuntimeError),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Compile(e) => write!(f, "{e}"),
+            EngineError::Runtime(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<CompileError> for EngineError {
+    fn from(e: CompileError) -> Self {
+        EngineError::Compile(e)
+    }
+}
+
+impl From<RuntimeError> for EngineError {
+    fn from(e: RuntimeError) -> Self {
+        EngineError::Runtime(e)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub executed_blocks: usize,
+    pub ir: IrProgram,
+    pub anonymous_result: Option<(String, Value)>,
+}
+
+/// Core muton script engine instance holding an Object Graph, Lock Manager, and Mesh peers.
+pub struct Engine {
+    pub id: String,
+    is_public_engine: AtomicBool,
+    graph: Arc<RwLock<ObjectGraph>>,
+    locks: Arc<LockManager>,
+    funcs: Arc<RwLock<FuncRegistry>>,
+    stdio: Arc<StdioContext>,
+    script_counter: AtomicUsize,
+    anon_counter: Arc<AtomicUsize>,
+    mode: ExecutionMode,
+    tx_stack: Mutex<Vec<usize>>,
+    mesh_tx: broadcast::Sender<MeshUpdate>,
+    hlc: HlcClock,
+    peers: RwLock<BTreeMap<String, String>>,
+    service_catalog: RwLock<BTreeMap<String, ServiceInfo>>,
+    search_paths: RwLock<Vec<PathBuf>>,
+    loaded_imports: Mutex<BTreeSet<String>>,
+    state_file: RwLock<Option<PathBuf>>,
+}
+
+impl Engine {
+    /// Generate a unique, muton-identifier-safe script engine ID (e.g. `e_9f3a2c81b4d07e12`).
+    pub fn generate_id() -> String {
+        static ENGINE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = ENGINE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id() as u64;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(nanos);
+        hasher.write_u64(pid);
+        hasher.write_u64(seq);
+        let hash = hasher.finish();
+        format!("e_{hash:016x}")
+    }
+
+    /// Spawn a new engine with an automatically issued unique engine ID.
+    pub fn spawn() -> Self {
+        Self::with_mode(Self::generate_id(), ExecutionMode::Interpreter)
+    }
+
+    /// Spawn a new engine with an automatically issued unique engine ID and execution mode.
+    pub fn spawn_with_mode(mode: ExecutionMode) -> Self {
+        Self::with_mode(Self::generate_id(), mode)
+    }
+
+    pub fn new(id: impl Into<String>) -> Self {
+        Self::with_mode(id, ExecutionMode::Interpreter)
+    }
+
+    pub fn with_mode(id: impl Into<String>, mode: ExecutionMode) -> Self {
+        let id = id.into();
+        let mut default_paths = vec![PathBuf::from("."), PathBuf::from("std"), PathBuf::from("lib")];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                for rel in ["std", "lib"] {
+                    let direct = exe_dir.join(rel);
+                    if direct.is_dir() && !default_paths.contains(&direct) {
+                        default_paths.push(direct);
+                    }
+                    if let Some(parent_dir) = exe_dir.parent() {
+                        let up = parent_dir.join(rel);
+                        if up.is_dir() && !default_paths.contains(&up) {
+                            default_paths.push(up);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(env_paths) = std::env::var("MUTON_PATH") {
+            for p in std::env::split_paths(&env_paths) {
+                if !p.as_os_str().is_empty() {
+                    default_paths.push(p);
+                }
+            }
+        }
+        let mut default_funcs = FuncRegistry::default();
+        default_funcs.natives = native::NativeRegistry::with_builtins();
+        Self {
+            id,
+            is_public_engine: AtomicBool::new(false),
+            graph: Arc::new(RwLock::new(ObjectGraph::new())),
+            locks: LockManager::new(),
+            funcs: Arc::new(RwLock::new(default_funcs)),
+            stdio: Arc::new(StdioContext::new()),
+            script_counter: AtomicUsize::new(1),
+            anon_counter: Arc::new(AtomicUsize::new(1)),
+            mode,
+            tx_stack: Mutex::new(Vec::new()),
+            mesh_tx: mesh::new_mesh_channel(),
+            hlc: HlcClock::new(),
+            peers: RwLock::new(BTreeMap::new()),
+            service_catalog: RwLock::new(BTreeMap::new()),
+            search_paths: RwLock::new(default_paths),
+            loaded_imports: Mutex::new(BTreeSet::new()),
+            state_file: RwLock::new(None),
+        }
+    }
+
+    /// Inject an in-memory string as `stdin` for this engine (useful for tests/embedding).
+    pub fn set_stdin(&self, input: impl Into<String>) {
+        self.stdio.set_stdin_str(input);
+    }
+
+    /// Add a directory to the `.muton` module import search path.
+    pub fn add_search_path(&self, path: impl Into<PathBuf>) {
+        self.search_paths
+            .write()
+            .expect("search_paths lock poisoned")
+            .push(path.into());
+    }
+
+    pub fn is_engine_public(&self) -> bool {
+        self.is_public_engine.load(Ordering::Acquire)
+    }
+
+    pub fn mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    /// Read and execute a `.mtn`/`.muton` file, automatically decoding per `//! muton:encoding`,
+    /// checking `//! muton:version`, applying `//! muton:boundary`, and resolving `import`s
+    /// relative to its directory.
+    pub fn run_file(&self, path: impl AsRef<Path>) -> Result<RunOutput, EngineError> {
+        let path = path.as_ref();
+        let bytes = fs::read(path).map_err(|e| {
+            EngineError::Runtime(RuntimeError::new(format!(
+                "failed to read '{}': {e}",
+                path.display()
+            )))
+        })?;
+        let (header, source) = muton_lang::header::parse_header_bytes(&bytes).map_err(|e| {
+            EngineError::Runtime(RuntimeError::new(format!(
+                "{}: {e}",
+                path.display()
+            )))
+        })?;
+        if let Some(ref req_ver) = header.version {
+            muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION).map_err(
+                |e| EngineError::Runtime(RuntimeError::new(format!("{}: {e}", path.display()))),
+            )?;
+        }
+        let base_dir = path.parent().map(Path::to_path_buf);
+        self.run_source_with_header(&source, base_dir.as_deref(), header)
+    }
+
+    /// Parse, lower to Block IR, and execute a muton script across the multi-threaded scheduler.
+    pub fn run_source(&self, source: &str) -> Result<RunOutput, EngineError> {
+        self.run_source_with_base(source, None)
+    }
+
+    fn run_source_with_base(
+        &self,
+        source: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<RunOutput, EngineError> {
+        let header = muton_lang::header::parse_header_str(source)
+            .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
+        if let Some(ref req_ver) = header.version {
+            muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
+                .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
+        }
+        self.run_source_with_header(source, base_dir, header)
+    }
+
+    fn run_source_with_header(
+        &self,
+        source: &str,
+        base_dir: Option<&Path>,
+        header: muton_lang::header::FileHeader,
+    ) -> Result<RunOutput, EngineError> {
+        let program = muton_lang::parse(source)?;
+        let sid = header
+            .boundary
+            .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)));
+        let ir = muton_lang::ir::lower_to_ir(&program, &self.id, &sid);
+        let mut loading = BTreeSet::new();
+        self.resolve_imports(&ir.imports, base_dir, &mut loading)?;
+        let res = scheduler::run_program(
+            &ir,
+            &self.graph,
+            &self.locks,
+            &self.funcs,
+            &self.stdio,
+            self.mode,
+            &self.anon_counter,
+        )?;
+        self.propagate_changes(
+            &res.attached_changes,
+            &res.attached_deletes,
+            &res.attached_freezes,
+        );
+        Ok(RunOutput {
+            stdout: res.stdout,
+            stderr: res.stderr,
+            executed_blocks: res.executed_blocks,
+            ir,
+            anonymous_result: res.anonymous_result,
+        })
+    }
+
+    /// Execute a snippet in a persistent interactive (`repl`) namespace so variables
+    /// defined in earlier REPL lines remain accessible in subsequent lines.
+    pub fn run_interactive(&self, source: &str) -> Result<RunOutput, EngineError> {
+        let header = muton_lang::header::parse_header_str(source)
+            .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
+        if let Some(ref req_ver) = header.version {
+            muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
+                .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
+        }
+        let program = muton_lang::parse(source)?;
+        let boundary = header.boundary.as_deref().unwrap_or("repl");
+        let ir = muton_lang::ir::lower_to_ir(&program, &self.id, boundary);
+        let mut loading = BTreeSet::new();
+        self.resolve_imports(&ir.imports, None, &mut loading)?;
+        let res = scheduler::run_program(
+            &ir,
+            &self.graph,
+            &self.locks,
+            &self.funcs,
+            &self.stdio,
+            self.mode,
+            &self.anon_counter,
+        )?;
+        self.propagate_changes(
+            &res.attached_changes,
+            &res.attached_deletes,
+            &res.attached_freezes,
+        );
+        Ok(RunOutput {
+            stdout: res.stdout,
+            stderr: res.stderr,
+            executed_blocks: res.executed_blocks,
+            ir,
+            anonymous_result: res.anonymous_result,
+        })
+    }
+
+    fn resolve_imports(
+        &self,
+        imports: &[Vec<String>],
+        base_dir: Option<&Path>,
+        loading: &mut BTreeSet<String>,
+    ) -> Result<(), EngineError> {
+        for imp in imports {
+            let mod_name = imp.join(".");
+            if self
+                .loaded_imports
+                .lock()
+                .expect("loaded_imports poisoned")
+                .contains(&mod_name)
+            {
+                continue;
+            }
+            if !loading.insert(mod_name.clone()) {
+                return Err(EngineError::Runtime(RuntimeError::new(format!(
+                    "circular import detected: '{mod_name}'"
+                ))));
+            }
+
+            match self.find_module_source(imp, base_dir) {
+                Some(ImportSource::MutonFile(file_path)) => {
+                    let bytes = fs::read(&file_path).map_err(|e| {
+                        EngineError::Runtime(RuntimeError::new(format!(
+                            "failed to read imported module '{mod_name}' ({}): {e}",
+                            file_path.display()
+                        )))
+                    })?;
+                    let (header, src) =
+                        muton_lang::header::parse_header_bytes(&bytes).map_err(|e| {
+                            EngineError::Runtime(RuntimeError::new(format!(
+                                "failed to parse header of imported module '{mod_name}' ({}): {e}",
+                                file_path.display()
+                            )))
+                        })?;
+                    if let Some(ref req_ver) = header.version {
+                        muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
+                            .map_err(|e| {
+                                EngineError::Runtime(RuntimeError::new(format!(
+                                    "imported module '{mod_name}' ({}): {e}",
+                                    file_path.display()
+                                )))
+                            })?;
+                    }
+                    let prog = muton_lang::parse(&src)?;
+                    let boundary = header.boundary.as_deref().unwrap_or(&mod_name);
+                    let ir = muton_lang::ir::lower_to_ir(&prog, &self.id, boundary);
+                    let child_base = file_path.parent();
+                    self.resolve_imports(&ir.imports, child_base, loading)?;
+                    let res = scheduler::run_program(
+                        &ir,
+                        &self.graph,
+                        &self.locks,
+                        &self.funcs,
+                        &self.stdio,
+                        self.mode,
+                        &self.anon_counter,
+                    )?;
+                    self.propagate_changes(
+            &res.attached_changes,
+            &res.attached_deletes,
+            &res.attached_freezes,
+        );
+                    self.loaded_imports
+                        .lock()
+                        .expect("loaded_imports poisoned")
+                        .insert(mod_name.clone());
+                }
+                Some(ImportSource::WasmFile(wasm_path)) => {
+                    self.load_wasm_file(&mod_name, &wasm_path)
+                        .map_err(|e| EngineError::Runtime(RuntimeError::new(e)))?;
+                    self.loaded_imports
+                        .lock()
+                        .expect("loaded_imports poisoned")
+                        .insert(mod_name.clone());
+                }
+                Some(ImportSource::GrpcService(endpoint)) => {
+                    self.mount_plugin(&mod_name, endpoint);
+                    self.loaded_imports
+                        .lock()
+                        .expect("loaded_imports poisoned")
+                        .insert(mod_name.clone());
+                }
+                None if is_builtin_virtual_import(&mod_name) => {
+                    self.loaded_imports
+                        .lock()
+                        .expect("loaded_imports poisoned")
+                        .insert(mod_name.clone());
+                }
+                None => {
+                    loading.remove(&mod_name);
+                    return Err(EngineError::Runtime(RuntimeError::new(format!(
+                        "module/plugin '{mod_name}' not found in search paths or Service Mesh"
+                    ))));
+                }
+            }
+            loading.remove(&mod_name);
+        }
+        Ok(())
+    }
+
+    fn find_module_source(
+        &self,
+        path_parts: &[String],
+        base_dir: Option<&Path>,
+    ) -> Option<ImportSource> {
+        let mut rel = PathBuf::new();
+        for p in path_parts {
+            rel.push(p);
+        }
+        let mut candidates_roots: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = base_dir {
+            candidates_roots.push(dir.to_path_buf());
+        }
+        candidates_roots.extend(
+            self.search_paths
+                .read()
+                .expect("search_paths poisoned")
+                .iter()
+                .cloned(),
+        );
+
+        // 1. `.mtn` / `.muton` library files
+        for root in &candidates_roots {
+            for ext in ["mtn", "muton"] {
+                let direct = root.join(&rel).with_extension(ext);
+                if direct.is_file() {
+                    return Some(ImportSource::MutonFile(direct));
+                }
+                let mod_file = root.join(&rel).join(format!("mod.{ext}"));
+                if mod_file.is_file() {
+                    return Some(ImportSource::MutonFile(mod_file));
+                }
+            }
+        }
+
+        // 2. `.wasm` plugin files
+        for root in &candidates_roots {
+            let wasm_file = root.join(&rel).with_extension("wasm");
+            if wasm_file.is_file() {
+                return Some(ImportSource::WasmFile(wasm_file));
+            }
+        }
+
+        // 3. Distributed Service Mesh catalog (network-synced + local OS registry)
+        let mod_name = path_parts.join(".");
+        if let Some(endpoint) = self.resolve_service(&mod_name) {
+            return Some(ImportSource::GrpcService(endpoint));
+        }
+
+        None
+    }
+
+    /// Start a gRPC server exposing this engine's `public` objects and Object Mesh.
+    pub async fn serve_grpc(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+    ) -> Result<(SocketAddr, JoinHandle<()>), String> {
+        let res = mesh::serve_engine(Arc::clone(self), addr).await?;
+        self.is_public_engine.store(true, Ordering::Release);
+        Ok(res)
+    }
+
+    /// Start a gRPC server on either a local Pipe (`pipe://...`, `\\.\pipe\...`, `unix://...`)
+    /// or a TCP socket address (`host:port`).
+    pub async fn serve_grpc_endpoint(
+        self: &Arc<Self>,
+        listen: &str,
+    ) -> Result<(String, JoinHandle<()>), String> {
+        let res = mesh::serve_engine_endpoint(Arc::clone(self), listen).await?;
+        self.is_public_engine.store(true, Ordering::Release);
+        Ok(res)
+    }
+
+    /// Connect to another `mutonse` gRPC server, mounting its `public` objects under
+    /// `mutonse.<remote_engine_id>.*` and subscribing to live mesh updates.
+    pub async fn connect_peer(self: &Arc<Self>, endpoint: impl Into<String>) -> Result<PeerInfo, String> {
+        mesh::connect_peer(Arc::clone(self), endpoint.into()).await
+    }
+
+    /// Load a sandboxed WebAssembly (`.wasm`) plugin from bytes under `namespace`.
+    pub fn load_wasm_bytes(
+        &self,
+        namespace: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let plugin = wasm_plugin::WasmPlugin::from_bytes(bytes)?;
+        self.funcs
+            .write()
+            .expect("func registry poisoned")
+            .wasm_plugins
+            .insert(namespace.into(), plugin);
+        Ok(())
+    }
+
+    /// Load a sandboxed WebAssembly (`.wasm`) plugin from a file path under `namespace`.
+    pub fn load_wasm_file(
+        &self,
+        namespace: impl Into<String>,
+        path: impl AsRef<Path>,
+    ) -> Result<(), String> {
+        let plugin = wasm_plugin::WasmPlugin::from_file(path)?;
+        self.funcs
+            .write()
+            .expect("func registry poisoned")
+            .wasm_plugins
+            .insert(namespace.into(), plugin);
+        Ok(())
+    }
+
+    /// Mount a third-party gRPC plugin locally under a namespace (e.g. `myplugin` -> `http://127.0.0.1:50052`).
+    pub fn mount_plugin(&self, namespace: impl Into<String>, endpoint: impl Into<String>) {
+        self.funcs
+            .write()
+            .expect("func registry poisoned")
+            .grpc_plugins
+            .insert(namespace.into(), endpoint.into());
+    }
+
+    /// Register a gRPC service into this engine's distributed Service Mesh and gossip it
+    /// to all connected peers (both `JoinMesh` subscribers and outbound peers).
+    pub fn register_mesh_service(
+        &self,
+        service_name: impl Into<String>,
+        endpoint: impl Into<String>,
+    ) {
+        let info = ServiceInfo {
+            service_name: service_name.into(),
+            endpoint: endpoint.into(),
+            owner_engine_id: self.id.clone(),
+            unregister: false,
+        };
+        self.mount_plugin(info.service_name.clone(), info.endpoint.clone());
+        self.service_catalog
+            .write()
+            .expect("service_catalog poisoned")
+            .insert(info.service_name.clone(), info.clone());
+        let _ = self.mesh_tx.send(MeshUpdate::Service(info.clone()));
+        self.gossip_service_to_peers(info);
+    }
+
+    /// Unregister a gRPC service from this engine's distributed Service Mesh and gossip
+    /// its departure to all connected peers.
+    pub fn unregister_mesh_service(&self, service_name: &str) -> bool {
+        let removed = self
+            .service_catalog
+            .write()
+            .expect("service_catalog poisoned")
+            .remove(service_name);
+        self.funcs
+            .write()
+            .expect("func registry poisoned")
+            .grpc_plugins
+            .remove(service_name);
+        mesh::unregister_service(service_name);
+
+        if let Some(prev) = removed {
+            let unreg = ServiceInfo {
+                service_name: prev.service_name,
+                endpoint: prev.endpoint,
+                owner_engine_id: self.id.clone(),
+                unregister: true,
+            };
+            let _ = self.mesh_tx.send(MeshUpdate::Service(unreg.clone()));
+            self.gossip_service_to_peers(unreg);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn gossip_service_to_peers(&self, info: ServiceInfo) {
+        let peers_snapshot = self.peers.read().expect("peers lock poisoned").clone();
+        if !peers_snapshot.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                for (_peer_id, peer_ep) in peers_snapshot {
+                    let info_clone = info.clone();
+                    handle.spawn(async move {
+                        let _ = mesh::push_service_announcement(peer_ep, info_clone).await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Learn a service announcement (or unregistration) from a remote peer and re-broadcast if state changed.
+    pub(crate) fn learn_remote_service(&self, info: ServiceInfo) {
+        if info.unregister {
+            let was_present = self
+                .service_catalog
+                .write()
+                .expect("service_catalog poisoned")
+                .remove(&info.service_name)
+                .is_some();
+            if was_present {
+                self.funcs
+                    .write()
+                    .expect("func registry poisoned")
+                    .grpc_plugins
+                    .remove(&info.service_name);
+                let _ = self.mesh_tx.send(MeshUpdate::Service(info));
+            }
+            return;
+        }
+        let is_new = {
+            let mut cat = self
+                .service_catalog
+                .write()
+                .expect("service_catalog poisoned");
+            match cat.get(&info.service_name) {
+                Some(existing) if existing == &info => false,
+                _ => {
+                    cat.insert(info.service_name.clone(), info.clone());
+                    true
+                }
+            }
+        };
+        if is_new {
+            let _ = self.mesh_tx.send(MeshUpdate::Service(info));
+        }
+    }
+
+    /// Disconnect from a connected peer (`mutonse.<id>` or `<id>`) and clean up its mount & owned services.
+    pub fn disconnect_peer(&self, target: &str) -> bool {
+        let peer_id = target.strip_prefix("mutonse.").unwrap_or(target);
+        self.on_peer_disconnected(peer_id)
+    }
+
+    pub(crate) fn on_peer_disconnected(&self, peer_id: &str) -> bool {
+        let existed = self
+            .peers
+            .write()
+            .expect("peers lock poisoned")
+            .remove(peer_id)
+            .is_some();
+        let mount_ns = format!("mutonse.{peer_id}");
+        let mut stale_services = Vec::new();
+        {
+            let mut cat = self
+                .service_catalog
+                .write()
+                .expect("service_catalog poisoned");
+            cat.retain(|name, svc| {
+                if svc.owner_engine_id == peer_id {
+                    stale_services.push(name.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        {
+            let mut funcs = self.funcs.write().expect("func registry poisoned");
+            funcs.grpc_plugins.remove(&mount_ns);
+            for svc_name in stale_services {
+                funcs.grpc_plugins.remove(&svc_name);
+            }
+        }
+        existed
+    }
+
+    /// Resolve a service endpoint from the distributed Service Mesh catalog (falling back to local OS registry).
+    pub fn resolve_service(&self, service_name: &str) -> Option<String> {
+        if let Some(info) = self
+            .service_catalog
+            .read()
+            .expect("service_catalog poisoned")
+            .get(service_name)
+        {
+            return Some(info.endpoint.clone());
+        }
+        mesh::resolve_service(service_name)
+    }
+
+    /// Return all known services (combining distributed Service Mesh catalog and local OS registry).
+    pub fn known_services(&self) -> Vec<ServiceInfo> {
+        let mut merged = self
+            .service_catalog
+            .read()
+            .expect("service_catalog poisoned")
+            .clone();
+        for (name, ep) in mesh::list_services() {
+            merged.entry(name.clone()).or_insert_with(|| ServiceInfo {
+                service_name: name,
+                endpoint: ep,
+                owner_engine_id: self.id.clone(),
+                unregister: false,
+            });
+        }
+        merged.into_values().collect()
+    }
+
+    /// Return all connected peers as `(remote_engine_id, endpoint)`.
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        self.peers
+            .read()
+            .expect("peers lock poisoned")
+            .iter()
+            .map(|(engine_id, endpoint)| PeerInfo {
+                engine_id: engine_id.clone(),
+                endpoint: endpoint.clone(),
+            })
+            .collect()
+    }
+
+    /// Return all `public` objects currently visible in this engine.
+    pub fn public_snapshot(&self, prefix: &str) -> BTreeMap<String, Value> {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .public_snapshot(prefix)
+    }
+
+    pub(crate) fn subscribe_mesh(&self) -> broadcast::Receiver<MeshUpdate> {
+        self.mesh_tx.subscribe()
+    }
+
+    pub(crate) fn mount_peer_objects(
+        &self,
+        remote_id: &str,
+        endpoint: &str,
+        mounted: BTreeMap<String, Value>,
+    ) {
+        self.peers
+            .write()
+            .expect("peers lock poisoned")
+            .insert(remote_id.to_string(), endpoint.to_string());
+        self.funcs
+            .write()
+            .expect("func registry poisoned")
+            .grpc_plugins
+            .insert(format!("mutonse.{remote_id}"), endpoint.to_string());
+        if !mounted.is_empty() {
+            let mut g = self.graph.write().expect("object graph poisoned");
+            g.attach(format!("mount:{remote_id}"), mounted);
+        }
+    }
+
+    /// Execute a `mutonse:<cmd>` administrative command (used by both local REPL and remote `muton_cli`).
+    pub async fn execute_admin_command(self: &Arc<Self>, cmd_line: &str) -> Result<String, String> {
+        let trimmed = cmd_line
+            .trim()
+            .strip_suffix(';')
+            .unwrap_or(cmd_line.trim())
+            .trim();
+        let body = trimmed
+            .strip_prefix("mutonse:")
+            .or_else(|| trimmed.strip_prefix(':'))
+            .unwrap_or(trimmed)
+            .trim();
+        let parts: Vec<&str> = body.split_whitespace().collect();
+        if parts.is_empty() {
+            return Ok(String::new());
+        }
+
+        let mut out = String::new();
+        match parts[0] {
+            "id" => out.push_str(&format!("{}\n", self.id)),
+            "objects" | "ls" => {
+                let snap = self.snapshot();
+                if snap.is_empty() {
+                    out.push_str("(no objects)\n");
+                } else {
+                    for (path, val) in snap {
+                        match self.visibility(&path) {
+                            muton_lang::ast::Visibility::Public => {
+                                out.push_str(&format!("  [public] {path} = {val}\n"))
+                            }
+                            muton_lang::ast::Visibility::Protected => {
+                                out.push_str(&format!("  [protected] {path} = {val}\n"))
+                            }
+                            muton_lang::ast::Visibility::Private => {
+                                out.push_str(&format!("  {path} = {val}\n"))
+                            }
+                        }
+                    }
+                }
+            }
+            "graph" | "history" => {
+                for (id, label, is_cur) in self.history_summary() {
+                    let marker = if is_cur { "*" } else { " " };
+                    out.push_str(&format!(" {marker} #{id} {label}\n"));
+                }
+            }
+            "undo" => {
+                if self.undo() {
+                    out.push_str(&format!("undone (history nodes: {})\n", self.history_len()));
+                } else {
+                    out.push_str("nothing to undo\n");
+                }
+            }
+            "redo" => {
+                if self.redo() {
+                    out.push_str(&format!("redone (history nodes: {})\n", self.history_len()));
+                } else {
+                    out.push_str("nothing to redo\n");
+                }
+            }
+            "commit" => {
+                self.commit();
+                out.push_str("committed current state (undo buffer cleared)\n");
+            }
+            "transact" => {
+                let depth = self.begin_transaction();
+                out.push_str(&format!("transaction started (depth: {depth})\n"));
+            }
+            "rollback" => {
+                if self.rollback_transaction() {
+                    out.push_str("rolled back to transaction savepoint\n");
+                } else {
+                    out.push_str("no active transaction\n");
+                }
+            }
+            "save" => {
+                let path = parts.get(1).copied().unwrap_or(DEFAULT_STATE_FILE);
+                let n = self.save_state(path)?;
+                out.push_str(&format!("saved {n} root object(s) to {path}\n"));
+            }
+            "load" => {
+                let path = parts.get(1).copied().unwrap_or(DEFAULT_STATE_FILE);
+                let n = self.load_state(path)?;
+                out.push_str(&format!("loaded {n} root object(s) from {path}\n"));
+            }
+            "peers" => {
+                let peers = self.peers();
+                if peers.is_empty() {
+                    out.push_str("(no connected peers)\n");
+                } else {
+                    for p in peers {
+                        out.push_str(&format!("  mutonse.{} -> {}\n", p.engine_id, p.endpoint));
+                    }
+                }
+            }
+            "services" => {
+                let services = self.known_services();
+                if services.is_empty() {
+                    out.push_str("(no services registered in Service Mesh)\n");
+                } else {
+                    for svc in services {
+                        if svc.owner_engine_id.is_empty() {
+                            out.push_str(&format!("  {} -> {}\n", svc.service_name, svc.endpoint));
+                        } else {
+                            out.push_str(&format!(
+                                "  {} -> {} (owner: mutonse.{})\n",
+                                svc.service_name, svc.endpoint, svc.owner_engine_id
+                            ));
+                        }
+                    }
+                }
+            }
+            "connect" => {
+                let Some(endpoint) = parts.get(1) else {
+                    return Err("usage: :connect <mutonse.id | http://host:port>".to_string());
+                };
+                let peer = self.connect_peer(*endpoint).await?;
+                out.push_str(&format!(
+                    "connected to mutonse.{} ({})\n",
+                    peer.engine_id, peer.endpoint
+                ));
+            }
+            "disconnect" => {
+                let Some(target) = parts.get(1) else {
+                    return Err("usage: :disconnect <mutonse.id>".to_string());
+                };
+                if self.disconnect_peer(target) {
+                    out.push_str(&format!("disconnected from {target}\n"));
+                } else {
+                    return Err(format!("peer '{target}' is not connected"));
+                }
+            }
+            "plugin" => {
+                let (Some(ns), Some(endpoint)) = (parts.get(1), parts.get(2)) else {
+                    return Err("usage: :plugin <namespace> <http://host:port>".to_string());
+                };
+                self.mount_plugin(*ns, *endpoint);
+                out.push_str(&format!("mounted gRPC plugin '{ns}' -> {endpoint}\n"));
+            }
+            "register" => {
+                let (Some(name), Some(endpoint)) = (parts.get(1), parts.get(2)) else {
+                    return Err("usage: :register <service_name> <http://host:port>".to_string());
+                };
+                self.register_mesh_service(*name, *endpoint);
+                out.push_str(&format!(
+                    "registered mesh service '{name}' -> {endpoint} (broadcasted to connected peers)\n"
+                ));
+            }
+            "unregister" => {
+                let Some(name) = parts.get(1) else {
+                    return Err("usage: :unregister <service_name>".to_string());
+                };
+                if self.unregister_mesh_service(name) {
+                    out.push_str(&format!(
+                        "unregistered mesh service '{name}' (broadcasted to connected peers)\n"
+                    ));
+                } else {
+                    return Err(format!("service '{name}' was not found in Service Mesh"));
+                }
+            }
+            "wasm" => {
+                let (Some(ns), Some(path)) = (parts.get(1), parts.get(2)) else {
+                    return Err("usage: :wasm <namespace> <path/to/plugin.wasm>".to_string());
+                };
+                self.load_wasm_file(*ns, path)?;
+                out.push_str(&format!("loaded Wasm plugin '{ns}' from {path}\n"));
+            }
+            other => {
+                return Err(format!(
+                    "unknown mutonse command ':{other}' (type ':help' for available commands)"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn handle_remote_call(
+        &self,
+        target_path: &str,
+        selector: &str,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        // Engine-level control messages (`mutonse:eval`, `mutonse:undo`, `mutonse:redo`, `mutonse:commit`, `mutonse:uml`)
+        if target_path == "mutonse" || target_path.is_empty() {
+            match selector {
+                "eval" => {
+                    let source = match args.first() {
+                        Some(Value::String(s)) => s.as_str(),
+                        _ => return Err("mutonse:eval expects a string source argument".to_string()),
+                    };
+                    let out = self.run_interactive(source).map_err(|e| e.to_string())?;
+                    if !out.stdout.is_empty() {
+                        return Ok(Value::String(out.stdout));
+                    }
+                    if let Some((_, val)) = out.anonymous_result {
+                        return Ok(val);
+                    }
+                    return Ok(Value::Null);
+                }
+                "undo" => return Ok(Value::Bool(self.undo())),
+                "redo" => return Ok(Value::Bool(self.redo())),
+                "commit" => {
+                    self.commit();
+                    return Ok(Value::Bool(true));
+                }
+                "uml" => {
+                    let source = match args.first() {
+                        Some(Value::String(s)) => s.as_str(),
+                        _ => return Err("mutonse:uml expects a string source argument".to_string()),
+                    };
+                    let kind = match args.get(1) {
+                        Some(Value::String(k)) => match k.as_str() {
+                            "sequence" => muton_lang::uml::UmlKind::Sequence,
+                            "dag" => muton_lang::uml::UmlKind::Dag,
+                            _ => muton_lang::uml::UmlKind::Object,
+                        },
+                        _ => muton_lang::uml::UmlKind::Object,
+                    };
+                    let ast = muton_lang::parse(source).map_err(|e| e.to_string())?;
+                    let ir = muton_lang::ir::lower_to_ir(&ast, &self.id, "mcp");
+                    let diagram = muton_lang::uml::generate_uml(
+                        &ir,
+                        kind,
+                        muton_lang::uml::UmlFormat::Mermaid,
+                    );
+                    return Ok(Value::String(diagram));
+                }
+                _ => {}
+            }
+        }
+
+        let working_copy = self
+            .graph
+            .read()
+            .expect("object graph poisoned")
+            .clone_working_copy();
+        let funcs_snapshot = self.funcs.read().expect("func registry poisoned").clone();
+        let (val, changes) = executor::execute_direct_message(
+            target_path,
+            selector,
+            args,
+            working_copy,
+            &self.id,
+            &funcs_snapshot,
+            &self.stdio,
+        )
+        .map_err(|e| e.message)?;
+
+        if !changes.is_empty() {
+            let pairs: Vec<(String, Value)> = changes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            {
+                let mut g = self.graph.write().expect("object graph poisoned");
+                g.attach(format!("remote_call:{target_path}:{selector}"), changes);
+            }
+            self.propagate_changes(&pairs, &[], &[]);
+        }
+        Ok(val)
+    }
+
+    /// Return the 64-bit content hash (ETag) for `path`.
+    pub fn etag(&self, path: &str) -> u64 {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .etag(path)
+    }
+
+    /// Return the latest HLC timestamp recorded for `path`, or 0.
+    pub fn hlc_of(&self, path: &str) -> u64 {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .hlc_of(path)
+    }
+
+    /// Generate a new HLC timestamp from this engine's clock.
+    pub fn tick_hlc(&self) -> u64 {
+        self.hlc.tick()
+    }
+
+    /// Return whether an object path belongs to a unified `public share` namespace.
+    pub fn is_shared(&self, path: &str) -> bool {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .is_shared(path)
+    }
+
+    pub(crate) fn join_shared_objects(&self, remote_id: &str, shared: BTreeMap<String, Value>) {
+        if shared.is_empty() {
+            return;
+        }
+        let mut g = self.graph.write().expect("object graph poisoned");
+        for path in shared.keys() {
+            g.mark_public(path.clone());
+            if let Some((parent, _)) = path.rsplit_once('.') {
+                if !parent.is_empty() {
+                    g.mark_shared_namespace(parent.to_string());
+                }
+            }
+        }
+        g.attach(format!("share:{remote_id}"), shared);
+    }
+
+    pub(crate) fn apply_mesh_replica_event(
+        &self,
+        origin_id: &str,
+        target_path: String,
+        value: Option<Value>,
+        remote_hlc: u64,
+        is_shared: bool,
+        is_delete: bool,
+        freeze_op: u32,
+    ) {
+        if remote_hlc > 0 {
+            self.hlc.observe(remote_hlc);
+        }
+        let mut g = self.graph.write().expect("object graph poisoned");
+        if !g.should_accept_remote(&target_path, remote_hlc, origin_id) {
+            return;
+        }
+        if is_shared {
+            g.mark_public(target_path.clone());
+            if let Some((parent, _)) = target_path.rsplit_once('.') {
+                if !parent.is_empty() {
+                    g.mark_shared_namespace(parent.to_string());
+                }
+            }
+        }
+        g.record_hlc(target_path.clone(), remote_hlc, origin_id);
+        let mut frozen = g.frozen_paths();
+        match freeze_op {
+            1 => {
+                frozen.insert(target_path.clone());
+            }
+            2 => {
+                frozen.remove(&target_path);
+            }
+            _ => {}
+        }
+        if is_delete {
+            let mut del = BTreeSet::new();
+            del.insert(target_path);
+            g.attach_full(format!("mesh_del:{origin_id}"), BTreeMap::new(), del, frozen);
+        } else if let Some(v) = value {
+            let mut changes = BTreeMap::new();
+            changes.insert(target_path, v);
+            g.attach_full(format!("mesh:{origin_id}"), changes, BTreeSet::new(), frozen);
+        } else if freeze_op != 0 {
+            g.attach_full(
+                format!("mesh_freeze:{origin_id}"),
+                BTreeMap::new(),
+                BTreeSet::new(),
+                frozen,
+            );
+        }
+    }
+
+    pub(crate) fn apply_remote_put(
+        &self,
+        sender_id: &str,
+        path: &str,
+        value: Option<Value>,
+        remote_hlc: u64,
+        expected_etag: u64,
+        is_delete: bool,
+        freeze_op: u32,
+    ) -> Result<(), String> {
+        if remote_hlc > 0 {
+            self.hlc.observe(remote_hlc);
+        }
+        let effective_hlc = if remote_hlc > 0 {
+            remote_hlc
+        } else {
+            self.hlc.tick()
+        };
+
+        let (applied, is_shared) = {
+            let mut g = self.graph.write().expect("object graph poisoned");
+            // Allow `unfreeze` (`freeze_op == 2`) on a frozen shared/public namespace unless `const`
+            if freeze_op == 2 {
+                if g.is_const(path) {
+                    return Err(format!("cannot unfreeze const object '{path}'"));
+                }
+            } else if !g.can_remote_put(path) && !(freeze_op == 1 && g.is_shared(path)) {
+                return Err(format!(
+                    "object '{path}' is not writable or its namespace forbids extension"
+                ));
+            }
+            if expected_etag != 0 {
+                let cur_etag = g.etag(path);
+                if cur_etag != expected_etag {
+                    return Err(format!(
+                        "CAS conflict on '{path}': expected etag {expected_etag:#x}, found {cur_etag:#x}"
+                    ));
+                }
+            }
+            if !g.should_accept_remote(path, remote_hlc, sender_id) {
+                return Ok(());
+            }
+            if !g.is_remotely_accessible(path) {
+                g.mark_public(path);
+            }
+            let shared = g.is_shared(path);
+            g.record_hlc(path, effective_hlc, sender_id);
+            let mut frozen = g.frozen_paths();
+            match freeze_op {
+                1 => {
+                    frozen.insert(path.to_string());
+                }
+                2 => {
+                    frozen.remove(path);
+                }
+                _ => {}
+            }
+            if is_delete {
+                let mut del = BTreeSet::new();
+                del.insert(path.to_string());
+                g.attach_full(format!("remote_del:{sender_id}"), BTreeMap::new(), del, frozen);
+            } else if let Some(v) = value.clone() {
+                let mut changes = BTreeMap::new();
+                changes.insert(path.to_string(), v);
+                g.attach_full(
+                    format!("remote_put:{sender_id}"),
+                    changes,
+                    BTreeSet::new(),
+                    frozen,
+                );
+            } else if freeze_op != 0 {
+                g.attach_full(
+                    format!("remote_freeze:{sender_id}"),
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                    frozen,
+                );
+            }
+            (true, shared)
+        };
+
+        if applied {
+            let _ = self.mesh_tx.send(MeshUpdate::Object {
+                origin_engine_id: sender_id.to_string(),
+                path: path.to_string(),
+                value,
+                is_shared,
+                is_delete,
+                hlc: effective_hlc,
+                freeze_op,
+            });
+        }
+        Ok(())
+    }
+
+    fn propagate_changes(
+        &self,
+        changes: &[(String, Value)],
+        deletes: &[String],
+        freezes: &[(String, bool)],
+    ) {
+        if changes.is_empty() && deletes.is_empty() && freezes.is_empty() {
+            return;
+        }
+        let peers_snapshot = self.peers.read().expect("peers lock poisoned").clone();
+        let mut remote_pushes: Vec<(String, String, Option<Value>, u64, bool, u32)> = Vec::new();
+
+        {
+            let mut g = self.graph.write().expect("object graph poisoned");
+            for (path, val) in changes {
+                let hlc = self.hlc.tick();
+                g.record_hlc(path.clone(), hlc, self.id.clone());
+                let is_shared = g.is_shared(path);
+                if g.is_remotely_accessible(path) || is_shared {
+                    let _ = self.mesh_tx.send(MeshUpdate::Object {
+                        origin_engine_id: self.id.clone(),
+                        path: path.clone(),
+                        value: Some(val.clone()),
+                        is_shared,
+                        is_delete: false,
+                        hlc,
+                        freeze_op: 0,
+                    });
+                }
+
+                if is_shared {
+                    for (_peer_id, endpoint) in &peers_snapshot {
+                        remote_pushes.push((
+                            endpoint.clone(),
+                            path.clone(),
+                            Some(val.clone()),
+                            hlc,
+                            false,
+                            0,
+                        ));
+                    }
+                } else if let Some(after_root) = path.strip_prefix("mutonse.") {
+                    if let Some((peer_id, remote_path)) = after_root.split_once('.') {
+                        if let Some(endpoint) = peers_snapshot.get(peer_id) {
+                            remote_pushes.push((
+                                endpoint.clone(),
+                                remote_path.to_string(),
+                                Some(val.clone()),
+                                hlc,
+                                false,
+                                0,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            for path in deletes {
+                let hlc = self.hlc.tick();
+                g.record_hlc(path.clone(), hlc, self.id.clone());
+                let is_shared = g.is_shared(path);
+                if g.is_remotely_accessible(path) || is_shared {
+                    let _ = self.mesh_tx.send(MeshUpdate::Object {
+                        origin_engine_id: self.id.clone(),
+                        path: path.clone(),
+                        value: None,
+                        is_shared,
+                        is_delete: true,
+                        hlc,
+                        freeze_op: 0,
+                    });
+                }
+                if is_shared {
+                    for (_peer_id, endpoint) in &peers_snapshot {
+                        remote_pushes.push((endpoint.clone(), path.clone(), None, hlc, true, 0));
+                    }
+                }
+            }
+
+            for (path, is_frozen) in freezes {
+                let hlc = self.hlc.tick();
+                g.record_hlc(path.clone(), hlc, self.id.clone());
+                let is_shared = g.is_shared(path);
+                let freeze_op = if *is_frozen { 1 } else { 2 };
+                if g.is_remotely_accessible(path) || is_shared {
+                    let _ = self.mesh_tx.send(MeshUpdate::Object {
+                        origin_engine_id: self.id.clone(),
+                        path: path.clone(),
+                        value: None,
+                        is_shared,
+                        is_delete: false,
+                        hlc,
+                        freeze_op,
+                    });
+                }
+                if is_shared {
+                    for (_peer_id, endpoint) in &peers_snapshot {
+                        remote_pushes.push((
+                            endpoint.clone(),
+                            path.clone(),
+                            None,
+                            hlc,
+                            false,
+                            freeze_op,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !remote_pushes.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                for (endpoint, remote_path, val, hlc, is_delete, freeze_op) in remote_pushes {
+                    let sender = self.id.clone();
+                    handle.spawn(async move {
+                        let _ = mesh::push_remote_put(
+                            endpoint,
+                            sender,
+                            remote_path,
+                            val,
+                            hlc,
+                            0,
+                            is_delete,
+                            freeze_op,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Non-blocking snapshot read of an object path in the Object Graph.
+    pub fn read(&self, path: &str) -> Option<Value> {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .read(path)
+            .cloned()
+    }
+
+    /// Return all objects currently visible in the Object Graph.
+    pub fn snapshot(&self) -> BTreeMap<String, Value> {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .snapshot()
+    }
+
+    /// Check whether an object path is marked `public`.
+    pub fn is_public(&self, path: &str) -> bool {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .is_public(path)
+    }
+
+    /// Return the visibility of an object path (`Private`, `Protected`, or `Public`).
+    pub fn visibility(&self, path: &str) -> muton_lang::ast::Visibility {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .visibility(path)
+    }
+
+    /// Return `(node_id, label, is_current)` for all nodes in the Object Graph.
+    pub fn history_summary(&self) -> Vec<(usize, String, bool)> {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .history_summary()
+    }
+
+    /// Begin an interactive transaction savepoint.
+    pub fn begin_transaction(&self) -> usize {
+        let cursor = self.graph.read().expect("object graph poisoned").cursor();
+        let mut stack = self.tx_stack.lock().expect("tx stack poisoned");
+        stack.push(cursor);
+        stack.len()
+    }
+
+    /// Roll back to the most recent transaction savepoint.
+    pub fn rollback_transaction(&self) -> bool {
+        let savepoint = {
+            let mut stack = self.tx_stack.lock().expect("tx stack poisoned");
+            stack.pop()
+        };
+        match savepoint {
+            Some(sp) => self
+                .graph
+                .write()
+                .expect("object graph poisoned")
+                .rollback_to(sp),
+            None => false,
+        }
+    }
+
+    /// Undo one version in the Object Graph (interactive mode).
+    pub fn undo(&self) -> bool {
+        self.graph.write().expect("object graph poisoned").undo()
+    }
+
+    /// Redo one version in the Object Graph (interactive mode).
+    pub fn redo(&self) -> bool {
+        self.graph.write().expect("object graph poisoned").redo()
+    }
+
+    /// Finalize current Object Graph state and discard Undo buffers (and clear transaction stack).
+    pub fn commit(&self) {
+        self.graph.write().expect("object graph poisoned").commit();
+        self.tx_stack.lock().expect("tx stack poisoned").clear();
+    }
+
+    /// Current number of version nodes held in the Object Graph.
+    pub fn history_len(&self) -> usize {
+        self.graph
+            .read()
+            .expect("object graph poisoned")
+            .history_len()
+    }
+
+    /// Configure a persistence file path: immediately restores root objects if the file exists,
+    /// and automatically saves root objects to this path when `Engine` is dropped.
+    pub fn enable_state_file(&self, path: impl Into<PathBuf>) -> Result<usize, String> {
+        let path = path.into();
+        let restored = self.load_state(&path)?;
+        *self.state_file.write().expect("state_file lock poisoned") = Some(path);
+        Ok(restored)
+    }
+
+    /// Return the currently configured auto-save state file path, if any.
+    pub fn state_file_path(&self) -> Option<PathBuf> {
+        self.state_file
+            .read()
+            .expect("state_file lock poisoned")
+            .clone()
+    }
+
+    /// Serialize the current local root Object Graph state (values, visibility, public namespaces)
+    /// to a binary Protobuf snapshot file (atomically via a temporary file).
+    pub fn save_state(&self, path: impl AsRef<Path>) -> Result<usize, String> {
+        use prost::Message;
+
+        let path = path.as_ref();
+        let (entries, public_namespaces) = {
+            let g = self.graph.read().expect("object graph poisoned");
+            let snap = g.snapshot();
+            let self_prefix = format!("mutonse.{}.", self.id);
+            let mut entries = Vec::new();
+            for (obj_path, val) in snap {
+                // Exclude remote peer mounts (`mutonse.<other_id>.*`)
+                if obj_path.starts_with("mutonse.") && !obj_path.starts_with(&self_prefix) {
+                    continue;
+                }
+                let vis_code = match g.visibility(&obj_path) {
+                    muton_lang::ast::Visibility::Private => 0,
+                    muton_lang::ast::Visibility::Protected => 1,
+                    muton_lang::ast::Visibility::Public => 2,
+                };
+                entries.push(pb::PersistedObjectEntry {
+                    path: obj_path,
+                    value: Some(mesh::value_to_proto(&val)),
+                    visibility: vis_code,
+                });
+            }
+            (entries, g.public_namespaces())
+        };
+
+        let count = entries.len();
+        let payload = pb::RootStateSnapshot {
+            format_version: STATE_FORMAT_VERSION,
+            engine_id: self.id.clone(),
+            objects: entries,
+            public_namespaces,
+        };
+        let bytes = payload.encode_to_vec();
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create directory '{}': {e}", parent.display())
+                })?;
+            }
+        }
+        let tmp_path = path.with_extension("tmp");
+        fs::write(&tmp_path, &bytes)
+            .map_err(|e| format!("failed to write state file '{}': {e}", tmp_path.display()))?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            // Fallback on Windows if rename over existing target fails
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp_path, path).map_err(|e2| {
+                let _ = fs::remove_file(&tmp_path);
+                format!(
+                    "failed to finalize state file '{}' ({err}; retry: {e2})",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(count)
+    }
+
+    /// Restore root Object Graph state from a previously saved Protobuf snapshot file.
+    /// Returns `Ok(0)` if the file does not yet exist.
+    pub fn load_state(&self, path: impl AsRef<Path>) -> Result<usize, String> {
+        use prost::Message;
+
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(0);
+        }
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read state file '{}': {e}", path.display()))?;
+        let snap = pb::RootStateSnapshot::decode(bytes.as_slice())
+            .map_err(|e| format!("failed to decode state file '{}': {e}", path.display()))?;
+        if snap.format_version != STATE_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported state file format version {} (expected {})",
+                snap.format_version, STATE_FORMAT_VERSION
+            ));
+        }
+
+        let old_repl_prefix = format!("mutonse.{}.repl.", snap.engine_id);
+        let new_repl_prefix = format!("mutonse.{}.repl.", self.id);
+
+        let mut restored_objects = Vec::with_capacity(snap.objects.len());
+        for entry in snap.objects {
+            let val = entry
+                .value
+                .as_ref()
+                .map(mesh::proto_to_value)
+                .unwrap_or(Value::Null);
+            let vis = match entry.visibility {
+                1 => muton_lang::ast::Visibility::Protected,
+                2 => muton_lang::ast::Visibility::Public,
+                _ => muton_lang::ast::Visibility::Private,
+            };
+            // Remap previous session's REPL-scoped variables to this engine's ID
+            let remapped_path = if !snap.engine_id.is_empty()
+                && entry.path.starts_with(&old_repl_prefix)
+            {
+                format!("{new_repl_prefix}{}", &entry.path[old_repl_prefix.len()..])
+            } else {
+                entry.path
+            };
+            restored_objects.push((remapped_path, val, vis));
+        }
+
+        let count = self
+            .graph
+            .write()
+            .expect("object graph poisoned")
+            .restore_state(restored_objects, snap.public_namespaces);
+        Ok(count)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if self.is_public_engine.load(Ordering::Acquire) {
+            mesh::unregister_local_endpoint(&self.id);
+        }
+        if let Ok(guard) = self.state_file.read() {
+            if let Some(path) = guard.as_ref() {
+                let _ = self.save_state(path);
+            }
+        }
+    }
+}
+
+enum ImportSource {
+    MutonFile(PathBuf),
+    WasmFile(PathBuf),
+    GrpcService(String),
+}
+
+fn is_builtin_virtual_import(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "muton.io.console"
+            | "muton.stdio"
+            | "muton.fs"
+            | "muton.str"
+            | "muton.math"
+            | "muton.time"
+            | "muton.env"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_hello_world() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.io.console;
+                stdout << "Hello, World!" << endl;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "Hello, World!\n");
+    }
+
+    #[test]
+    fn run_while_loop_promise_dag_and_undo_commit() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                var i = 0;
+                i = i + 5;
+                while (i < 10) {
+                    i = i + 1;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.executed_blocks, 2);
+        assert_eq!(
+            engine.read("mutonse.local.script_1.i"),
+            Some(Value::Int(10))
+        );
+
+        // Undo back to Block 0's output (`i = 5`)
+        assert!(engine.undo());
+        assert_eq!(engine.read("mutonse.local.script_1.i"), Some(Value::Int(5)));
+
+        // Redo forward to Block 1's output (`i = 10`)
+        assert!(engine.redo());
+        assert_eq!(
+            engine.read("mutonse.local.script_1.i"),
+            Some(Value::Int(10))
+        );
+
+        // Commit discards Undo buffers
+        assert!(engine.history_len() > 1);
+        engine.commit();
+        assert_eq!(engine.history_len(), 1);
+        assert_eq!(
+            engine.read("mutonse.local.script_1.i"),
+            Some(Value::Int(10))
+        );
+    }
+
+    #[test]
+    fn run_parallel_blocks_on_distinct_boundaries() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                module space.a { var x = 0; }
+                module space.b { var y = 0; }
+                strict {
+                    space.a.x = 42;
+                }
+                unwarded {
+                    space.b.y = 99;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.executed_blocks, 2);
+        assert_eq!(engine.read("space.a.x"), Some(Value::Int(42)));
+        assert_eq!(engine.read("space.b.y"), Some(Value::Int(99)));
+    }
+
+    #[test]
+    fn fail_fast_does_not_attach_on_division_by_zero() {
+        let engine = Engine::new("local");
+        engine
+            .run_source("module safe.box { var v = 0; } { safe.box.v = 7; }")
+            .unwrap();
+        assert_eq!(engine.read("safe.box.v"), Some(Value::Int(7)));
+
+        let err = engine.run_source("{ safe.box.v = 100; safe.box.v = 1 / 0; }");
+        assert!(err.is_err());
+        // Working copy was discarded without attaching -> original value 7 preserved!
+        assert_eq!(engine.read("safe.box.v"), Some(Value::Int(7)));
+    }
+
+    #[test]
+    fn interactive_repl_persistence_and_transaction_rollback() {
+        let engine = Engine::new("local");
+        engine.run_interactive("var x = 10;").unwrap();
+        engine.run_interactive("x = x + 5;").unwrap();
+        assert_eq!(engine.read("mutonse.local.repl.x"), Some(Value::Int(15)));
+
+        assert_eq!(engine.begin_transaction(), 1);
+        engine.run_interactive("x = 999;").unwrap();
+        assert_eq!(engine.read("mutonse.local.repl.x"), Some(Value::Int(999)));
+
+        assert!(engine.rollback_transaction());
+        assert_eq!(engine.read("mutonse.local.repl.x"), Some(Value::Int(15)));
+    }
+
+    #[test]
+    fn bare_expression_creates_anonymous_object_in_graph() {
+        let engine = Engine::new("local");
+        let out = engine.run_interactive("1 + 1;").unwrap();
+        assert_eq!(
+            out.anonymous_result,
+            Some(("mutonse.local.repl.anonymous_1".to_string(), Value::Int(2)))
+        );
+        assert_eq!(
+            engine.read("mutonse.local.repl.anonymous_1"),
+            Some(Value::Int(2))
+        );
+        assert!(engine.undo());
+        assert_eq!(engine.read("mutonse.local.repl.anonymous_1"), None);
+    }
+
+    #[test]
+    fn spawn_issues_unique_identifier_safe_engine_ids() {
+        let e1 = Engine::spawn();
+        let e2 = Engine::spawn();
+        assert_ne!(e1.id, e2.id);
+        assert!(e1.id.starts_with("e_"));
+        assert!(e1.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        // Engine properties are separate from the root Object Graph memory space
+        assert!(e1.snapshot().is_empty());
+        let out = e1.run_source("stdout << mutonse.id;").unwrap();
+        assert_eq!(out.stdout, e1.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_two_node_mesh_sync_and_remote_put() {
+        let engine_a = Arc::new(Engine::spawn());
+        let engine_b = Arc::new(Engine::spawn());
+
+        // Engine A declares a `public` module, a `protected` module, and a `private` module
+        engine_a
+            .run_source(
+                r#"
+                public module shared.space {
+                    public var count = 10;
+                }
+                protected module guarded.box {
+                    var value = 50;
+                }
+                module internal.vault {
+                    var secret = 99;
+                }
+                "#,
+            )
+            .unwrap();
+
+        // Start Engine A's gRPC server on an ephemeral loopback port
+        assert!(!engine_a.is_engine_public());
+        let (addr_a, _srv) = engine_a
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(engine_a.is_engine_public());
+
+        // Engine B connects to Engine A by `mutonse.<engine_a.id>` via local registry!
+        let peer = engine_b
+            .connect_peer(format!("mutonse.{}", engine_a.id))
+            .await
+            .unwrap();
+        assert_eq!(peer.engine_id, engine_a.id);
+        assert_eq!(peer.endpoint, format!("http://{addr_a}"));
+
+        let mounted_count = format!("mutonse.{}.shared.space.count", engine_a.id);
+        let mounted_secret = format!("mutonse.{}.internal.vault.secret", engine_a.id);
+
+        assert_eq!(engine_b.read(&mounted_count), Some(Value::Int(10)));
+        // Non-public objects are NOT exposed over gRPC
+        assert_eq!(engine_b.read(&mounted_secret), None);
+
+        // 1. Update on Engine A propagates live to Engine B via JoinMesh stream
+        engine_a.run_source("{ shared.space.count = 42; }").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(engine_b.read(&mounted_count), Some(Value::Int(42)));
+
+        // 2. Update mounted remote object on Engine B propagates back to Engine A via PutObject
+        engine_b
+            .run_source(&format!("{{ {mounted_count} = 100; }}"))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(engine_a.read("shared.space.count"), Some(Value::Int(100)));
+
+        // 3. Declaring a brand-new qualified `var` inside Engine A's `public` module from Engine B
+        let new_remote_var = format!("mutonse.{}.shared.space.added", engine_a.id);
+        engine_b
+            .run_source(&format!("var {new_remote_var} = 777;"))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(engine_a.read("shared.space.added"), Some(Value::Int(777)));
+        assert!(engine_a.is_public("shared.space.added"));
+
+        // 4. `protected` module allows reading/writing existing variable, but FORBIDS adding a new variable
+        let guarded_val = format!("mutonse.{}.guarded.box.value", engine_a.id);
+        assert_eq!(engine_b.read(&guarded_val), Some(Value::Int(50)));
+        engine_b
+            .run_source(&format!("{{ {guarded_val} = 55; }}"))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(engine_a.read("guarded.box.value"), Some(Value::Int(55)));
+
+        let forbidden_ext = format!("mutonse.{}.guarded.box.injected", engine_a.id);
+        engine_b
+            .run_source(&format!("var {forbidden_ext} = 999;"))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(engine_a.read("guarded.box.injected"), None);
+    }
+
+    #[test]
+    fn memory_space_messaging_with_colon_functor() {
+        let engine = Engine::new("local");
+        engine
+            .run_interactive(
+                r#"
+                module SampleA {
+                    var x = 1;
+                    var y = 2;
+                }
+                "#,
+            )
+            .unwrap();
+
+        let count_out = engine.run_interactive("SampleA:count;").unwrap();
+        assert_eq!(
+            count_out.anonymous_result.map(|(_, v)| v),
+            Some(Value::Int(2))
+        );
+
+        let ls_out = engine.run_interactive("SampleA:ls;").unwrap();
+        assert_eq!(
+            ls_out.anonymous_result.map(|(_, v)| v),
+            Some(Value::Array(vec![
+                Value::String("SampleA.x".to_string()),
+                Value::String("SampleA.y".to_string()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn func_module_scoped_and_generic_two_stage_resolution() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                SampleA {
+                    var num = 42;
+                    func Count {
+                        out << num;
+                    }
+                }
+                public SampleB {
+                    var count = 7;
+                }
+                func Count<T> {
+                    out << T.count;
+                }
+                func Add<T>(n) {
+                    T.count += n;
+                    out << T.count;
+                }
+                stdout << SampleA:Count << "," << SampleB:Count << "," << SampleB:Add(5);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "42,7,12");
+        assert_eq!(engine.read("SampleB.count"), Some(Value::Int(12)));
+        assert!(engine.is_public("SampleB.count"));
+    }
+
+    #[test]
+    fn contract_enforces_structural_typing_and_fails_fast() {
+        let engine = Engine::new("local");
+        engine
+            .run_interactive(
+                r#"
+                contract Countable {
+                    var count : integer;
+                }
+                GoodObj {
+                    var count = 99;
+                }
+                WrongTypeObj {
+                    var count = "not_a_number";
+                }
+                MissingFieldObj {
+                    var num = 1;
+                }
+                func ReadCount<T : Countable> {
+                    out << T.count;
+                }
+                "#,
+            )
+            .unwrap();
+
+        // Satisfies contract
+        let ok = engine.run_interactive("stdout << GoodObj:ReadCount;").unwrap();
+        assert_eq!(ok.stdout, "99");
+
+        // Wrong field type -> ContractViolation
+        let err_type = engine.run_interactive("WrongTypeObj:ReadCount;");
+        assert!(err_type.is_err());
+        assert!(err_type.unwrap_err().to_string().contains("ContractViolation"));
+
+        // Missing field -> ContractViolation
+        let err_missing = engine.run_interactive("MissingFieldObj:ReadCount;");
+        assert!(err_missing.is_err());
+        assert!(err_missing.unwrap_err().to_string().contains("ContractViolation"));
+    }
+
+    #[test]
+    fn import_resolves_muton_library_files_and_detects_missing_or_circular() {
+        let tmp = std::env::temp_dir().join(format!("muton_import_test_{}", Engine::generate_id()));
+        let pkg_dir = tmp.join("mylib");
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        fs::write(
+            pkg_dir.join("math.mtn"),
+            r#"
+            contract HasVal { var val : integer; }
+            func Double<T : HasVal> {
+                T.val = T.val * 2;
+                out << T.val;
+            }
+            "#,
+        )
+        .unwrap();
+
+        fs::write(pkg_dir.join("cyc_a.muton"), "import mylib.cyc_b;").unwrap();
+        fs::write(pkg_dir.join("cyc_b.muton"), "import mylib.cyc_a;").unwrap();
+
+        let engine = Engine::new("local");
+        engine.add_search_path(&tmp);
+
+        let out = engine
+            .run_source(
+                r#"
+                import mylib.math;
+                Box { var val = 21; }
+                stdout << Box:Double;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "42");
+
+        // Missing module -> clear error
+        let missing = engine.run_source("import mylib.nonexistent;");
+        assert!(missing.is_err());
+        assert!(missing.unwrap_err().to_string().contains("not found"));
+
+        // Circular import -> clear error
+        let cyc = engine.run_source("import mylib.cyc_a;");
+        assert!(cyc.is_err());
+        assert!(cyc.unwrap_err().to_string().contains("circular import"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_native_muton_fs_read_write_exists() {
+        let tmp_file = std::env::temp_dir().join(format!("muton_fs_{}.txt", Engine::generate_id()));
+        let path_str = tmp_file.to_string_lossy().replace('\\', "/");
+
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(&format!(
+                r#"
+                import muton.fs;
+                muton.fs:write("{path_str}", "hello from muton.fs");
+                stdout << muton.fs:exists("{path_str}") << ":" << muton.fs:read("{path_str}");
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "true:hello from muton.fs");
+        let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn stdio_echo_loop_terminates_cleanly_on_eof_and_supports_stderr() {
+        let engine = Engine::new("local");
+        engine.set_stdin("line1\nline2\n");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.stdio;
+                loop { stdout << stdin; }
+                stderr << "done!" << endl;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "line1\nline2\n");
+        assert_eq!(out.stderr, "done!\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_plugin_remote_call_message() {
+        let plugin_engine = Arc::new(Engine::spawn());
+        plugin_engine
+            .run_source(
+                r#"
+                public greeter {
+                    var prefix = "Hello, ";
+                    func Greet(name) {
+                        out << prefix + name + "!";
+                    }
+                }
+                func Multiply(a, b) {
+                    out << a * b;
+                }
+                "#,
+            )
+            .unwrap();
+
+        let (addr, _srv) = plugin_engine
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let client_engine = Arc::new(Engine::spawn());
+
+        // 1. Mount as a third-party gRPC plugin under custom namespace `ext`
+        client_engine.mount_plugin("ext", format!("http://{addr}"));
+        let out = client_engine
+            .run_source(
+                r#"
+                stdout << ext.greeter:Greet("muton") << " / " << ext:Multiply(6, 7);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "Hello, muton! / 42");
+
+        // 2. Also callable via `connect_peer` (`mutonse.<plugin_id>.greeter:Greet(...)`)
+        client_engine
+            .connect_peer(format!("mutonse.{}", plugin_engine.id))
+            .await
+            .unwrap();
+        let out2 = client_engine
+            .run_source(&format!(
+                "stdout << mutonse.{}.greeter:Greet(\"mesh\");",
+                plugin_engine.id
+            ))
+            .unwrap();
+        assert_eq!(out2.stdout, "Hello, mesh!");
+
+        // 3. Forward pipeline `>>`: `"Hello, mutons!" >> ext.curl:Post("https://example.com") >> stdout;`
+        plugin_engine
+            .run_source(
+                r#"
+                public curl {
+                    func Post(url, body) {
+                        out << "POST " + url + " [" + body + "]";
+                    }
+                }
+                "#,
+            )
+            .unwrap();
+        let out3 = client_engine
+            .run_source(
+                r#"
+                "Hello, mutons!" >> ext.curl:Post("https://example.com") >> stdout;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out3.stdout, "POST https://example.com [Hello, mutons!]");
+    }
+
+    #[test]
+    fn wasm_plugin_execution_pipeline_and_trap_safety() {
+        let wasm_bytes = wat::parse_str(
+            r#"
+            (module
+                (func (export "add") (param i64 i64) (result i64)
+                    local.get 0
+                    local.get 1
+                    i64.add)
+                (func (export "div") (param i32 i32) (result i32)
+                    local.get 0
+                    local.get 1
+                    i32.div_s)
+            )
+            "#,
+        )
+        .unwrap();
+
+        let engine = Engine::new("local");
+        engine.load_wasm_bytes("wasm.math", &wasm_bytes).unwrap();
+
+        let out = engine
+            .run_source(
+                r#"
+                stdout << wasm.math:add(10, 32) << " / ";
+                100 >> wasm.math:div(4) >> stdout;
+                "#,
+            )
+            .unwrap();
+        // `100 >> wasm.math:div(4)` passes (4, 100) -> 4/100=0; let's test direct call & pipeline
+        assert_eq!(out.stdout, "42 / 0");
+
+        let out2 = engine
+            .run_source(r#"stdout << wasm.math:div(100, 4);"#)
+            .unwrap();
+        assert_eq!(out2.stdout, "25");
+
+        // Wasm division-by-zero traps cleanly without crashing mutonse!
+        let err = engine.run_source(r#"wasm.math:div(10, 0);"#);
+        assert!(err.is_err());
+        assert!(err.unwrap_err().to_string().contains("Wasm trap"));
+    }
+
+    #[test]
+    fn wasm_protobuf_abi_and_unified_wasm_import() {
+        use prost::Message;
+
+        // Pre-encode a real Protobuf CallMessageResponse returning a String value
+        let resp = pb::CallMessageResponse {
+            ok: true,
+            result: Some(mesh::value_to_proto(&Value::String(
+                "Hello from Wasm Protobuf!".to_string(),
+            ))),
+            error: String::new(),
+        };
+        let resp_bytes = resp.encode_to_vec();
+        let resp_hex: String = resp_bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let resp_len = resp_bytes.len();
+        // Pack (ptr=256, len=resp_len) into i64: (256 << 32) | resp_len
+        let packed: i64 = ((256u64 << 32) | (resp_len as u64)) as i64;
+
+        let wat_src = format!(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (data (i32.const 256) "{resp_hex}")
+                (func (export "muton_alloc") (param i32) (result i32)
+                    i32.const 1024)
+                (func (export "muton_call") (param i32 i32) (result i64)
+                    i64.const {packed})
+            )
+            "#
+        );
+        let wasm_bytes = wat::parse_str(&wat_src).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("muton_wasm_imp_{}", Engine::generate_id()));
+        let pkg_dir = tmp.join("wpkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("greet.wasm"), &wasm_bytes).unwrap();
+
+        let engine = Engine::new("local");
+        engine.add_search_path(&tmp);
+
+        // Unified `import wpkg.greet;` discovers `wpkg/greet.wasm` automatically!
+        let out = engine
+            .run_source(
+                r#"
+                import wpkg.greet;
+                stdout << wpkg.greet:Hello("muton");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "Hello from Wasm Protobuf!");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unified_import_discovers_grpc_service_mesh_plugin() {
+        let svc_engine = Arc::new(Engine::spawn());
+        svc_engine
+            .run_source(
+                r#"
+                func Ping {
+                    out << "pong from service mesh";
+                }
+                "#,
+            )
+            .unwrap();
+
+        let (addr, _srv) = svc_engine
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let svc_name = format!("mesh.svc_{}", svc_engine.id);
+        mesh::register_service(&svc_name, &format!("http://{addr}"));
+
+        let client = Engine::spawn();
+        let out = client
+            .run_source(&format!(
+                r#"
+                import {svc_name};
+                stdout << {svc_name}:Ping;
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "pong from service mesh");
+
+        mesh::unregister_service(&svc_name);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn network_service_mesh_propagates_services_across_mutonse_nodes() {
+        // 1. Standalone plugin node (not registered in local OS file registry!)
+        let plugin_node = Arc::new(Engine::spawn());
+        plugin_node
+            .run_source(
+                r#"
+                func Ping {
+                    out << "pong over network";
+                }
+                "#,
+            )
+            .unwrap();
+        let (plugin_addr, _plugin_srv) = plugin_node
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let plugin_url = format!("http://{plugin_addr}");
+
+        // 2. Hub node A registers `net.ping` in its in-memory Service Mesh catalog
+        //    (without writing to local OS file registry, proving pure gRPC network sync).
+        let hub_a = Arc::new(Engine::spawn());
+        hub_a.register_mesh_service("net.ping", &plugin_url);
+        let (hub_a_addr, _hub_a_srv) = hub_a
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        // 3. Remote node B connects to Hub A over gRPC
+        let remote_b = Arc::new(Engine::spawn());
+        remote_b
+            .connect_peer(&format!("http://{hub_a_addr}"))
+            .await
+            .unwrap();
+
+        // Initial Handshake sync: remote_b already knows `net.ping`!
+        let out_initial = remote_b
+            .run_source(
+                r#"
+                import net.ping;
+                stdout << net.ping:Ping;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_initial.stdout, "pong over network");
+
+        // 4. Live forward gossip (Hub A -> Remote B via JoinMesh stream):
+        //    Register a new service AFTER Remote B is connected.
+        hub_a.register_mesh_service("net.live", &plugin_url);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let out_live = remote_b
+            .run_source(
+                r#"
+                import net.live;
+                stdout << net.live:Ping;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_live.stdout, "pong over network");
+
+        // 5. Reverse gossip (Remote B -> Hub A via AnnounceService RPC):
+        remote_b.register_mesh_service("net.from_b", &plugin_url);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let out_reverse = hub_a
+            .run_source(
+                r#"
+                import net.from_b;
+                stdout << net.from_b:Ping;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_reverse.stdout, "pong over network");
+    }
+
+    #[test]
+    fn root_state_serialization_persists_on_drop_and_restores_on_startup() {
+        let state_path = std::env::temp_dir()
+            .join(format!("muton_state_test_{}.bin", Engine::generate_id()));
+        let _ = fs::remove_file(&state_path);
+
+        // Session 1: starts with non-existent state file -> creates objects -> drops (auto-saves)
+        {
+            let engine1 = Engine::spawn();
+            let restored = engine1.enable_state_file(&state_path).unwrap();
+            assert_eq!(restored, 0);
+
+            engine1
+                .run_interactive(
+                    r#"
+                    var local_x = 123;
+                    public App {
+                        var count = 42;
+                        var title = "hello muton";
+                    }
+                    protected Vault {
+                        var secret = 999;
+                    }
+                    "#,
+                )
+                .unwrap();
+        } // `engine1` dropped here -> automatically serialized to `state_path`!
+
+        assert!(state_path.exists());
+
+        // Session 2: brand new engine with a different ID restores everything on startup!
+        let engine2 = Engine::spawn();
+        let restored = engine2.enable_state_file(&state_path).unwrap();
+        assert_eq!(restored, 4);
+
+        // Module objects and their visibility / public namespaces are preserved
+        assert_eq!(engine2.read("App.count"), Some(Value::Int(42)));
+        assert_eq!(
+            engine2.read("App.title"),
+            Some(Value::String("hello muton".to_string()))
+        );
+        assert_eq!(engine2.read("Vault.secret"), Some(Value::Int(999)));
+        assert_eq!(
+            engine2.visibility("App.count"),
+            muton_lang::ast::Visibility::Public
+        );
+        assert_eq!(
+            engine2.visibility("Vault.secret"),
+            muton_lang::ast::Visibility::Protected
+        );
+
+        // REPL-scoped variable is remapped to the new engine's ID
+        let out = engine2
+            .run_interactive(r#"stdout << local_x << "," << App.count;"#)
+            .unwrap();
+        assert_eq!(out.stdout, "123,42");
+
+        // Disable auto-save before deleting temp file so Drop won't recreate it
+        drop(engine2);
+        let _ = fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn object_builtin_serialize_and_restore_text_binary_file_and_pipeline() {
+        let engine = Engine::new("local");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("muton_obj_ser_{}", Engine::generate_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let txt_file = tmp_dir.join("sample.txt");
+        let bin_file = tmp_dir.join("sample.bin");
+        let txt_path = txt_file.to_string_lossy().replace('\\', "/");
+        let bin_path = bin_file.to_string_lossy().replace('\\', "/");
+
+        let script = format!(
+            r#"
+            SampleA {{
+                var count = 42;
+                var name = "Hello\nmuton";
+                var ratio = 3.5;
+                var active = true;
+            }}
+
+            // 1. In-memory text serialize & restore into SampleB
+            var txt = SampleA:serialize;
+            SampleB:restore(txt);
+
+            // 2. Pipeline shorthand: SampleA -> SampleC
+            SampleA:serialize >> SampleC:restore;
+
+            // 3. In-memory binary serialize & restore into SampleD
+            var bin = SampleA:serialize("binary");
+            SampleD:restore(bin);
+
+            // 4. File-based text & binary serialize + auto-detected restore
+            SampleA:serialize("text", "{txt_path}");
+            FromTxt:restore("{txt_path}");
+
+            SampleA:serialize("{bin_path}");
+            FromBin:restore("{bin_path}");
+
+            stdout << SampleB.count << "," << SampleC.active << "," << SampleD.ratio
+                   << "," << FromTxt.count << "," << FromBin.count;
+            "#
+        );
+
+        let out = engine.run_source(&script).unwrap();
+        assert_eq!(out.stdout, "42,true,3.5,42,42");
+        assert_eq!(
+            engine.read("FromTxt.name"),
+            Some(Value::String("Hello\nmuton".to_string()))
+        );
+        assert_eq!(
+            engine.read("FromBin.name"),
+            Some(Value::String("Hello\nmuton".to_string()))
+        );
+
+        // Verify the binary file actually starts with the MTNB\x01 binary magic
+        let raw_bin = fs::read(&bin_file).unwrap();
+        assert!(raw_bin.starts_with(serializer::BINARY_MAGIC));
+
+        // Verify the text file actually starts with MUTON_TEXT_V1
+        let raw_txt = fs::read_to_string(&txt_file).unwrap();
+        assert!(raw_txt.starts_with(serializer::TEXT_HEADER));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn collection_contract_library_operates_on_objects_as_dictionaries_with_undo() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        let out = engine
+            .run_interactive(
+                r#"
+                import muton.collection;
+
+                User {
+                    var name = "Alice";
+                    var age = 30;
+                }
+
+                // Dynamic bracket assignment & contract-backed Dictionary operations
+                User["role"] = "admin";
+                User:set("team", "core");
+
+                stdout << User:size << "|"
+                       << User:has("role") << "|"
+                       << User:has("missing") << "|"
+                       << User:get("team") << "|"
+                       << User:get_or("missing", "fallback") << "|"
+                       << User["name"];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "4|true|false|core|fallback|Alice");
+
+        // values returns all values ordered by key (age, name, role, team)
+        let vals_out = engine.run_interactive("stdout << User:values;").unwrap();
+        assert_eq!(vals_out.stdout, "[30, Alice, admin, core]");
+
+        // remove deletes a key and is Undo-able in the Object Graph!
+        let rem_out = engine
+            .run_interactive(r#"stdout << User:remove("role") << "," << User:has("role");"#)
+            .unwrap();
+        assert_eq!(rem_out.stdout, "true,false");
+        assert_eq!(engine.read("User.role"), None);
+
+        // Undo restores the deleted key!
+        assert!(engine.undo());
+        assert_eq!(
+            engine.read("User.role"),
+            Some(Value::String("admin".to_string()))
+        );
+
+        // clear removes all keys and is_empty becomes true
+        let clear_out = engine
+            .run_interactive(r#"stdout << User:clear << "," << User:is_empty;"#)
+            .unwrap();
+        assert_eq!(clear_out.stdout, "4,true");
+    }
+
+    #[test]
+    fn serializable_contract_supports_default_objects_and_custom_overrides() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("muton_ser_contract_{}", Engine::generate_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let bin_path = tmp_dir
+            .join("item.bin")
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let out = engine
+            .run_source(&format!(
+                r#"
+                import muton.serializable;
+
+                Item {{
+                    var id = 7;
+                    var label = "sword";
+                }}
+
+                // Custom override of `func serialize` inside a module still satisfies `Serializable`!
+                MaskedUser {{
+                    var name = "Alice";
+                    var secret = "top_secret";
+                    func serialize {{
+                        out << "MUTON_TEXT_V1\nname=s:\"Alice\"\n";
+                    }}
+                }}
+
+                Item:save_binary("{bin_path}");
+                CopyItem:load("{bin_path}");
+
+                var masked = MaskedUser:to_text;
+                PublicUser:load(masked);
+
+                stdout << CopyItem.id << "," << CopyItem.label << "," << PublicUser.name;
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "7,sword,Alice");
+        assert_eq!(engine.read("PublicUser.secret"), None);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn json_library_to_json_and_load_json_with_nested_objects_and_pipeline() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        let out = engine
+            .run_interactive(
+                r#"
+                import muton.collection;
+                import muton.json;
+
+                User {
+                    var name = "Alice";
+                    var age = 30;
+                    profile {
+                        var email = "alice@example.com";
+                    }
+                }
+
+                // to_json serializes nested muton objects into nested JSON
+                var json_str = User:to_json;
+                stdout << json_str;
+
+                // Pipeline round-trip: User -> JSON -> CloneUser
+                User:to_json >> CloneUser:load_json;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            out.stdout,
+            r#"{"age":30,"name":"Alice","profile":{"email":"alice@example.com"}}"#
+        );
+        assert_eq!(
+            engine.read("CloneUser.name"),
+            Some(Value::String("Alice".to_string()))
+        );
+        assert_eq!(engine.read("CloneUser.age"), Some(Value::Int(30)));
+        assert_eq!(
+            engine.read("CloneUser.profile.email"),
+            Some(Value::String("alice@example.com".to_string()))
+        );
+
+        // External JSON string -> LoadJson -> Collection access
+        let ext_out = engine
+            .run_interactive(
+                r#"
+                Config:load_json("{\"host\":\"localhost\",\"port\":8080,\"tags\":[\"a\",\"b\"]}");
+                stdout << Config["host"] << ":" << Config.port << ":" << Config:has("tags");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(ext_out.stdout, "localhost:8080:true");
+    }
+
+    #[test]
+    fn muton_str_native_library_pipeline_and_cached_regex() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.str;
+
+                // Perl-style chained text processing pipeline (`>>` thread-last)
+                "  user_001: alice , user_002: bob  "
+                    >> muton.str:trim
+                    >> muton.str:replace_re("user_\\d+:\\s*", "")
+                    >> muton.str:split_re("\\s*,\\s*")
+                    >> muton.str:join(" & ")
+                    >> muton.str:upper
+                    >> stdout;
+
+                var caps = "id=42,name=muton" >> muton.str:captures("id=(\\d+),name=(\\w+)");
+                var matched = "2026-12-12" >> muton.str:match("^\\d{4}-\\d{2}-\\d{2}$");
+                stdout << "|" << caps[1] << ":" << caps[2] << "|" << matched;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "ALICE & BOB|42:muton|true");
+    }
+
+    #[test]
+    fn transactional_try_retry_and_pipeline_recover_rollback_cleanly() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        // 1. `try { ... } recover (err) { ... }` rolls back partial mutations & stdout
+        let out1 = engine
+            .run_interactive(
+                r#"
+                import muton.collection;
+                import muton.json;
+
+                Account {
+                    var balance = 100;
+                    var status = "ok";
+                }
+
+                try {
+                    Account.balance = 9999;
+                    stdout << "SHOULD_BE_ROLLED_BACK";
+                    var boom = 10 / 0;
+                } recover (err) {
+                    Account.status = "recovered";
+                    stdout << Account.balance << "|" << Account.status << "|" << err.attempts;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out1.stdout, "100|recovered|1");
+        assert_eq!(engine.read("Account.balance"), Some(Value::Int(100)));
+        assert_eq!(
+            engine.read("Account.status"),
+            Some(Value::String("recovered".to_string()))
+        );
+
+        // 2. `retry(3) { ... } recover (err) { ... }` retries 3 times, rolls back each attempt
+        let out2 = engine
+            .run_interactive(
+                r#"
+                retry(3) {
+                    Account.balance = -1;
+                    var fail = 1 / 0;
+                } recover (err) {
+                    stdout << Account.balance << "|" << err.attempts;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out2.stdout, "100|3");
+        assert_eq!(engine.read("Account.balance"), Some(Value::Int(100)));
+
+        // `retry(2)` without `recover` fails fast after 2 attempts
+        let err_no_recover = engine.run_interactive("retry(2) { var x = 1 / 0; }");
+        assert!(err_no_recover.is_err());
+
+        // 3. Pipeline `>> recover (err) { ... }` rolls back and yields fallback value
+        let out3 = engine
+            .run_interactive(
+                r#"
+                Config {
+                    var host = "initial";
+                }
+
+                var res = "__missing_config_999__.json"
+                    >> muton.fs:read
+                    >> Config:load_json
+                    >> recover (err) {
+                        Config:set("host", "localhost");
+                        out << "fallback_used";
+                    };
+
+                stdout << res << "|" << Config.host;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out3.stdout, "fallback_used|localhost");
+    }
+
+    #[test]
+    fn muton_math_native_library_scalar_stats_and_pipeline_recover() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.math;
+
+                var nums = [2, 4, 4, 4, 5, 5, 7, 9];
+                var avg = nums >> muton.math:mean;
+                var sd = nums >> muton.math:stddev;
+                var p = muton.math:pow(2, 10);
+                var g = muton.math:gcd(48, 18);
+                var d = muton.math:dot([1, 2, 3], [4, 5, 6]);
+                var safe_sq = -9 >> muton.math:sqrt >> recover (err) { out << 0; };
+                var pi_ok = muton.math:PI > 3.14;
+
+                stdout << avg << "|" << sd << "|" << p << "|" << g << "|" << d << "|" << safe_sq << "|" << pi_ok;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "5|2|1024|6|32|0|true");
+    }
+
+    #[test]
+    fn const_is_permanent_and_freezable_contract_controls_dynamic_immutability() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        // 1. `const` var and `const` module cannot be modified or unfrozen
+        engine
+            .run_interactive(
+                r#"
+                import muton.freezable;
+
+                const var LIMIT = 100;
+                const Defaults {
+                    var port = 8080;
+                }
+                Config {
+                    var host = "localhost";
+                }
+                "#,
+            )
+            .unwrap();
+
+        assert!(engine.run_interactive("LIMIT = 200;").is_err());
+        assert!(engine.run_interactive("Defaults.port = 9090;").is_err());
+        assert!(engine.run_interactive("Defaults:unfreeze;").is_err());
+
+        // 2. Dynamic `Freezable` contract: freeze -> write fails -> unfreeze -> write succeeds
+        let out = engine
+            .run_interactive(
+                r#"
+                var before = Config:is_freezed;
+                Config:toggle_freeze;
+                var during = Config:is_freezed;
+                var blocked = false;
+                try {
+                    Config.host = "evil";
+                } recover (err) {
+                    blocked = true;
+                }
+                stdout << before << "|" << during << "|" << blocked << "|" << Config.host;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "false|true|true|localhost");
+
+        // unfreeze allows mutation again
+        let out2 = engine
+            .run_interactive(
+                r#"
+                Config:unfreeze;
+                Config.host = "prod.local";
+                stdout << Config:is_freezed << "|" << Config.host;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out2.stdout, "false|prod.local");
+
+        // Undo rolls back both the mutation and the unfreeze back to frozen state!
+        assert!(engine.undo());
+        let out3 = engine
+            .run_interactive("stdout << Config:is_freezed << \"|\" << Config.host;")
+            .unwrap();
+        assert_eq!(out3.stdout, "true|localhost");
+    }
+
+    #[test]
+    fn muton_time_and_env_builtins_calendar_pipeline_and_recover() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+        let out = engine
+            .run_source(
+                r#"
+                import muton.collection;
+                import muton.time;
+                import muton.env;
+
+                // 2024-02-28 (leap year!) + 1 day -> 2024-02-29 (Thu)
+                var leap_next = "2024-02-28T12:30:00Z"
+                    >> muton.time:parse_iso
+                    >> muton.time:add_days(1);
+
+                var iso = leap_next >> muton.time:iso;
+                var wday = leap_next >> muton.time:weekday_name;
+                var made = muton.time:make(2024, 2, 29, 12, 30, 0);
+
+                // env:get and bracket indexing `muton.env[key]` both integrate with `>> recover`
+                var missing = "__MUTON_DEFINITELY_UNSET_VAR__"
+                    >> muton.env:get
+                    >> recover (err) { out << "fallback_env"; };
+                var key_var = "__MUTON_DEFINITELY_UNSET_VAR__";
+                var missing_idx = muton.env[key_var]
+                    >> recover (err) { out << "fallback_idx"; };
+                var path_val = muton.env["PATH"];
+                // `muton.env` also satisfies `contract Dictionary` from `muton.collection`!
+                var has_path = muton.env:has("PATH");
+                var dict_or = muton.env:get_or("__MUTON_DEFINITELY_UNSET_VAR__", "from_dict");
+                var os_name = muton.env:os;
+                var fallback2 = muton.env:get_or("__MUTON_DEFINITELY_UNSET_VAR__", "ok");
+
+                stdout << iso << "|" << wday << "|" << (made == leap_next)
+                       << "|" << missing << "|" << missing_idx << "|" << (path_val != "")
+                       << "|" << has_path << "|" << dict_or
+                       << "|" << fallback2 << "|" << (muton.env:pid > 0)
+                       << "|" << (os_name != "");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "2024-02-29T12:30:00Z|Thu|true|fallback_env|fallback_idx|true|true|from_dict|ok|true|true"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn public_share_unified_namespace_syncs_bidirectionally_across_nodes() {
+        let node_a = Arc::new(Engine::spawn());
+        node_a
+            .run_interactive(
+                r#"
+                public share SharedRoom {
+                    var count = 10;
+                    var topic = "init";
+                }
+                "#,
+            )
+            .unwrap();
+        let (addr_a, _srv_a) = node_a
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let node_b = Arc::new(Engine::spawn());
+        node_b
+            .connect_peer(&format!("http://{addr_a}"))
+            .await
+            .unwrap();
+
+        // Initial join: Node B sees `SharedRoom.*` directly without `mutonse.<id>.` prefix!
+        assert_eq!(node_b.read("SharedRoom.count"), Some(Value::Int(10)));
+        assert_eq!(
+            node_b.read("SharedRoom.topic"),
+            Some(Value::String("init".to_string()))
+        );
+
+        // Node A -> Node B live propagation
+        node_a.run_interactive("SharedRoom.count = 42;").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(node_b.read("SharedRoom.count"), Some(Value::Int(42)));
+
+        // Node B -> Node A bidirectional propagation
+        node_b
+            .run_interactive(r#"SharedRoom.topic = "updated_by_b";"#)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            node_a.read("SharedRoom.topic"),
+            Some(Value::String("updated_by_b".to_string()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hlc_lww_etag_cas_and_remote_delete_sync() {
+        let node_a = Arc::new(Engine::spawn());
+        node_a
+            .run_interactive(
+                r#"
+                public share SharedState {
+                    var versioned = "v1";
+                    var temp = "ephemeral";
+                }
+                "#,
+            )
+            .unwrap();
+        let (addr_a, _srv_a) = node_a
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let ep_a = format!("http://{addr_a}");
+
+        let node_b = Arc::new(Engine::spawn());
+        node_b.connect_peer(&ep_a).await.unwrap();
+        assert_eq!(
+            node_b.read("SharedState.temp"),
+            Some(Value::String("ephemeral".to_string()))
+        );
+
+        // 1. ETag CAS: stale expected_etag fails fast with CAS conflict
+        let current_etag = node_a.etag("SharedState.versioned");
+        let stale_res = mesh::push_remote_put(
+            ep_a.clone(),
+            node_b.id.clone(),
+            "SharedState.versioned".to_string(),
+            Some(Value::String("should_fail".to_string())),
+            node_b.tick_hlc(),
+            current_etag ^ 0xDEAD,
+            false,
+            0,
+        )
+        .await;
+        assert!(stale_res.is_err());
+        assert!(stale_res.unwrap_err().contains("CAS conflict"));
+
+        // Matching expected_etag succeeds!
+        let fresh_hlc = node_b.tick_hlc();
+        mesh::push_remote_put(
+            ep_a.clone(),
+            node_b.id.clone(),
+            "SharedState.versioned".to_string(),
+            Some(Value::String("v2".to_string())),
+            fresh_hlc,
+            current_etag,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            node_a.read("SharedState.versioned"),
+            Some(Value::String("v2".to_string()))
+        );
+
+        // 2. HLC LWW: an older HLC update arriving late is safely ignored
+        mesh::push_remote_put(
+            ep_a.clone(),
+            "stale_peer".to_string(),
+            "SharedState.versioned".to_string(),
+            Some(Value::String("ancient_value".to_string())),
+            fresh_hlc.saturating_sub(1000),
+            0,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            node_a.read("SharedState.versioned"),
+            Some(Value::String("v2".to_string()))
+        );
+
+        // 3. Delete propagation across `public share`
+        node_a
+            .run_interactive(r#"SharedState:delete("temp");"#)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(node_a.read("SharedState.temp"), None);
+        assert_eq!(node_b.read("SharedState.temp"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn service_unregister_gossip_freeze_sync_and_peer_disconnect_cleanup() {
+        let node_a = Arc::new(Engine::spawn());
+        node_a
+            .run_interactive(
+                r#"
+                public share SharedCfg {
+                    var host = "localhost";
+                }
+                "#,
+            )
+            .unwrap();
+        node_a.register_mesh_service("ext.temp_svc", "http://127.0.0.1:59998");
+        let (addr_a, _srv_a) = node_a
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let node_b = Arc::new(Engine::spawn());
+        node_b
+            .connect_peer(&format!("http://{addr_a}"))
+            .await
+            .unwrap();
+
+        // Node B initially discovered `ext.temp_svc`
+        assert!(node_b.resolve_service("ext.temp_svc").is_some());
+
+        // 1. Freeze / Unfreeze propagates across `public share`
+        node_a.run_interactive("SharedCfg:freeze;").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let frozen_on_b = node_b
+            .run_interactive("stdout << SharedCfg:is_freezed;")
+            .unwrap();
+        assert_eq!(frozen_on_b.stdout, "true");
+        assert!(node_b.run_interactive(r#"SharedCfg.host = "blocked";"#).is_err());
+
+        node_a.run_interactive("SharedCfg:unfreeze;").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        node_b
+            .run_interactive(r#"SharedCfg.host = "unlocked";"#)
+            .unwrap();
+        assert_eq!(
+            node_b.read("SharedCfg.host"),
+            Some(Value::String("unlocked".to_string()))
+        );
+
+        // 2. Service unregistration gossips to Node B
+        assert!(node_a.unregister_mesh_service("ext.temp_svc"));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(node_b.resolve_service("ext.temp_svc").is_none());
+
+        // 3. Explicit peer disconnect cleans up peer list and owned services
+        node_a.register_mesh_service("ext.owned_by_a", "http://127.0.0.1:59997");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(node_b.resolve_service("ext.owned_by_a").is_some());
+
+        assert!(node_b.disconnect_peer(&node_a.id));
+        assert!(node_b.peers().is_empty());
+        assert!(node_b.resolve_service("ext.owned_by_a").is_none());
+    }
+
+    #[test]
+    fn message_resolution_enforces_ambiguity_shadowing_and_explicit_qualification() {
+        let tmp = std::env::temp_dir().join(format!("muton_res_test_{}", Engine::generate_id()));
+        let pkg = tmp.join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+
+        fs::write(
+            pkg.join("alpha.mtn"),
+            r#"
+            public func tag<T> {
+                out << "alpha:" + (string)T.val;
+            }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("beta.mtn"),
+            r#"
+            public func tag<T> {
+                out << "beta:" + (string)T.val;
+            }
+            "#,
+        )
+        .unwrap();
+
+        let engine = Engine::new("local");
+        engine.add_search_path(&tmp);
+
+        engine
+            .run_interactive(
+                r#"
+                import pkg.alpha;
+                import pkg.beta;
+
+                Item {
+                    var val = 42;
+                }
+                OwnedItem {
+                    var val = 7;
+                    func tag {
+                        out << "owned:" + (string)val;
+                    }
+                }
+                "#,
+            )
+            .unwrap();
+
+        // 1. Sibling imports with same func name -> Fail-Fast AmbiguousMessage!
+        let amb = engine.run_interactive("Item:tag;");
+        assert!(amb.is_err());
+        assert!(amb.unwrap_err().to_string().contains("AmbiguousMessage"));
+
+        // 2. Explicit qualified calls disambiguate cleanly (and bypass L1 when desired)
+        let qual_out = engine
+            .run_interactive(
+                r#"
+                stdout << Item:pkg.alpha.tag << "|"
+                       << Item:pkg.beta.tag << "|"
+                       << OwnedItem:tag << "|"
+                       << OwnedItem:pkg.beta.tag;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(qual_out.stdout, "alpha:42|beta:42|owned:7|beta:7");
+
+        // 3. L3 (script-local func) shadows L4 (imports) cleanly, while explicit still reaches L4
+        let shadow_out = engine
+            .run_interactive(
+                r#"
+                func tag<T> {
+                    out << "local:" + (string)T.val;
+                }
+                stdout << Item:tag << "|" << Item:pkg.alpha.tag;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(shadow_out.stdout, "local:42|alpha:42");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_header_directives_version_encoding_and_boundary() {
+        let engine = Engine::new("local");
+
+        // 1. Valid header sets explicit file memory boundary (`my.app.name`)
+        let out = engine
+            .run_source(
+                r#"
+                //! muton:version 0.1.0
+                //! muton:encoding utf-8
+                //! muton:boundary my.app.name
+
+                var greeting = "hello";
+                stdout << greeting;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "hello");
+        assert_eq!(
+            engine.read("mutonse.local.my.app.name.greeting"),
+            Some(Value::String("hello".to_string()))
+        );
+
+        // 2. Version mismatch fails fast before execution
+        let err = engine
+            .run_source(
+                r#"
+                //! muton:version 9.0.0
+                stdout << "should not run";
+                "#,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("VersionMismatch"),
+            "unexpected error: {err}"
+        );
+
+        // 3. `//! muton:...` after code body starts is ignored as a regular comment
+        let out2 = engine
+            .run_source(
+                r#"
+                var ok = 1;
+                //! muton:version 9.9.9
+                //! muton:unknown ignored
+                stdout << ok;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out2.stdout, "1");
+
+        // 4. `run_file` decodes raw bytes according to `//! muton:encoding` (latin1 & UTF-8 BOM)
+        let tmp = std::env::temp_dir().join(format!(
+            "muton_header_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let latin1_file = tmp.join("cafe.mtn");
+        let mut raw = b"//! muton:version 0.1.0\n//! muton:encoding latin1\n//! muton:boundary cafe.app\nvar label = \"caf".to_vec();
+        raw.push(0xE9); // 'é' in ISO-8859-1
+        raw.extend_from_slice(b"\";\nstdout << label;\n");
+        fs::write(&latin1_file, &raw).unwrap();
+
+        let file_out = engine.run_file(&latin1_file).unwrap();
+        assert_eq!(file_out.stdout, "café");
+        assert_eq!(
+            engine.read("mutonse.local.cafe.app.label"),
+            Some(Value::String("café".to_string()))
+        );
+
+        // 5. Unsupported encoding fails fast
+        let bad_enc_file = tmp.join("bad_enc.mtn");
+        fs::write(&bad_enc_file, b"//! muton:encoding ebcdic\nvar x = 1;\n").unwrap();
+        let bad_err = engine.run_file(&bad_enc_file).unwrap_err();
+        assert!(
+            bad_err.to_string().contains("unsupported encoding"),
+            "unexpected error: {bad_err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn remote_cli_attach_exec_snippet_and_admin_commands() {
+        let server = Arc::new(Engine::new("srv_attach"));
+        let (addr, _handle) = server
+            .serve_grpc("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let ep = format!("http://{addr}");
+
+        let mut client = mesh::RemoteClient::connect(&ep).await.unwrap();
+        assert_eq!(client.engine_id, "srv_attach");
+
+        // 1. Interactive snippet execution creates state on the remote muton_se
+        let out = client
+            .exec_snippet(
+                r#"
+                public app {
+                    var count = 10;
+                }
+                stdout << app.count;
+                "#,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "10");
+
+        // 2. Subsequent interactive snippet sees persisted state & mutates it
+        let out2 = client
+            .exec_snippet("app.count = 42; stdout << app.count;", true)
+            .await
+            .unwrap();
+        assert_eq!(out2.stdout, "42");
+
+        // 3. `:ls` and `:id` over gRPC inspect the remote Object Graph
+        let id_out = client.exec_command("id").await.unwrap();
+        assert_eq!(id_out.trim(), "srv_attach");
+
+        let ls_out = client.exec_command("ls").await.unwrap();
+        assert!(ls_out.contains("[public] app.count = 42"), "ls_out={ls_out}");
+
+        // 4. `:undo` over gRPC rolls back the remote Object Graph cleanly
+        let undo_out = client.exec_command("undo").await.unwrap();
+        assert!(undo_out.contains("undone"));
+        let ls_after_undo = client.exec_command("ls").await.unwrap();
+        assert!(
+            ls_after_undo.contains("[public] app.count = 10"),
+            "ls_after_undo={ls_after_undo}"
+        );
+
+        // 5. Re-attaching by local registry ID (`mutonse.srv_attach`) also succeeds
+        let mut client_by_id = mesh::RemoteClient::connect("mutonse.srv_attach")
+            .await
+            .unwrap();
+        assert_eq!(client_by_id.engine_id, "srv_attach");
+        let check = client_by_id
+            .exec_snippet("stdout << app.count;", true)
+            .await
+            .unwrap();
+        assert_eq!(check.stdout, "10");
+    }
+
+    #[tokio::test]
+    async fn local_pipe_grpc_default_discovery_and_id_attach() {
+        let pipe_id = format!("pipe_test_{}", std::process::id());
+        let server = Arc::new(Engine::new(pipe_id.clone()));
+        let default_ep = mesh::default_pipe_endpoint(&pipe_id);
+        assert_eq!(default_ep, format!("pipe://muton_se_{pipe_id}"));
+
+        let (bound_ep, server_handle) = server.serve_grpc_endpoint(&default_ep).await.unwrap();
+        assert_eq!(bound_ep, default_ep);
+
+        // 1. `muton_cli ps` backend (`list_local_pipe_ids`) lists the active engine ID
+        let listed = mesh::list_local_pipe_ids();
+        assert!(
+            listed.iter().any(|id| id == &pipe_id),
+            "expected '{pipe_id}' in local pipe list, got: {listed:?}"
+        );
+
+        // 2. `muton_cli attach <ID>` resolves directly to `pipe://muton_se_<ID>` over gRPC
+        let mut client = mesh::RemoteClient::connect(&pipe_id).await.unwrap();
+        assert_eq!(client.engine_id, pipe_id);
+        assert_eq!(client.endpoint, default_ep);
+
+        let out = client
+            .exec_snippet("public pipe_obj { var msg = \"via-pipe\"; } stdout << pipe_obj.msg;", true)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "via-pipe");
+
+        let ls = client.exec_command("ls").await.unwrap();
+        assert!(ls.contains("[public] pipe_obj.msg = via-pipe"), "ls={ls}");
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn loop_define_once_and_multiple_positional_conditions() {
+        let engine = Engine::new("local");
+
+        // 1. Multiple `condition` statements at top & middle (loop-and-a-half),
+        //    plus `define` placed after code still executes only once before loop starts.
+        let out = engine
+            .run_source(
+                r#"
+                var log = "";
+                loop {
+                    condition i < 10;
+                    i += 1;
+                    condition i != 4;
+                    var step = i * 10;
+                    log = log + (string)step + ",";
+                    define var i = 0;
+                }
+                stdout << log;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "10,20,30,");
+
+        // 2. Trailing `condition` behaves like post-test (`do-while`)
+        let out2 = engine
+            .run_source(
+                r#"
+                var ran = 0;
+                loop {
+                    define var n = 0;
+                    ran += 1;
+                    n += 1;
+                    condition n < 0;
+                }
+                stdout << ran;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out2.stdout, "1");
+    }
+
+    #[test]
+    fn streamable_contract_dispatches_shl_and_shr_without_breaking_bitshift() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(std_dir);
+
+        let out = engine
+            .run_source(
+                r#"
+                import muton.streamable;
+
+                logger {
+                    var buf = "";
+                    func write(v) {
+                        buf = buf + (string)v;
+                    }
+                }
+
+                func emit_twice<T : Streamable>(msg) {
+                    T << msg << msg;
+                }
+
+                // 1. Chained `<<` on a Streamable object
+                logger << "hello" << " " << "world";
+
+                // 2. Forward pipeline `>>` through a Streamable sink into stdout
+                var relayed = "!" >> logger;
+
+                // 3. Contract-constrained generic functor using `T << ...`
+                logger:emit_twice("*");
+
+                // 4. Regular integer bit-shifts remain unaffected
+                var shifted = 1 << 4;
+
+                stdout << logger.buf << "|" << relayed << "|" << shifted;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "hello world!**|!|16");
+
+        // 5. Non-Streamable object fails fast on `<T : Streamable>` contract
+        let err = engine
+            .run_source(
+                r#"
+                import muton.streamable;
+                plain_obj { var x = 1; }
+                plain_obj:write_to("nope");
+                "#,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Streamable") || err.to_string().contains("write"),
+            "unexpected error: {err}"
+        );
+    }
+}

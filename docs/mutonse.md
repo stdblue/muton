@@ -1,0 +1,103 @@
+# muton script engine (`mutonse`) 仕様書（実行環境仕様）
+
+**`mutonse`**（muton script engine）は、オブジェクトの海を構成し、`muton script` から変換された処理機（ブロック）をマルチスレッドで安全に実行するランタイム環境です。  
+設計方針：**「直ぐに書け、すぐ止まる。」「よく止まる、すぐ直る」「遅いけど、楽しい。」**
+
+---
+
+## 1. オブジェクトの海とメモリ空間
+
+- 複数の `mutonse` インスタンスが **オブジェクトの海** を構成する。
+- **オブジェクト ＝ 名前空間 ＝ メモリバウンダリー ＝ ロック単位（`warding`）**。
+- 各 `mutonse` は起動時に一意かつ muton 識別子として有効なエンジン ID（例: `e_<16桁16進数>`）を発行する。`mutonse` のプロパティ（`mutonse.id`、公開設定 `private`/`public` 等）はエンジン設定として管理され、ルートメモリ空間（オブジェクトグラフ）とは分離される。
+- REPL やエンジン内における `this` は自身のルートメモリ空間（`mutonse.<engine_id>`）を指す。
+- 各オブジェクトは `mutonse.<engine_id>.<path>` 形式の完全修飾パスで識別され、他エンジンが生成したオブジェクト空間へ接続する際の接続先名前空間として `mutonse.<target_engine_id>` を用いる。
+- スクリプト実行時に生成された一時変数（`anonymous_script_GUID` 配下）は、スクリプト実行完了後に解放される。
+
+---
+
+## 2. オブジェクトグラフ・Undo/Redo・`commit`
+
+- `mutonse` は処理適用ごとに「実行前」と「実行後」のオブジェクト更新をシーングラフ状のツリー（**オブジェクトグラフ**）として保持する。
+- 副作用を伴う操作は、実行前のメモリ状態をクローンして加工し、完了後にオブジェクトグラフへアタッチする。
+- 前状態を保持・切替できるため **Undo / Redo** を実現する。
+- メモリ肥大化を防ぐため、`commit` によって現在のオブジェクトグラフを確定し、不要な Undo バッファーを削除する。
+  - **通常のスクリプト実行（非 REPL）**: 明示的な `commit` / `undo` / `transact` は使用せず、`try` / `retry` / `>> recover` による失敗時ロールバックが**実行状態で発生する唯一の rollback 処理**となる（回復修飾子なしの失敗時はクローンをアタッチせず Fail-Fast 停止）。
+  - **インタラクティブ実行（対話環境）**: `mutonse` に対するメッセージング（`mutonse:ls` / `mutonse:commit` / `mutonse:undo` / `mutonse:transact` 等、REPL 省略形 `:ls` / `:commit`）として操作機能を提供する。
+
+---
+
+## 3. 実行パイプライン（6 ステップ）と Promise スケジューラ
+
+`mutonse` は受け取ったブロック群を以下の手順で実行する：
+
+1. スクリプトをブロック化（処理機を生成）。
+2. ブロック外部から参照するオブジェクト（`[in]`）を明確化。
+3. ブロック外部へ加工・出力するオブジェクト（`[out]`）を明確化。
+4. 対象オブジェクトをオブジェクトグラフ上にコピー。
+5. スレッドプールからスレッドを取得し、ブロックを実行（LLVM JIT / `inkwell`）。
+6. 出力となるオブジェクトをオブジェクトグラフにアタッチ。
+
+### 依存解決と並列化
+- ブロック間にデータ依存（`[out]` → `[in]` 等）がある場合は、**Promise のような依存チェーン（DAG）** を形成して順次実行する。
+- 依存関係のないブロック同士はスレッドプール上で並列実行する。
+
+---
+
+## 4. 並行制御・ロックモデル
+
+### 4.1 ロックモード（デフォルト vs `strict`）
+- **同一スクリプト内の Promise 依存チェーン**: 前ブロックの `[out]` アタッチ完了を待機。
+- **依存関係のない別スレッド／別スクリプトからのアクセス**:
+  - **デフォルト**: Read はロックしない（オブジェクトグラフの実行前バージョンを非ブロッキング参照）。Write は排他ロック。
+  - **`strict` 修飾子**: 処理完了まで Read / Write / 参照すべてを排他ロック。
+
+### 4.2 ロック粒度（`warding`）
+- **デフォルト（`warding` 有効）**: 対象変数が属する **親メモリバウンダリー全体** を排他ロックする。
+- **`warding` 解除時**: 親バウンダリーに意図ロック（共有）＋対象変数に排他ロックを掛ける階層ロックにより、同一バウンダリー内の別変数への並列アクセスを安全に許可する。
+- デッドロック回避のため、複数ロックは正規化順序（ID 昇順等）で取得する。
+
+---
+
+## 5. gRPC によるエンジン間共有とオブジェクトメッシュ
+
+- **`mutonse` 自身の公開レベル**: デフォルトは `private`（外部非公開・gRPC 未起動）。`--public` 指定時（または対話コマンド `:public`）のみ gRPC サーバを起動し、ローカルレジストリへ登録して外部接続を受け付ける。
+- 同一マシン内（およびネットワーク上）で公開起動した `mutonse` 同士は **gRPC**（Rust 実装: `tonic` + `prost`）で相互通信する。
+- 公開レベルが `public` のオブジェクトは、他の `mutonse` からも gRPC 経由で取得・変更できる。
+- **オブジェクトメッシュ（Object Mesh）と同期モデル**:
+  - `public` オブジェクトは他ノードから `mutonse.<owner_id>.*` としてマウント（所有者明示型）、`public share` 宣言された名前空間はプレフィックスなしの統合名前空間として複数 `mutonse` 間で双方向ジョイン同期される（更新・`:delete` 削除・`:freeze`/`:unfreeze` 凍結状態のすべてを伝搬）。
+  - **プロトコル分離とクリーンアップ**: プラグイン呼び出しは最小の単一 RPC サービス `MutonPlugin`（`CallMessage`）に分離し、エンジン終了時のローカルレジストリ自動削除・`:unregister` サービス離脱ゴシップ・ピア切断時（`:disconnect` 含む）の自動クリーンアップを備える。
+  - **新旧判定（HLC `u64`）**: 上位 48bit（Unix ms）＋下位 16bit（論理カウンタ）の Hybrid Logical Clock と `origin_engine_id` による全順序 LWW で、バージョン番号の爆発や再起動時の逆行なしに古い更新を自動無視する。
+  - **競合検知（ETag 64bit コンテンツハッシュ）**: 値と凍結状態から決定的に算出する ETag を `PutObjectRequest.expected_etag` に添えることで、楽観的ロック（CAS）による競合検知→Fail-Fast（`retry / recover` での再試行）を実現する。
+- リモート通信の失敗・タイムアウト時は、実行中のクローンをオブジェクトグラフへアタッチせず破棄して安全に停止する（「よく止まる、すぐ直る」）。
+
+---
+
+## 6. ライブラリ・ネイティブ拡張アーキテクチャ（詳細は [extensions.md](extensions.md)）
+
+muton スクリプト側からはすべて統一的なメッセージング構文（`<namespace>:<func>(args...)`）で呼び出し、裏側を以下の 3 層で使い分ける：
+
+1. **基本拡張（Wasm プラグイン — `wasmi`）**: 単一 `.wasm` ファイルによるポータブルかつサンドボックス隔離された計算拡張（トラップしても `mutonse` 本体は落ちない）。※ C-ABI FFI（`.dll`/`.so`）は安全性（「よく止まる、すぐ直る」）の観点から当面非推奨とする。
+2. **サードパーティ拡張（gRPC プラグイン）**: `MutonseMesh` と同系統の gRPC 経由で任意の言語（Rust / Python / Go / C++ 等）から機能提供（プロセス分離により「よく止まる、すぐ直る」を維持）。
+3. **OS ネイティブ・高速処理（Rust 組み込み `NativeRegistry`）**: `muton.stdio`、`muton.fs`、`muton.memmap` など、低レイテンシ・OS 直接アクセスが必要な基盤機能。
+
+---
+
+## 7. LLVM JIT 実行基盤（Rust + `inkwell`）
+
+- 処理系の実装言語は Rust、JIT バックエンドは LLVM（`inkwell`）。
+- 初期 MVP ではタグ付き動的値（`Value` 型）＋型推論情報の保持から構築し、段階的に Julia 方式の実行時型特化 JIT コンパイルへ拡張する。
+
+---
+
+## 8. ルートオブジェクト状態のシリアライゼーション
+
+- `mutonse` は起動時にルートオブジェクト状態（値・可視性 `private`/`protected`/`public`・`public` 名前空間）を Protobuf バイナリスナップショット（`RootStateSnapshot`、デフォルト `.mutonse_state.bin`）から自動復元し、終了時に原子的に保存する（一時ファイル経由のリネーム）。
+- 他ノードからマウントしたリモートコピー（`mutonse.<other_id>.*`）は保存対象から除外し、前回セッションの REPL 変数は新しいエンジン ID へ自動リマップされる。
+- CLI オプション：`--state <file>` で保存先を指定、`--no-state` で無効化。REPL からは `:save [file]` / `:load [file]` で手動保存・復元も可能。
+- **オブジェクト単位の基本メソッド（`:serialize` / `:restore`）と `contract Serializable`**:
+  - すべてのオブジェクト／名前空間に対し、テキスト形式（`MUTON_TEXT_V1`）または Protobuf バイナリ形式（`MTNB\x01`）で保存・復元できる。
+  - 標準ライブラリ `std/muton/serializable.mtn` で `public contract Serializable { func serialize; func restore(data); }` を定義し、`to_text` / `to_binary` / `save_text` / `save_binary` / `load` を提供（各オブジェクト内で `func serialize` を定義してカスタム出力へオーバーライド可能）。
+  - JSON 変換は言語構文（`{ "k": v }` 等）へ混ぜず、標準ライブラリ `std/muton/json.mtn`（`to_json` / `load_json`、内部は `Serializable` ＋ `muton.json` ネイティブ）として独立提供。コレクション操作は `std/muton/collection.mtn`（`contract Collection` / `Dictionary`）に統一。
+  - インメモリ返却：`Obj:serialize`（テキスト）/ `Obj:serialize("binary")`（バイナリ）→ `Target:restore(data)`（パイプライン `Obj:serialize >> Target:restore;` も可）。
+  - ファイル保存・復元：`Obj:serialize("text", "a.txt")` / `Obj:serialize("binary", "a.bin")`（拡張子 `.bin` は自動バイナリ判定）→ `Target:restore("a.bin")`（ヘッダによりテキスト／バイナリを自動判別して復元、Object Graph 経由のため Undo 可能）。

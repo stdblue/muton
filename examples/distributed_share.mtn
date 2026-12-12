@@ -1,0 +1,20 @@
+// muton v0.1.0 Example: Unified distributed namespace (`public share`)
+//
+// Try across two terminals:
+//   Terminal A:
+//     cargo run -p muton-cli -- repl --public 127.0.0.1:50051
+//     muton> public share shared_room { var count = 10; var topic = "hello"; }
+//
+//   Terminal B:
+//     cargo run -p muton-cli -- repl
+//     muton> :connect http://127.0.0.1:50051
+//     muton> stdout << shared_room.count << ":" << shared_room.topic << endl;
+//     muton> shared_room.count = 42;   // Syncs back to Terminal A via HLC/ETag!
+
+public share shared_room {
+    var count = 10;
+    var topic = "muton-mesh";
+}
+
+stdout << "shared_room ready -> count=" << shared_room.count
+       << ", topic=" << shared_room.topic << endl;

@@ -5,4 +5,3 @@
 import muton.io.console;
 
 stdout << "Hello, World!" << endl;
-

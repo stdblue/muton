@@ -1,0 +1,86 @@
+# 標準ライブラリ & 契約リファレンス (`docs/stdlib.md`)
+
+`muton` の標準機能は、言語コアを肥大化させないために **第 0 層（`.mtn` 契約ライブラリ）** と **第 3 層（Rust ネイティブライブラリ）** に整理されています。
+
+---
+
+## 1. 第 0 層：`.mtn` 契約ライブラリ（`std/muton/`）
+
+### `muton.collection`（[collection.mtn](../std/muton/collection.mtn)）
+`muton` では **すべてのオブジェクト／名前空間がそのまま辞書（Dictionary）** です。
+
+- **基本プリミティブ（全オブジェクト共通）**: `Obj["key"]`, `Obj["key"] = val`, `:count`, `:keys`, `:delete(key)`, `:len`, `:push(item)`
+- **契約**:
+  - `Collection { func count; }`
+  - `Dictionary { func keys; func delete(key); }`
+- **提供 `func<T>`**:
+  - `size` / `is_empty`（`<T : Collection>`）
+  - `has(key)` / `get(key)` / `get_or(key, fallback)` / `set(key, value)` / `remove(key)` / `values` / `clear`（`<T : Dictionary>`）
+
+### `muton.serializable`（[serializable.mtn](../std/muton/serializable.mtn)）
+オブジェクト単位のテキスト（`MUTON_TEXT_V1`）／Protobuf バイナリ（`MTNB\x01`）永続化を提供します。
+
+- **契約**: `Serializable { func serialize; func restore(data); }`
+- **提供 `func<T : Serializable>`**: `to_text`, `to_binary`, `save_text(path)`, `save_binary(path)`, `load(path_or_data)`
+- モジュール内に `func serialize { ... }` を定義すると、カスタム形式へ自然にオーバーライドできます。
+
+### `muton.freezable`（[freezable.mtn](../std/muton/freezable.mtn)）
+解除不可の `const` とは別に、動的な書き込み保護スイッチを提供します（凍結状態も Object Graph で Undo 可能）。
+
+- **契約**: `Freezable { func freeze; func unfreeze; func is_freezed; }`
+- **組み込みメッセージ**: `:freeze`, `:unfreeze`, `:is_freezed`
+- **提供 `func<T : Freezable>`**: `toggle_freeze`
+
+### `muton.json`（[json.mtn](../std/muton/json.mtn)）
+`muton` の `{ ... }` を JSON リテラルと混同させないため、JSON 変換は独立ライブラリとして提供されます。
+
+- **提供 `func<T : Serializable>`**:
+  - `to_json`: ネストしたオブジェクト空間を JSON 文字列へ変換
+  - `load_json(json_str)`: 外部 JSON 文字列をオブジェクト空間へ展開（`>>` パイプライン対応）
+
+### `muton.streamable`（[streamable.mtn](../std/muton/streamable.mtn)）
+任意のオブジェクト空間をストリーム演算子（`<<` / `>>`）の受け手として扱うための標準契約を提供します。
+
+- **契約**:
+  - `Streamable { func write(val); }`
+  - `ReadableStream { func read; }`
+- **提供 `func<T : Streamable>`**: `write_to(val)`
+- `func write(v)` を定義したオブジェクトは、`obj << a << b;` や `val >> obj >> stdout;` のようにストリーム演算子へ直接接続できます（変数宣言 `var x << ...` には適用されません）。
+
+---
+
+## 2. 第 3 層：Rust ネイティブ高速ライブラリ
+
+### `muton.stdio` / `muton.io.console`
+- ストリーム：`stdout << expr`, `stderr << expr`, `stdin >> var_or_stream`, `endl`
+- メッセージ：`stdin:read_line`（EOF 時 `null`）
+
+### `muton.fs`
+- `muton.fs:exists(path) -> bool`
+- `muton.fs:read(path) -> string`
+- `muton.fs:write(path, content) -> bool`
+
+### `muton.str`（`crates/muton-str` — SIMD・キャッシュ正規表現）
+Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)$ 正規表現＋文字列ライブラリ（`>>` スレッドラスト対応）。
+
+- **単項**: `trim(s)`, `upper(s)`, `lower(s)`, `len(s)`, `lines(s)`
+- **検索・分割・結合**: `split(delim, s)`, `join(delim, arr)`, `contains(needle, s)`, `starts_with(pre, s)`, `ends_with(suf, s)`, `replace(from, to, s)`, `slice(start, end, s)`
+- **正規表現（コンパイル済みキャッシュ）**: `match(pat, s)`, `replace_re(pat, rep, s)`, `split_re(pat, s)`, `find_all(pat, s)`, `captures(pat, s)`
+
+### `muton.math`（`crates/muton-math` — 数値・統計・ベクトル）
+- **定数（大文字）**: `PI`, `E`, `TAU`
+- **スカラー**: `abs`, `floor`, `ceil`, `round`, `trunc`, `sign`, `sqrt`, `cbrt`, `exp`, `ln`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `deg`, `rad`, `pow`, `min`, `max`, `clamp`
+- **整数**: `gcd(a, b)`, `lcm(a, b)`, `factorial(n)`
+- **配列統計・ベクトル**: `sum(xs)`, `mean(xs)`, `median(xs)`, `variance(xs)`, `stddev(xs)`, `min_all(xs)`, `max_all(xs)`, `dot(a, b)`
+
+### `muton.time`（UTC カレンダー・タイムスタンプ）
+- **取得**: `now`, `now_ms`
+- **変換・生成**: `iso([ts])`, `date([ts])`, `parse_iso(str)`, `make(y, m, d, [h, mi, s])`
+- **要素分解**: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `weekday_name`
+- **演算・待機**: `add_days(d, ts)`, `add_hours(h, ts)`, `add_secs(s, ts)`, `diff_secs(a, b)`, `sleep_ms(ms)`
+
+### `muton.env`（読み取り専用 OS 環境バウンダリー）
+`muton.env["PATH"]` のようなブラケットアクセスや `muton.collection` の `Dictionary` 契約（`has`, `get`, `get_or`, `keys`）に対応しています（書き込み・削除は Fail-Fast で拒否）。
+
+- **環境変数**: `get(key)`, `get_or(key, fallback)`, `has(key)`, `keys`
+- **プロセス／OS**: `cwd`, `os`, `arch`, `args`, `pid`

@@ -1,0 +1,15 @@
+// muton standard JSON library (`import muton.json;`)
+//
+// muton intentionally avoids JSON-style `{ "k": v }` object literals in core syntax
+// to keep `{ ... }` unambiguously dedicated to muton object/block spaces.
+// JSON conversion is provided here as library functions over `Serializable`.
+
+import muton.serializable;
+
+public func to_json<T : Serializable> {
+    out << muton.json:from_text(T:serialize);
+}
+
+public func load_json<T : Serializable>(json_str) {
+    out << T:restore(muton.json:to_text(json_str));
+}

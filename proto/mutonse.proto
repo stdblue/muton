@@ -1,0 +1,164 @@
+syntax = "proto3";
+
+package mutonse.v1;
+
+// Minimal single-RPC interface for stateless third-party gRPC plugins
+// (e.g. `muton-plugin-curl`, `muton-plugin-dapr`, Python/Go/C# extensions).
+service MutonPlugin {
+  rpc CallMessage (CallMessageRequest) returns (CallMessageResponse);
+}
+
+service MutonseMesh {
+  // Exchange engine IDs and capabilities.
+  rpc Handshake (HandshakeRequest) returns (HandshakeResponse);
+
+  // Fetch all public objects currently visible in this engine.
+  rpc GetPublicObjects (GetPublicRequest) returns (ObjectSnapshot);
+
+  // Modify a public object on this engine (attaches to its Object Graph).
+  rpc PutObject (PutObjectRequest) returns (PutObjectResponse);
+
+  // Join the Object Mesh to receive live updates for public objects.
+  rpc JoinMesh (JoinMeshRequest) returns (stream MeshEvent);
+
+  // Invoke a functor/message on a remote mutonse or third-party gRPC plugin.
+  rpc CallMessage (CallMessageRequest) returns (CallMessageResponse);
+
+  // Announce a gRPC plugin service into the connected Service Mesh.
+  rpc AnnounceService (ServiceEntry) returns (PutObjectResponse);
+
+  // Execute a muton script snippet on this mutonse (used by remote `muton_cli`).
+  rpc ExecSnippet (ExecSnippetRequest) returns (ExecSnippetResponse);
+
+  // Execute a `mutonse:<cmd>` administrative command (used by remote `muton_cli`).
+  rpc ExecCommand (ExecCommandRequest) returns (ExecCommandResponse);
+}
+
+message ServiceEntry {
+  string service_name = 1;
+  string endpoint = 2;
+  string owner_engine_id = 3;
+  bool unregister = 4;
+}
+
+message HandshakeRequest {
+  string client_engine_id = 1;
+}
+
+message HandshakeResponse {
+  string engine_id = 1;
+  string version = 2;
+  repeated ServiceEntry services = 3;
+}
+
+message GetPublicRequest {
+  string namespace_prefix = 1;
+}
+
+message ObjectEntry {
+  string path = 1;
+  ValueProto value = 2;
+  bool is_shared = 3;
+  uint64 hlc = 4;
+}
+
+message ObjectSnapshot {
+  string engine_id = 1;
+  repeated ObjectEntry entries = 2;
+}
+
+message PutObjectRequest {
+  string sender_engine_id = 1;
+  string path = 2;
+  ValueProto value = 3;
+  uint64 hlc = 4;
+  uint64 expected_etag = 5;
+  bool is_delete = 6;
+  uint32 freeze_op = 7; // 0 = None, 1 = Freeze, 2 = Unfreeze
+}
+
+message PutObjectResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message JoinMeshRequest {
+  string client_engine_id = 1;
+  string namespace_prefix = 2;
+}
+
+message MeshEvent {
+  string origin_engine_id = 1;
+  string path = 2;
+  ValueProto value = 3;
+  ServiceEntry service = 4;
+  bool is_shared = 5;
+  bool is_delete = 6;
+  uint64 hlc = 7;
+  uint32 freeze_op = 8; // 0 = None, 1 = Freeze, 2 = Unfreeze
+}
+
+message CallMessageRequest {
+  string sender_engine_id = 1;
+  string target_path = 2;
+  string selector = 3;
+  repeated ValueProto args = 4;
+}
+
+message CallMessageResponse {
+  bool ok = 1;
+  ValueProto result = 2;
+  string error = 3;
+}
+
+message ExecSnippetRequest {
+  string source = 1;
+  bool interactive = 2;
+}
+
+message ExecSnippetResponse {
+  bool ok = 1;
+  string stdout = 2;
+  string stderr = 3;
+  string anonymous_path = 4;
+  ValueProto anonymous_value = 5;
+  string error = 6;
+}
+
+message ExecCommandRequest {
+  string command = 1;
+}
+
+message ExecCommandResponse {
+  bool ok = 1;
+  string output = 2;
+  string error = 3;
+}
+
+message PersistedObjectEntry {
+  string path = 1;
+  ValueProto value = 2;
+  uint32 visibility = 3; // 0 = Private, 1 = Protected, 2 = Public
+}
+
+message RootStateSnapshot {
+  uint32 format_version = 1;
+  string engine_id = 2;
+  repeated PersistedObjectEntry objects = 3;
+  repeated string public_namespaces = 4;
+}
+
+message ValueList {
+  repeated ValueProto items = 1;
+}
+
+message ValueProto {
+  oneof kind {
+    int64 int_val = 1;
+    double float_val = 2;
+    string string_val = 3;
+    bool bool_val = 4;
+    bool null_val = 5;
+    ValueList array_val = 6;
+  }
+}

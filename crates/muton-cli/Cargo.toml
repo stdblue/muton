@@ -1,0 +1,18 @@
+[package]
+name = "muton-cli"
+version.workspace = true
+edition.workspace = true
+description = "CLI entrypoint for muton"
+
+[[bin]]
+name = "muton_cli"
+path = "src/main.rs"
+
+[features]
+default = []
+llvm-jit = ["mutonse/llvm-jit"]
+
+[dependencies]
+muton-lang = { path = "../muton-lang" }
+mutonse = { path = "../mutonse" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

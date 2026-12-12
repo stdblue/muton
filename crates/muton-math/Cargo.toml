@@ -1,0 +1,7 @@
+[package]
+name = "muton-math"
+version.workspace = true
+edition.workspace = true
+description = "High-performance numerical, trigonometric, and statistical library for muton (muton.math)"
+
+[dependencies]
