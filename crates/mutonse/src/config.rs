@@ -195,6 +195,96 @@ impl RuntimeConfig {
         }
         Some(auth::default_state_file_path(engine_id))
     }
+
+    /// Load an existing named profile from `<user_data_dir>/profiles/<name>.conf`.
+    pub fn from_profile(name: &str) -> Result<Self, String> {
+        let path = auth::profile_file_path(name);
+        Self::from_file(&path)
+    }
+
+    /// Load `<user_data_dir>/profiles/<name>.conf`, or create it with a newly generated
+    /// unique `engine_id` and `permanent = false` if it does not yet exist.
+    /// Returns `(config, created)`.
+    pub fn load_or_create_profile(name: &str) -> Result<(Self, bool), String> {
+        let path = auth::profile_file_path(name);
+        if path.is_file() {
+            let mut cfg = Self::from_file(&path)?;
+            if cfg.engine_id.is_none() {
+                cfg.engine_id = Some(crate::Engine::generate_id());
+                cfg.save_profile(name)?;
+            }
+            return Ok((cfg, false));
+        }
+        let cfg = Self {
+            engine_id: Some(crate::Engine::generate_id()),
+            permanent: false,
+            ..Self::default()
+        };
+        cfg.save_profile(name)?;
+        Ok((cfg, true))
+    }
+
+    /// Persist this `RuntimeConfig` to `<user_data_dir>/profiles/<name>.conf`.
+    pub fn save_profile(&self, name: &str) -> Result<PathBuf, String> {
+        let base = auth::user_data_dir();
+        auth::ensure_private_dir(&base)?;
+        let dir = auth::profiles_dir();
+        auth::ensure_private_dir(&dir)?;
+        let path = auth::profile_file_path(name);
+        fs::write(&path, self.to_conf_string())
+            .map_err(|e| format!("failed to write profile '{}': {e}", path.display()))?;
+        auth::restrict_file_permissions(&path);
+        Ok(path)
+    }
+
+    /// Serialize this `RuntimeConfig` into `key = value` profile format.
+    pub fn to_conf_string(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        writeln!(out, "# muton engine launch profile").unwrap();
+        if let Some(ref id) = self.engine_id {
+            writeln!(out, "engine_id = {id}").unwrap();
+        }
+        writeln!(out, "permanent = {}", self.permanent).unwrap();
+        if let Some(ref listen) = self.listen {
+            writeln!(out, "listen = {listen}").unwrap();
+        }
+        let mode_str = match self.mode {
+            ExecutionMode::Interpreter => "interpreter",
+            ExecutionMode::LlvmJit => "jit",
+        };
+        writeln!(out, "mode = {mode_str}").unwrap();
+        if self.no_state {
+            writeln!(out, "state_file = none").unwrap();
+        } else if let Some(ref sf) = self.state_file {
+            writeln!(out, "state_file = {sf}").unwrap();
+        }
+        if let Some(ref sd) = self.state_dir {
+            writeln!(out, "state_dir = {sd}").unwrap();
+        }
+        if !self.search_paths.is_empty() {
+            writeln!(out, "search_path = {}", self.search_paths.join(", ")).unwrap();
+        }
+        if !self.peers.is_empty() {
+            writeln!(out, "peer = {}", self.peers.join(", ")).unwrap();
+        }
+        for script in &self.load_scripts {
+            writeln!(out, "load = {script}").unwrap();
+        }
+        out
+    }
+}
+
+/// Find the profile name associated with `engine_id`, if any.
+pub fn find_profile_by_engine_id(engine_id: &str) -> Option<String> {
+    for name in auth::list_profiles() {
+        if let Ok(cfg) = RuntimeConfig::from_profile(&name) {
+            if cfg.engine_id.as_deref() == Some(engine_id) {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 fn strip_quotes(s: &str) -> &str {
@@ -261,5 +351,45 @@ mod tests {
 
         cfg.no_state = true;
         assert_eq!(cfg.resolve_state_file("e_alpha"), None);
+    }
+
+    #[test]
+    fn profile_to_conf_string_roundtrip() {
+        let orig = RuntimeConfig {
+            engine_id: Some("e_1234567890abcdef".to_string()),
+            permanent: true,
+            listen: Some("127.0.0.1:50051".to_string()),
+            mode: ExecutionMode::LlvmJit,
+            state_file: None,
+            state_dir: Some("./states".to_string()),
+            no_state: false,
+            search_paths: vec!["./std".to_string(), "./lib".to_string()],
+            peers: vec!["http://127.0.0.1:50052".to_string()],
+            load_scripts: vec!["./boot.mtn".to_string()],
+        };
+        let serialized = orig.to_conf_string();
+        let parsed = RuntimeConfig::parse_str(&serialized).unwrap();
+        assert_eq!(parsed, orig);
+    }
+
+    #[test]
+    fn load_or_create_profile_and_reverse_lookup() {
+        let unique = format!("test_prof_{}", crate::Engine::generate_id());
+        let path = auth::profile_file_path(&unique);
+        let _ = fs::remove_file(&path);
+
+        let (cfg1, created1) = RuntimeConfig::load_or_create_profile(&unique).unwrap();
+        assert!(created1);
+        assert!(!cfg1.permanent);
+        let id = cfg1.engine_id.clone().expect("auto-generated engine_id");
+
+        let (cfg2, created2) = RuntimeConfig::load_or_create_profile(&unique).unwrap();
+        assert!(!created2);
+        assert_eq!(cfg2.engine_id.as_deref(), Some(id.as_str()));
+
+        assert!(auth::list_profiles().contains(&unique));
+        assert_eq!(find_profile_by_engine_id(&id).as_deref(), Some(unique.as_str()));
+
+        let _ = fs::remove_file(&path);
     }
 }

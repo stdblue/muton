@@ -2,8 +2,6 @@ mod repl;
 
 use std::env;
 use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
 use std::process::{self, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,11 +14,13 @@ fn print_usage() {
         mutonse::ENGINE_VERSION
     );
     eprintln!("Usage:");
+    eprintln!("  muton_cli [--profile <name>] [--permanent] [--token <token>]");
     eprintln!("  muton_cli ps");
+    eprintln!("  muton_cli profiles");
     eprintln!("  muton_cli attach [--token <token>] <ID | pipe://... | http://host:port>");
-    eprintln!("  muton_cli stop   [--token <token>] <ID | pipe://... | http://host:port>... | --all");
-    eprintln!("  muton_cli repl   [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--state <file> | --state-dir <dir> | --no-state]");
-    eprintln!("  muton_cli run    [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
+    eprintln!("  muton_cli stop   [--profile <name>] [--token <token>] [<ID | endpoint>... | --all]");
+    eprintln!("  muton_cli repl   [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--state <file> | --state-dir <dir> | --no-state]");
+    eprintln!("  muton_cli run    [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
     eprintln!("  muton_cli parse  <file | -e source>");
     eprintln!("  muton_cli ir     <file | -e source>");
     eprintln!("  muton_cli uml    [--kind object|sequence|dag] [--format mermaid|plantuml] <file | -e source>");
@@ -49,7 +49,7 @@ fn read_source(args: &[String]) -> String {
     }
 }
 
-fn resolve_muton_se_binary() -> PathBuf {
+fn resolve_muton_se_binary() -> std::path::PathBuf {
     let bin_name = if cfg!(windows) {
         "muton_se.exe"
     } else {
@@ -63,17 +63,18 @@ fn resolve_muton_se_binary() -> PathBuf {
             }
         }
     }
-    PathBuf::from(bin_name)
+    std::path::PathBuf::from(bin_name)
 }
 
-fn spawn_muton_se_and_wait() -> Result<String, String> {
-    let new_id = mutonse::Engine::spawn().id.clone();
+fn spawn_muton_se_for_profile(profile_name: &str, engine_id: &str) -> Result<String, String> {
     let bin = resolve_muton_se_binary();
 
     let mut cmd = Command::new(&bin);
     cmd.arg("--permanent")
+        .arg("--profile")
+        .arg(profile_name)
         .arg("--engine-id")
-        .arg(&new_id)
+        .arg(engine_id)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -89,117 +90,106 @@ fn spawn_muton_se_and_wait() -> Result<String, String> {
 
     cmd.spawn().map_err(|e| {
         format!(
-            "failed to launch '{}' (--permanent): {e}",
-            bin.display()
+            "failed to launch '{}' (--permanent --profile {}): {e}",
+            bin.display(),
+            profile_name
         )
     })?;
 
-    // Wait for `pipe://muton_se_<new_id>` to become visible
+    // Wait for `pipe://muton_se_<engine_id>` to become visible
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if mutonse::mesh::list_local_pipe_ids()
             .iter()
-            .any(|id| id == &new_id)
+            .any(|id| id == engine_id)
         {
-            return Ok(new_id);
+            return Ok(engine_id.to_string());
         }
         thread::sleep(Duration::from_millis(50));
     }
 
     Err(format!(
-        "timed out waiting for muton_se '{new_id}' pipe to start"
+        "timed out waiting for muton_se '{engine_id}' pipe to start"
     ))
 }
 
-fn interactive_default_attach() {
-    let running = mutonse::mesh::list_local_pipe_ids();
-    match running.len() {
-        0 => {
-            print!("No running muton_se instance found. Start a new muton_se and attach? [Y/n]: ");
-            let _ = io::stdout().flush();
-            let mut answer = String::new();
-            if io::stdin().read_line(&mut answer).is_err() {
-                return;
-            }
-            let ans = answer.trim().to_ascii_lowercase();
-            if ans.is_empty() || ans == "y" || ans == "yes" {
-                println!("Starting muton_se...");
-                match spawn_muton_se_and_wait() {
-                    Ok(id) => repl::run_remote_repl(&id, None),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        process::exit(1);
-                    }
-                }
-            }
+fn launch_profile_session(profile_name: &str, force_permanent: bool, token: Option<&str>) {
+    let (cfg, created) = match mutonse::config::RuntimeConfig::load_or_create_profile(profile_name) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(1);
         }
-        1 => {
-            let target = &running[0];
-            print!("Running muton_se instance found: '{target}'. Attach? [Y/n/new]: ");
-            let _ = io::stdout().flush();
-            let mut answer = String::new();
-            if io::stdin().read_line(&mut answer).is_err() {
-                return;
-            }
-            let ans = answer.trim().to_ascii_lowercase();
-            if ans.is_empty() || ans == "y" || ans == "yes" {
-                repl::run_remote_repl(target, None);
-            } else if ans == "new" {
-                println!("Starting muton_se...");
-                match spawn_muton_se_and_wait() {
-                    Ok(id) => repl::run_remote_repl(&id, None),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        process::exit(1);
-                    }
-                }
-            }
-        }
-        _ => {
-            println!("Running muton_se instances:");
-            for (idx, id) in running.iter().enumerate() {
-                println!("  {}) {id}", idx + 1);
-            }
-            println!("  n) Start a new muton_se instance");
-            print!("Select instance [1]: ");
-            let _ = io::stdout().flush();
+    };
+    let engine_id = cfg
+        .engine_id
+        .clone()
+        .unwrap_or_else(mutonse::Engine::generate_id);
+    if created {
+        println!(
+            "Created profile '{profile_name}' (engine_id: {engine_id})."
+        );
+    }
 
-            let mut choice = String::new();
-            if io::stdin().read_line(&mut choice).is_err() {
-                return;
-            }
-            let trimmed = choice.trim();
-            if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("new") {
-                println!("Starting muton_se...");
-                match spawn_muton_se_and_wait() {
-                    Ok(id) => repl::run_remote_repl(&id, None),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        process::exit(1);
-                    }
-                }
-            } else {
-                let idx = if trimmed.is_empty() {
-                    1usize
-                } else {
-                    match trimmed.parse::<usize>() {
-                        Ok(n) if n >= 1 && n <= running.len() => n,
-                        _ => {
-                            eprintln!("error: invalid selection '{trimmed}'");
-                            process::exit(1);
-                        }
-                    }
-                };
-                repl::run_remote_repl(&running[idx - 1], None);
-            }
+    let running = mutonse::mesh::list_local_pipe_ids();
+    if running.iter().any(|id| id == &engine_id) {
+        // Already running -> attach without auto-stopping on exit.
+        repl::run_remote_repl(&engine_id, token, false);
+        return;
+    }
+
+    let keep_permanent = force_permanent || cfg.permanent;
+    if keep_permanent {
+        println!("Starting permanent muton_se for profile '{profile_name}' ({engine_id})...");
+    } else {
+        println!("Starting muton_se for profile '{profile_name}' ({engine_id})...");
+    }
+    match spawn_muton_se_for_profile(profile_name, &engine_id) {
+        Ok(id) => repl::run_remote_repl(&id, token, !keep_permanent),
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(1);
         }
     }
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        interactive_default_attach();
+    if args.is_empty() || args[0].starts_with('-') {
+        let mut profile_name = mutonse::auth::DEFAULT_PROFILE_NAME.to_string();
+        let mut force_permanent = false;
+        let mut token: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-h" | "--help" => {
+                    print_usage();
+                    return;
+                }
+                "--profile" => {
+                    i += 1;
+                    let Some(name) = args.get(i) else {
+                        eprintln!("error: missing profile name after '--profile'");
+                        process::exit(1);
+                    };
+                    profile_name = name.clone();
+                }
+                "--permanent" => {
+                    force_permanent = true;
+                }
+                "--token" => {
+                    i += 1;
+                    token = args.get(i).cloned();
+                }
+                other => {
+                    eprintln!("error: unknown option '{other}'");
+                    print_usage();
+                    process::exit(1);
+                }
+            }
+            i += 1;
+        }
+        launch_profile_session(&profile_name, force_permanent, token.as_deref());
         return;
     }
 
@@ -209,7 +199,37 @@ fn main() {
         }
         "ps" => {
             for id in mutonse::mesh::list_local_pipe_ids() {
-                println!("{id}");
+                if let Some(profile) = mutonse::config::find_profile_by_engine_id(&id) {
+                    println!("{id} (profile: {profile})");
+                } else {
+                    println!("{id}");
+                }
+            }
+        }
+        "profiles" => {
+            let profiles = mutonse::auth::list_profiles();
+            if profiles.is_empty() {
+                println!(
+                    "(no profiles yet; default profile will be created on first launch in {})",
+                    mutonse::auth::profiles_dir().display()
+                );
+            } else {
+                let running = mutonse::mesh::list_local_pipe_ids();
+                for name in profiles {
+                    match mutonse::config::RuntimeConfig::from_profile(&name) {
+                        Ok(cfg) => {
+                            let id = cfg.engine_id.as_deref().unwrap_or("-");
+                            let state = if running.iter().any(|r| r == id) {
+                                "running"
+                            } else {
+                                "stopped"
+                            };
+                            let perm = if cfg.permanent { "permanent" } else { "ephemeral" };
+                            println!("  {name:<16} engine_id={id}  [{state}, {perm}]");
+                        }
+                        Err(err) => println!("  {name:<16} (invalid: {err})"),
+                    }
+                }
             }
         }
         "attach" => {
@@ -233,11 +253,12 @@ fn main() {
                 eprintln!("Usage: muton_cli attach [--token <token>] <ID | pipe://... | http://host:port>");
                 process::exit(1);
             };
-            repl::run_remote_repl(&target, token.as_deref());
+            repl::run_remote_repl(&target, token.as_deref(), false);
         }
         "stop" => {
             let mut token: Option<String> = None;
             let mut stop_all = false;
+            let mut profile_opt: Option<String> = None;
             let mut targets: Vec<String> = Vec::new();
             let mut i = 1;
             while i < args.len() {
@@ -245,6 +266,14 @@ fn main() {
                     "--token" => {
                         i += 1;
                         token = args.get(i).cloned();
+                    }
+                    "--profile" => {
+                        i += 1;
+                        let Some(name) = args.get(i) else {
+                            eprintln!("error: missing profile name after '--profile'");
+                            process::exit(1);
+                        };
+                        profile_opt = Some(name.clone());
                     }
                     "--all" => {
                         stop_all = true;
@@ -259,6 +288,22 @@ fn main() {
                 }
                 i += 1;
             }
+            if let Some(ref pname) = profile_opt {
+                match mutonse::config::RuntimeConfig::from_profile(pname) {
+                    Ok(cfg) => {
+                        if let Some(id) = cfg.engine_id {
+                            targets.push(id);
+                        } else {
+                            eprintln!("error: profile '{pname}' has no engine_id");
+                            process::exit(1);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("error: failed to load profile '{pname}': {err}");
+                        process::exit(1);
+                    }
+                }
+            }
             if stop_all {
                 targets = mutonse::mesh::list_local_pipe_ids();
                 if targets.is_empty() {
@@ -267,9 +312,20 @@ fn main() {
                 }
             }
             if targets.is_empty() {
-                eprintln!("error: missing engine ID/endpoint or '--all' after 'stop'");
-                eprintln!("Usage: muton_cli stop [--token <token>] <ID | pipe://... | http://host:port>... | --all");
-                process::exit(1);
+                // Default: stop the `default` profile engine if present.
+                match mutonse::config::RuntimeConfig::from_profile(
+                    mutonse::auth::DEFAULT_PROFILE_NAME,
+                ) {
+                    Ok(cfg) => {
+                        if let Some(id) = cfg.engine_id {
+                            targets.push(id);
+                        }
+                    }
+                    Err(_) => {
+                        println!("no default profile or running muton_se instance specified");
+                        return;
+                    }
+                }
             }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -319,17 +375,22 @@ fn main() {
             }
         }
         "repl" => {
-            let mut mode = mutonse::jit::ExecutionMode::Interpreter;
-            let mut engine_id: Option<String> = None;
-            let mut listen_addr: Option<String> = None;
+            let mut profile_name: Option<String> = None;
+            let mut mode_override: Option<mutonse::jit::ExecutionMode> = None;
+            let mut engine_id_override: Option<String> = None;
+            let mut listen_override: Option<String> = None;
             let mut attach_target: Option<String> = None;
             let mut token: Option<String> = None;
-            let mut state_file: Option<String> = None;
-            let mut state_dir: Option<String> = None;
-            let mut no_state = false;
+            let mut state_file_override: Option<String> = None;
+            let mut state_dir_override: Option<String> = None;
+            let mut no_state_override: Option<bool> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile_name = args.get(i).cloned();
+                    }
                     "--attach" => {
                         i += 1;
                         attach_target = args.get(i).cloned();
@@ -338,40 +399,40 @@ fn main() {
                         i += 1;
                         token = args.get(i).cloned();
                     }
-                    "--jit" => mode = mutonse::jit::ExecutionMode::LlvmJit,
+                    "--jit" => mode_override = Some(mutonse::jit::ExecutionMode::LlvmJit),
                     "--engine-id" => {
                         i += 1;
-                        engine_id = args.get(i).cloned();
+                        engine_id_override = args.get(i).cloned();
                     }
                     "--public" => {
                         if let Some(next) = args.get(i + 1) {
                             if !next.starts_with('-') {
                                 i += 1;
-                                listen_addr = Some(next.clone());
+                                listen_override = Some(next.clone());
                             } else {
-                                listen_addr = Some("127.0.0.1:0".to_string());
+                                listen_override = Some("127.0.0.1:0".to_string());
                             }
                         } else {
-                            listen_addr = Some("127.0.0.1:0".to_string());
+                            listen_override = Some("127.0.0.1:0".to_string());
                         }
                     }
                     "--listen" => {
                         i += 1;
-                        listen_addr = args.get(i).cloned();
+                        listen_override = args.get(i).cloned();
                     }
                     "--state" => {
                         i += 1;
-                        no_state = false;
-                        state_file = args.get(i).cloned();
+                        no_state_override = Some(false);
+                        state_file_override = args.get(i).cloned();
                     }
                     "--state-dir" => {
                         i += 1;
-                        no_state = false;
-                        state_dir = args.get(i).cloned();
+                        no_state_override = Some(false);
+                        state_dir_override = args.get(i).cloned();
                     }
                     "--no-state" => {
-                        no_state = true;
-                        state_file = None;
+                        no_state_override = Some(true);
+                        state_file_override = None;
                     }
                     other => {
                         eprintln!("error: unknown option '{other}' for repl");
@@ -381,22 +442,63 @@ fn main() {
                 i += 1;
             }
             if let Some(target) = attach_target {
-                repl::run_remote_repl(&target, token.as_deref());
+                repl::run_remote_repl(&target, token.as_deref(), false);
             } else {
-                repl::run_repl(engine_id, listen_addr, mode, state_file, state_dir, no_state);
+                let mut cfg = if let Some(ref pname) = profile_name {
+                    match mutonse::config::RuntimeConfig::load_or_create_profile(pname) {
+                        Ok((c, _)) => c,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            process::exit(1);
+                        }
+                    }
+                } else {
+                    mutonse::config::RuntimeConfig::default()
+                };
+                if let Some(m) = mode_override {
+                    cfg.mode = m;
+                }
+                if let Some(id) = engine_id_override {
+                    cfg.engine_id = Some(id);
+                }
+                if let Some(l) = listen_override {
+                    cfg.listen = Some(l);
+                }
+                if let Some(sf) = state_file_override {
+                    cfg.state_file = Some(sf);
+                }
+                if let Some(sd) = state_dir_override {
+                    cfg.state_dir = Some(sd);
+                }
+                if let Some(ns) = no_state_override {
+                    cfg.no_state = ns;
+                }
+                repl::run_repl(
+                    cfg.engine_id,
+                    cfg.listen,
+                    cfg.mode,
+                    cfg.state_file,
+                    cfg.state_dir,
+                    cfg.no_state,
+                );
             }
         }
         "run" => {
-            let mut mode = mutonse::jit::ExecutionMode::Interpreter;
-            let mut engine_id: Option<String> = None;
+            let mut profile_name: Option<String> = None;
+            let mut mode_override: Option<mutonse::jit::ExecutionMode> = None;
+            let mut engine_id_override: Option<String> = None;
             let mut attach_target: Option<String> = None;
             let mut token: Option<String> = None;
-            let mut state_file: Option<String> = None;
-            let mut state_dir: Option<String> = None;
-            let mut no_state = false;
+            let mut state_file_override: Option<String> = None;
+            let mut state_dir_override: Option<String> = None;
+            let mut no_state_override: Option<bool> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile_name = args.get(i).cloned();
+                    }
                     "--attach" => {
                         i += 1;
                         attach_target = args.get(i).cloned();
@@ -405,24 +507,24 @@ fn main() {
                         i += 1;
                         token = args.get(i).cloned();
                     }
-                    "--jit" => mode = mutonse::jit::ExecutionMode::LlvmJit,
+                    "--jit" => mode_override = Some(mutonse::jit::ExecutionMode::LlvmJit),
                     "--engine-id" => {
                         i += 1;
-                        engine_id = args.get(i).cloned();
+                        engine_id_override = args.get(i).cloned();
                     }
                     "--state" => {
                         i += 1;
-                        no_state = false;
-                        state_file = args.get(i).cloned();
+                        no_state_override = Some(false);
+                        state_file_override = args.get(i).cloned();
                     }
                     "--state-dir" => {
                         i += 1;
-                        no_state = false;
-                        state_dir = args.get(i).cloned();
+                        no_state_override = Some(false);
+                        state_dir_override = args.get(i).cloned();
                     }
                     "--no-state" => {
-                        no_state = true;
-                        state_file = None;
+                        no_state_override = Some(true);
+                        state_file_override = None;
                     }
                     _ => break,
                 }
@@ -471,17 +573,40 @@ fn main() {
                 }
                 return;
             }
-            let engine = match engine_id {
-                Some(id) => mutonse::Engine::with_mode(id, mode),
-                None => mutonse::Engine::spawn_with_mode(mode),
+            let mut cfg = if let Some(ref pname) = profile_name {
+                match mutonse::config::RuntimeConfig::load_or_create_profile(pname) {
+                    Ok((c, _)) => c,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                mutonse::config::RuntimeConfig::default()
             };
-            let state_cfg = mutonse::config::RuntimeConfig {
-                state_file,
-                state_dir,
-                no_state,
-                ..Default::default()
+            if let Some(m) = mode_override {
+                cfg.mode = m;
+            }
+            if let Some(id) = engine_id_override {
+                cfg.engine_id = Some(id);
+            }
+            if let Some(sf) = state_file_override {
+                cfg.state_file = Some(sf);
+            }
+            if let Some(sd) = state_dir_override {
+                cfg.state_dir = Some(sd);
+            }
+            if let Some(ns) = no_state_override {
+                cfg.no_state = ns;
+            }
+            let engine = match cfg.engine_id {
+                Some(ref id) => mutonse::Engine::with_mode(id.clone(), cfg.mode),
+                None => mutonse::Engine::spawn_with_mode(cfg.mode),
             };
-            if let Some(ref sf) = state_cfg.resolve_state_file(&engine.id) {
+            for dir in &cfg.search_paths {
+                engine.add_search_path(dir);
+            }
+            if let Some(ref sf) = cfg.resolve_state_file(&engine.id) {
                 if let Err(err) = engine.enable_state_file(sf) {
                     eprintln!(
                         "warning: failed to restore state from '{}': {err}",

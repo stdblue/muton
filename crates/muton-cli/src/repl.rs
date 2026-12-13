@@ -157,7 +157,9 @@ pub fn run_repl(
 }
 
 /// Attach to a running `muton_se` server over gRPC and run an interactive remote REPL.
-pub fn run_remote_repl(target: &str, token: Option<&str>) {
+/// When `auto_stop_on_exit` is `true` (engine was launched ephemerally by `muton_cli`),
+/// `:quit` / EOF gracefully shuts down the attached `muton_se` before exiting.
+pub fn run_remote_repl(target: &str, token: Option<&str>, auto_stop_on_exit: bool) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -180,12 +182,22 @@ pub fn run_remote_repl(target: &str, token: Option<&str>) {
         client.endpoint,
         client.version
     );
-    println!("Type ':help' for commands, ':detach' or ':quit' to disconnect (muton_se stays running).");
+    if auto_stop_on_exit {
+        println!(
+            "Type ':help' for commands, ':quit' to stop muton_se and exit, or ':detach' to leave it running."
+        );
+    } else {
+        println!(
+            "Type ':help' for commands, ':detach' or ':quit' to disconnect (muton_se stays running)."
+        );
+    }
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut lines = stdin.lock().lines();
     let mut buffer = String::new();
+    let mut keep_running = !auto_stop_on_exit;
+    let mut already_shutdown = false;
 
     loop {
         if buffer.is_empty() {
@@ -212,8 +224,15 @@ pub fn run_remote_repl(target: &str, token: Option<&str>) {
             if let Some(msg) = parse_engine_message(trimmed) {
                 let first = msg.split_whitespace().next().unwrap_or("");
                 match first {
-                    "detach" | "quit" | "exit" | "q" => {
+                    "detach" => {
+                        keep_running = true;
                         println!("detached from mutonse.{}", client.engine_id);
+                        break;
+                    }
+                    "quit" | "exit" | "q" => {
+                        if keep_running {
+                            println!("detached from mutonse.{}", client.engine_id);
+                        }
                         break;
                     }
                     "help" | "h" => {
@@ -231,8 +250,13 @@ pub fn run_remote_repl(target: &str, token: Option<&str>) {
                         println!("  :uml [object|sequence|dag] [mermaid|plantuml]");
                         println!("                                 Render UML of the engine/boundary");
                         println!("  :cancel                        Cancel an in-progress multi-line input");
-                        println!("  :detach  | :quit               Disconnect CLI (remote muton_se keeps running)");
-                        println!("  :shutdown                      Gracefully stop remote muton_se and exit CLI");
+                        println!("  :detach                        Disconnect CLI (remote muton_se keeps running)");
+                        if auto_stop_on_exit {
+                            println!("  :quit    | :exit | :shutdown   Gracefully stop muton_se and exit CLI");
+                        } else {
+                            println!("  :quit    | :exit               Disconnect CLI (remote muton_se keeps running)");
+                            println!("  :shutdown                      Gracefully stop remote muton_se and exit CLI");
+                        }
                     }
                     "shutdown" => match rt.block_on(client.exec_command("shutdown")) {
                         Ok(output) => {
@@ -242,6 +266,7 @@ pub fn run_remote_repl(target: &str, token: Option<&str>) {
                                     println!();
                                 }
                             }
+                            already_shutdown = true;
                             break;
                         }
                         Err(err) => eprintln!("{err}"),
@@ -295,6 +320,33 @@ pub fn run_remote_repl(target: &str, token: Option<&str>) {
                 }
             }
             Err(err) => eprintln!("{err}"),
+        }
+    }
+
+    if !keep_running && !already_shutdown {
+        match rt.block_on(client.exec_command("shutdown")) {
+            Ok(output) => {
+                if !output.is_empty() {
+                    print!("{output}");
+                    if !output.ends_with('\n') {
+                        println!();
+                    }
+                }
+                if mutonse::mesh::is_pipe_endpoint(&client.endpoint) {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        if !mutonse::mesh::list_local_pipe_ids()
+                            .iter()
+                            .any(|id| id == &client.engine_id)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                println!("stopped mutonse.{}", client.engine_id);
+            }
+            Err(err) => eprintln!("warning: failed to stop mutonse.{}: {err}", client.engine_id),
         }
     }
 }

@@ -103,6 +103,9 @@ pub fn user_data_dir() -> PathBuf {
     }
 }
 
+/// Default profile name used when `--profile` is omitted.
+pub const DEFAULT_PROFILE_NAME: &str = "default";
+
 /// Per-user runtime directory for admin tokens (`<base>/run`).
 pub fn run_dir() -> PathBuf {
     user_data_dir().join("run")
@@ -111,6 +114,11 @@ pub fn run_dir() -> PathBuf {
 /// Per-user default state serialization directory (`<base>/state`).
 pub fn default_state_dir() -> PathBuf {
     user_data_dir().join("state")
+}
+
+/// Per-user engine launch profiles directory (`<base>/profiles`).
+pub fn profiles_dir() -> PathBuf {
+    user_data_dir().join("profiles")
 }
 
 /// Sanitize an engine ID for safe single-segment filename use.
@@ -140,6 +148,32 @@ pub fn state_file_in_dir(dir: &Path, engine_id: &str) -> PathBuf {
 /// Path to the per-user default state snapshot file (`<base>/state/<engine_id>.bin`).
 pub fn default_state_file_path(engine_id: &str) -> PathBuf {
     state_file_in_dir(&default_state_dir(), engine_id)
+}
+
+/// Path to a named launch profile (`<base>/profiles/<name>.conf`).
+pub fn profile_file_path(name: &str) -> PathBuf {
+    profiles_dir().join(format!("{}.conf", safe_filename_segment(name)))
+}
+
+/// List all saved profile names in `<base>/profiles/` (sorted alphabetically).
+pub fn list_profiles() -> Vec<String> {
+    let dir = profiles_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("conf") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if !stem.is_empty() {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 /// Ensure a directory exists with owner-only permissions (`0700` on Unix).

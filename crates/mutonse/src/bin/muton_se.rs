@@ -4,10 +4,10 @@
 //! - One-shot script execution (default):
 //!     `muton_se <file.mtn>` (shorthand for `muton_se --load <file.mtn>`)
 //! - Permanent server mode:
-//!     `muton_se --permanent [--config <file>] [--listen <host:port>]`
+//!     `muton_se --permanent [--profile <name>] [--listen <host:port>]`
 //! - Boot script + server mode:
 //!     `muton_se --permanent --load <file.mtn>` (or `muton_se --permanent <file.mtn>`)
-//!   Executes the script(s), then serves over gRPC until Ctrl+C (gracefully saving state).
+//!   Executes the script(s), then serves over gRPC until Ctrl+C or `muton_cli stop`.
 
 use std::env;
 use std::process;
@@ -25,9 +25,9 @@ fn print_usage() {
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --load <file.mtn>      Execute a script file (positional <file> is shorthand for --load; repeatable)");
-    eprintln!("  --permanent            Stay running in gRPC server mode until Ctrl+C (saves state on exit)");
-    eprintln!("  --config <file>        Load runtime configuration file (key = value)");
-    eprintln!("  --engine-id <id>       Set explicit mutonse engine ID");
+    eprintln!("  --permanent            Stay running in gRPC server mode until Ctrl+C / :shutdown");
+    eprintln!("  --profile <name>       Load or create launch profile (default: 'default' in --permanent mode)");
+    eprintln!("  --engine-id <id>       Override mutonse engine ID");
     eprintln!("  --listen <endpoint>    gRPC bind endpoint for --permanent mode (default: pipe://muton_se_<id>)");
     eprintln!("                         Supports pipe://<name>, \\\\.\\pipe\\<name>, unix://<path>, or <host:port>");
     eprintln!("  --mode <interp|jit>    Execution mode (default: interpreter)");
@@ -45,8 +45,9 @@ fn print_usage() {
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
 
-    // First pass: check for --help or --config so CLI flags can override config file values.
-    let mut config_path: Option<String> = None;
+    // First pass: check for --help, --profile, and --permanent so CLI flags can override profile values.
+    let mut profile_name: Option<String> = None;
+    let mut permanent_flag = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -54,35 +55,47 @@ async fn main() {
                 print_usage();
                 return;
             }
-            "--config" => {
+            "--profile" => {
                 i += 1;
-                let Some(path) = args.get(i) else {
-                    eprintln!("error: missing path after '--config'");
+                let Some(name) = args.get(i) else {
+                    eprintln!("error: missing profile name after '--profile'");
                     process::exit(1);
                 };
-                config_path = Some(path.clone());
+                profile_name = Some(name.clone());
+            }
+            "--permanent" => {
+                permanent_flag = true;
             }
             _ => {}
         }
         i += 1;
     }
 
-    let mut cfg = match config_path {
-        Some(ref path) => match RuntimeConfig::from_file(path) {
-            Ok(c) => c,
+    let mut cfg = if let Some(ref name) = profile_name {
+        match RuntimeConfig::load_or_create_profile(name) {
+            Ok((c, _created)) => c,
             Err(err) => {
                 eprintln!("error: {err}");
                 process::exit(1);
             }
-        },
-        None => RuntimeConfig::default(),
+        }
+    } else if permanent_flag {
+        match RuntimeConfig::load_or_create_profile(mutonse::auth::DEFAULT_PROFILE_NAME) {
+            Ok((c, _created)) => c,
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+    } else {
+        RuntimeConfig::default()
     };
 
     // Second pass: apply CLI overrides & positional script files (shorthand for `--load`).
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--config" => {
+            "--profile" => {
                 i += 1;
             }
             "--permanent" => {
