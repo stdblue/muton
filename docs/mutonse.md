@@ -92,12 +92,23 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 
 ## 8. ルートオブジェクト状態のシリアライゼーション
 
-- `mutonse` は起動時にルートオブジェクト状態（値・可視性 `private`/`protected`/`public`・`public` 名前空間）を Protobuf バイナリスナップショット（`RootStateSnapshot`、デフォルト `.mutonse_state.bin`）から自動復元し、終了時に原子的に保存する（一時ファイル経由のリネーム）。
+- `mutonse` は起動時にルートオブジェクト状態（値・可視性 `private`/`protected`/`public`・`public` 名前空間）を Protobuf バイナリスナップショット（`RootStateSnapshot`）から自動復元し、終了時に原子的に保存する（一時ファイル経由のリネーム）。
+- 複数エンジン・複数ユーザー間の衝突を防ぐため、デフォルト保存先はユーザー別・エンジン ID 別に分離される（Windows: `%LOCALAPPDATA%\muton\state\<engine_id>.bin`、Unix: `$HOME/.muton/state/<engine_id>.bin`、`0700`/`0600`）。優先順位は `--no-state` > `--state <file>` > `--state-dir <dir>` > `MUTON_STATE_DIR` > ユーザー別デフォルト。
 - 他ノードからマウントしたリモートコピー（`mutonse.<other_id>.*`）は保存対象から除外し、前回セッションの REPL 変数は新しいエンジン ID へ自動リマップされる。
-- CLI オプション：`--state <file>` で保存先を指定、`--no-state` で無効化。REPL からは `:save [file]` / `:load [file]` で手動保存・復元も可能。
+- CLI オプション：`--state <file>` / `--state-dir <dir>` で保存先を指定、`--no-state` で無効化。REPL からは `:save [file]` / `:load [file]` で手動保存・復元も可能。
 - **オブジェクト単位の基本メソッド（`:serialize` / `:restore`）と `contract Serializable`**:
   - すべてのオブジェクト／名前空間に対し、テキスト形式（`MUTON_TEXT_V1`）または Protobuf バイナリ形式（`MTNB\x01`）で保存・復元できる。
   - 標準ライブラリ `std/muton/serializable.mtn` で `public contract Serializable { func serialize; func restore(data); }` を定義し、`to_text` / `to_binary` / `save_text` / `save_binary` / `load` を提供（各オブジェクト内で `func serialize` を定義してカスタム出力へオーバーライド可能）。
   - JSON 変換は言語構文（`{ "k": v }` 等）へ混ぜず、標準ライブラリ `std/muton/json.mtn`（`to_json` / `load_json`、内部は `Serializable` ＋ `muton.json` ネイティブ）として独立提供。コレクション操作は `std/muton/collection.mtn`（`contract Collection` / `Dictionary`）に統一。
   - インメモリ返却：`Obj:serialize`（テキスト）/ `Obj:serialize("binary")`（バイナリ）→ `Target:restore(data)`（パイプライン `Obj:serialize >> Target:restore;` も可）。
   - ファイル保存・復元：`Obj:serialize("text", "a.txt")` / `Obj:serialize("binary", "a.bin")`（拡張子 `.bin` は自動バイナリ判定）→ `Target:restore("a.bin")`（ヘッダによりテキスト／バイナリを自動判別して復元、Object Graph 経由のため Undo 可能）。
+
+---
+
+## 9. 実行時ユーザー認証・プロファイル・グレースフル終了・イベントログ（`v0.1.1` / ADR-006）
+
+- **ユーザー別ランタイム領域**: Windows は `%LOCALAPPDATA%\muton\`、Unix は `$HOME/.muton/`（`0700`/`0600`）配下に `profiles/<name>.conf`、`state/<engine_id>.bin`、`run/<engine_id>.token`、`logs/<engine_id>.log` を分離配置する。
+- **Bearer トークン認証（Phase 1）**: `Engine` 起動時に 256-bit ランダム管理トークンを生成し `run/<engine_id>.token` へ書き出す。`ExecCommand` / `ExecSnippet` の gRPC 呼び出しでは `authorization: Bearer <token>` の検証を必須とする（`muton_cli` はローカルのトークンファイルを自動読み込み、`--token` / `MUTON_ADMIN_TOKEN` 指定も可）。
+- **グレースフル終了（`Engine::graceful_shutdown`）**: `Ctrl+C` または認証済み `:shutdown`（`muton_cli stop`）を受け取ると、進行中 gRPC をドレインしたうえで **① `public share` 最新状態のピアフラッシュ → ② オーナーサービスの `unregister` ＆ `LeavePeer` RPC 送信（相手側の `mutonse.<peer_id>.*` マウント削除）→ ③ `save_state` → ④ エンドポイント・トークン削除** を順に実行する。
+- **起動プロファイル（`--profile <name>`）**: 標準プロファイル `default` を中心とし、`muton_cli` が非 `permanent` で起動した `muton_se` は `:quit` / EOF 時に自動でグレースフル終了する。
+- **構造化イベントログ**: `EventLogger` によりライフサイクル・認証・メッシュ・管理コマンドをリングバッファ（512 件）および `logs/<engine_id>.log` に記録し、`-v`/`--verbose`/`--log-level` で制御、`:logs [N]` および `muton_cli logs` で参照できる。

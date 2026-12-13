@@ -28,7 +28,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "0.1.0"
+        $Version = "0.1.1"
     }
 }
 

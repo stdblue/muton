@@ -3,6 +3,33 @@
 > [!WARNING]
 > **ver. 0.x 系は破壊的な変更を含みます。** 安定版（v1.0.0）到達までは仕様・API が変更される可能性があるため、常に最新バージョンをご利用ください。
 
+## v0.1.1 — バウンダリ `:uml`/`:ir`・認証/ランタイム領域分離・グレースフル終了・プロファイル・イベントログ
+
+### 言語・REPL メッセージ統一 (#1)
+- `:uml` / `:ir` をバウンダリに対する L5 ビルトインメッセージとして実装（`app:uml;`、`app:uml("object", "plantuml");`、`app:ir;`、`mutonse:ir;`、`<engine_id>:ir;` に対応）。`object` 図は対象バウンダリの実行時 Object Graph から生成。
+- `Engine::execute_admin_command` の未知コマンドを `mutonse` バウンダリへのメッセージ実行へフォールバックさせ、ローカル／リモート REPL のコマンドディスパッチを一本化。
+
+### 実行時ユーザー権限・認証基盤（ADR-006 Phase 1）とユーザー別領域分離 (#3)
+- `Engine` に起動オーナー（`Principal` / `Role`）および OS CSPRNG 生成の 256-bit 管理 Bearer トークンを保持。
+- ユーザー別データ領域（Windows: `%LOCALAPPDATA%\muton\`、Unix: `$HOME/.muton/` `0700`/`0600`）に `run/<id>.token`、`state/<id>.bin`、`profiles/<name>.conf`、`logs/<id>.log` を分離し、複数エンジン起動時の状態ファイル衝突を解消。
+- `ExecCommand` / `ExecSnippet` に gRPC メタデータ `authorization: Bearer <token>` 検証を必須化（`RemoteClient` はローカルのトークンファイルを自動読込、`--token` / `MUTON_ADMIN_TOKEN` 指定も可）。
+- パーマネント時のシリアライズ先設定（`--state-dir` / `state_dir` / `MUTON_STATE_DIR` / ユーザー別 `<engine_id>.bin`）を追加。
+
+### グレースフル終了・ピア同期・オーナー離脱 (#2)
+- `Engine::graceful_shutdown` と `MutonseMesh::LeavePeer` RPC を実装。終了時に `public share` の最新状態を接続中ピアへ `await` フラッシュし、オーナーサービスの `unregister` と離脱通知（相手側からの `mutonse.<peer_id>.*` マウント削除）を行ったうえで状態保存・トークン削除を実行。
+- `muton_se` の gRPC リスナーを `serve_with_incoming_shutdown` 化し、`:shutdown` レスポンス返却後に安全にドレイン停止。
+- REPL コマンド `:shutdown` および `muton_cli stop [--profile <name>] [<ID>... | --all]` を追加。
+
+### デフォルトプロファイル一本化と `muton_cli` ライフサイクル制御 (#4)
+- `--config` を廃止して `--profile <name>`（標準: `default`）に一本化。初回起動時に固有 `engine_id`（`e_xxxx`）を発行し `permanent = false` でプロファイルを自動作成（ワンショット実行で未指定時は作成しない）。
+- `muton_cli` が非 `permanent` で起動した `muton_se` は `:quit` / EOF 時に自動でグレースフル終了（`:detach` や `--permanent` で常駐維持可）。
+- `muton_cli profiles` を追加し、`muton_cli ps` に `(profile: <name>)` を併記。
+
+### イベントログ・`verbose` / `log_level` 設定 (#5)
+- ゼロ依存の構造化イベントロガー（`EventLogger`）を追加し、ライフサイクル・認証失敗/成功・メッシュ連携・管理コマンドをリングバッファ（512 件）および `<user_data_dir>/logs/<engine_id>.log` に記録。
+- `muton_se` に `-v` / `--verbose`、`-vv`、`-q` / `--quiet`、`--log-level`、`--log-file` を追加（プロファイルおよび `MUTON_LOG_LEVEL` 対応）。
+- REPL コマンド `:logs [N]` および `muton_cli logs [--profile <name>] [-n <count>] [<ID>]`（停止時はローカルログファイルへ自動フォールバック）を追加。
+
 ## v0.1.0 — 基本機能セット公開リリース
 
 ### 言語・コンパイラ (`muton-lang`)

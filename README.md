@@ -1,4 +1,4 @@
-# スクリプト言語 MuTON (`version 0.1.0`)
+# スクリプト言語 MuTON (`version 0.1.1`)
 
 **MuTON : The Multi-Threaded Object Notation**
 
@@ -71,7 +71,7 @@ stdout << user:to_json << " @ " << config_host << endl;
 # 開発ビルド
 cargo build --workspace
 
-# 配布パッケージ（dist/muton-0.1.0-windows-x86_64/ および .zip）の生成
+# 配布パッケージ（dist/muton-0.1.1-windows-x86_64/ および .zip）の生成
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
@@ -83,8 +83,9 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 `muton` は、オブジェクト空間（メモリバウンダリー）を保持する **実行環境サーバー（`muton_se.exe`）** と、そこへ gRPC（既定はローカル Named Pipe `pipe://muton_se_<id>`）経由で接続して操作する **クライアント（`muton_cli.exe`）** に分離されています。
 
-- `muton_cli` を `:detach` / `:quit` で終了しても、サーバーモード（`--permanent`）の `muton_se` はオブジェクト状態を保持したまま稼働し続けます。
-- 別のターミナルや、TCP 公開（`--listen 0.0.0.0:50051`）したネットワーク上の別マシンからも `muton_cli attach` で再接続・操作できます。
+- 稼働中の `muton_se` にアタッチした場合や、`--permanent` 付きで起動した場合は、`:detach` / `:quit` で CLI を終了しても `muton_se` は稼働を継続します（停止は `:shutdown` または `muton_cli stop`）。
+- `--permanent` なしで `muton_cli` から自動起動した `muton_se` は、`:quit` 時に自動でグレースフル終了（状態保存して片付け）します。
+- リモート実行・管理 RPC にはユーザー専用領域に保存される Bearer トークン認証が自動適用されます（他ユーザーや無認証 TCP からの不正操作を遮断）。
 
 ---
 
@@ -94,28 +95,32 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 ```powershell
 muton_cli
+# 常駐させたい場合:
+# muton_cli --permanent
+# 名前付きプロファイルを使う場合:
+# muton_cli --profile dev
 ```
 
-- 稼働中の `muton_se` が 0 件の場合、`Start a new muton_se and attach? [Y/n]:` と確認し、`Y` でバックグラウンドに `muton_se --permanent` を自動起動してアタッチします。
-- 1 件以上の `muton_se` が稼働している場合は、接続先（または新規起動）を確認・選択してアタッチします。
+- 標準プロファイル `default`（初回起動時に固有 `engine_id` で自動作成）を読み込み、稼働中ならそのままアタッチ、未稼働なら `muton_se` を自動起動してアタッチします。
+- `--permanent` 指定なし（かつプロファイル `permanent = false`）で自動起動した場合、`:quit` で抜けると起動した `muton_se` も自動で状態保存してグレースフル終了します（裏にプロセスを残しません）。
 
-#### (B) `muton_se` をサーバー起動して `muton_cli` からアタッチする
+#### (B) `muton_se` をサーバー起動して `muton_cli` からアタッチ・停止する
 
 ```powershell
-# ターミナル 1: 実行環境サーバーを起動（既定はローカル pipe://muton_se_<id> 待受）
-# Ctrl+C でルート状態を保存してグレースフル終了します
+# ターミナル 1: 実行環境サーバーを起動（既定は default プロファイル・ローカル pipe://muton_se_<id> 待受）
+# Ctrl+C または muton_cli stop / :shutdown でピア同期・オーナー離脱・状態保存してグレースフル終了します
 muton_se --permanent --engine-id main_server
-# 設定ファイルを使う場合:
-# muton_se --permanent --config examples/muton_se.conf
+# 名前付きプロファイルを使う場合:
+# muton_se --permanent --profile main
 # ネットワーク越しに待ち受ける場合:
 # muton_se --permanent --engine-id main_server --listen 0.0.0.0:50051
 
-# ターミナル 2: 稼働中のローカル muton_se の ID 一覧を表示
+# ターミナル 2: 稼働中のローカル muton_se 一覧・プロファイル一覧・ログ表示・停止
 muton_cli ps
-# => main_server
-
-# ID を指定して gRPC アタッチ（ネットワーク上のサーバーは http://host:port を指定）
+muton_cli profiles
 muton_cli attach main_server
+muton_cli logs main_server
+muton_cli stop main_server
 ```
 
 アタッチ後の REPL では、スクリプトの対話実行に加えて `:<msg>`（`mutonse:<msg>` の省略形）でオブジェクト空間を検査・巻き戻しできます：
@@ -192,28 +197,31 @@ muton[node_b]> room.count = 20;
 | コマンド / オプション | 説明 |
 | :--- | :--- |
 | `muton_se <file.mtn>` / `--load <file>` | スクリプトを実行（`--permanent` なしなら実行後に終了） |
-| `--permanent` | サーバーモードで常駐待受（`Ctrl+C` で状態保存してグレースフル終了） |
-| `--config <file>` | 実行時設定ファイル（`key = value` 形式、例: `examples/muton_se.conf`）を読み込み |
-| `--engine-id <id>` | エンジン ID を明示指定 |
+| `--permanent` | サーバーモードで常駐待受（`Ctrl+C` または `:shutdown` / `muton_cli stop` でグレースフル終了） |
+| `--profile <name>` | `<user_data_dir>/profiles/<name>.conf` を読み込み・初回自動作成（`--permanent` 時の既定: `default`） |
+| `--engine-id <id>` | エンジン ID を明示上書き |
 | `--listen <endpoint>` | 待受先を指定（既定: `pipe://muton_se_<id>`。TCP 公開時は `127.0.0.1:50051` / `0.0.0.0:50051`） |
-| `--state <file>` / `--no-state` | 状態スナップショットの保存先指定／永続化の無効化 |
+| `--state <file>` / `--state-dir <dir>` / `--no-state` | 状態スナップショットの保存先指定／ディレクトリ指定／無効化（既定はユーザー別 `<user_data_dir>/state/<id>.bin`） |
 | `--search-path <dir>` | ライブラリ検索パスを追加（既定で `./std`, `./lib`, 実行ファイル基準の `std/`, `lib/` を自動検索） |
 | `--peer <url\|id>` | 起動時に自動接続する他 `muton_se` ピアを指定 |
+| `-v` / `--verbose` / `-vv` / `-q` / `--log-level` / `--log-file` | イベントログのレベル・ファイル出力先を制御（既定: `info`、常駐時ログファイル `<user_data_dir>/logs/<id>.log`） |
 
 #### `muton_cli`（クライアント CLI）
 
 | コマンド | 説明 |
 | :--- | :--- |
-| `muton_cli`（引数なし） | 稼働中 `muton_se` の確認・選択、または新規起動してアタッチ |
-| `muton_cli ps` | ローカルで待ち受け中の `muton_se` の ID 一覧を 1 行ずつ出力 |
-| `muton_cli attach <ID \| url>` | 稼働中の `muton_se` に gRPC アタッチしてリモート REPL を開始 |
-| `muton_cli run [--attach <ID\|url>] <file \| -e code>` | ローカルまたは稼働中 `muton_se` 上でスクリプトを実行 |
-| `muton_cli repl` | スタンドアロンのローカル対話エンジンを起動 |
+| `muton_cli [--profile <name>] [--permanent] [-v]` | 対象プロファイル（既定 `default`）に接続または起動（非 `permanent` 起動時は `:quit` で自動停止） |
+| `muton_cli ps` / `muton_cli profiles` | 稼働中のローカル `muton_se` 一覧／作成済みプロファイル一覧を表示 |
+| `muton_cli attach [--token <token>] <ID \| url>` | 稼働中の `muton_se` に gRPC アタッチしてリモート REPL を開始 |
+| `muton_cli stop [--profile <name>] [<ID>... \| --all]` | 稼働中の `muton_se` をグレースフル終了（引数なしは `default` を停止） |
+| `muton_cli logs [--profile <name>] [-n <count>] [<ID>]` | エンジンの直近イベントログを表示（停止中はローカルログファイルを参照） |
+| `muton_cli run [--profile <name>] [--attach <ID\|url>] <file \| -e code>` | ローカルまたは稼働中 `muton_se` 上でスクリプトを実行 |
+| `muton_cli repl [--profile <name>]` | スタンドアロンのローカル対話エンジンを起動 |
 | `muton_cli parse / ir / uml <file>` | AST・Block IR・UML 図（Mermaid / PlantUML）を出力 |
 
 ---
 
-## 基本機能セット（v0.1.0）
+## 基本機能セット（v0.1.1）
 
 | カテゴリ | 内容 |
 | :--- | :--- |
