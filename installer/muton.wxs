@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="muton"
+    Manufacturer="mutons contributors"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="E4F7A8D2-9C3B-4E51-B2A7-6D1C8F0E3A42"
+    Scope="perUser"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <SummaryInformation
+      Description="muton: The Multi-Threaded Object Notation"
+      Manufacturer="mutons contributors" />
+
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+      Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="muton" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StagingDir)\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="EnvironmentComponents" Directory="INSTALLFOLDER">
+      <Component Id="UserEnvironment" Guid="B7C14E29-3D8F-4A12-9F56-1E82C4A9D305">
+        <RegistryKey Root="HKCU" Key="Software\mutons\muton">
+          <RegistryValue Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+          <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" />
+        </RegistryKey>
+
+        <Environment
+          Id="EnvPath"
+          Name="PATH"
+          Value="[INSTALLFOLDER]bin"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="no" />
+
+        <Environment
+          Id="EnvMutonHome"
+          Name="MUTON_HOME"
+          Value="[INSTALLFOLDER]"
+          Permanent="no"
+          Part="all"
+          Action="set"
+          System="no" />
+
+        <Environment
+          Id="EnvMutonPathStd"
+          Name="MUTON_PATH"
+          Value="[INSTALLFOLDER]std"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="no" />
+
+        <Environment
+          Id="EnvMutonPathLib"
+          Name="MUTON_PATH"
+          Value="[INSTALLFOLDER]lib"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="no" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="muton" Level="1">
+      <ComponentGroupRef Id="ProductFiles" />
+      <ComponentGroupRef Id="EnvironmentComponents" />
+    </Feature>
+  </Package>
+</Wix>
