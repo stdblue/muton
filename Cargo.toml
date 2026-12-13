@@ -8,6 +8,7 @@ members = [
     "crates/muton-cli",
     "crates/muton-plugin-curl",
     "crates/muton-plugin-mcp",
+    "exts/sources/muton-plugin-os-windows",
 ]
 
 [workspace.package]

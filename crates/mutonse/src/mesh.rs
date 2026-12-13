@@ -801,6 +801,113 @@ pub async fn serve_engine_pipe(
     }
 }
 
+/// Start a `MutonPlugin` gRPC server on a local Named Pipe (Windows) or Unix Domain Socket (Unix).
+pub async fn serve_plugin_pipe<S>(
+    service: S,
+    endpoint: &str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(String, JoinHandle<()>), String>
+where
+    S: MutonPlugin + Send + Sync + 'static,
+{
+    let normalized = normalize_pipe_endpoint(endpoint);
+
+    #[cfg(windows)]
+    {
+        let os_path = pipe_os_path(&normalized);
+        let first_server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&os_path)
+            .map_err(|e| format!("failed to create named pipe '{os_path}': {e}"))?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<PipeStream, std::io::Error>>(32);
+        let accept_path = os_path.clone();
+        let mut accept_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut server = first_server;
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown_rx(&mut accept_shutdown) => break,
+                    res = server.connect() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let next =
+                    tokio::net::windows::named_pipe::ServerOptions::new().create(&accept_path);
+                if tx.send(Ok(PipeStream(server))).await.is_err() {
+                    break;
+                }
+                match next {
+                    Ok(s) => server = s,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let incoming = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MutonPluginServer::new(service))
+                .serve_with_incoming_shutdown(incoming, wait_shutdown_rx(&mut shutdown))
+                .await;
+        });
+        Ok((normalized, handle))
+    }
+
+    #[cfg(unix)]
+    {
+        let os_path = pipe_os_path(&normalized);
+        let _ = fs::remove_file(&os_path);
+        let listener = tokio::net::UnixListener::bind(&os_path)
+            .map_err(|e| format!("failed to bind unix socket '{}': {e}", os_path.display()))?;
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+        let cleanup_path = os_path.clone();
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MutonPluginServer::new(service))
+                .serve_with_incoming_shutdown(incoming, wait_shutdown_rx(&mut shutdown))
+                .await;
+            let _ = fs::remove_file(&cleanup_path);
+        });
+        Ok((normalized, handle))
+    }
+}
+
+/// Start a `MutonPlugin` gRPC server on either a Pipe endpoint (`pipe://...`, `\\.\pipe\...`, `unix://...`)
+/// or a TCP socket address (`host:port`).
+pub async fn serve_plugin_endpoint<S>(
+    service: S,
+    listen: &str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(String, JoinHandle<()>), String>
+where
+    S: MutonPlugin + Send + Sync + 'static,
+{
+    if is_pipe_endpoint(listen) {
+        serve_plugin_pipe(service, listen, shutdown).await
+    } else {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("invalid listen address '{listen}': {e}"))?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("failed to bind gRPC listener on {addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to query local_addr: {e}"))?;
+        let incoming = TcpListenerStream::new(listener);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MutonPluginServer::new(service))
+                .serve_with_incoming_shutdown(incoming, wait_shutdown_rx(&mut shutdown))
+                .await;
+        });
+        Ok((format!("http://{local_addr}"), handle))
+    }
+}
+
 /// Start a gRPC server for `engine` on either a Pipe endpoint (`pipe://...`, `\\.\pipe\...`, `unix://...`)
 /// or a TCP socket address (`host:port`).
 pub async fn serve_engine_endpoint(
@@ -1003,16 +1110,15 @@ pub async fn call_remote_message(
         args: args.iter().map(value_to_proto).collect(),
     };
 
-    let mut plugin_client = MutonPluginClient::connect(endpoint.clone())
+    let channel = connect_channel(&endpoint)
         .await
         .map_err(|e| format!("failed to connect to gRPC plugin/peer '{endpoint}': {e}"))?;
+    let mut plugin_client = MutonPluginClient::new(channel.clone());
 
     let resp = match plugin_client.call_message(req.clone()).await {
         Ok(r) => r.into_inner(),
         Err(status) if status.code() == tonic::Code::Unimplemented => {
-            let mut mesh_client = MutonseMeshClient::connect(endpoint.clone())
-                .await
-                .map_err(|e| format!("failed to connect to legacy peer '{endpoint}': {e}"))?;
+            let mut mesh_client = MutonseMeshClient::new(channel);
             mesh_client
                 .call_message(req)
                 .await

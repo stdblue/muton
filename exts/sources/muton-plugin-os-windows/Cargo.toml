@@ -1,0 +1,30 @@
+[package]
+name = "muton-plugin-os-windows"
+version.workspace = true
+edition.workspace = true
+description = "Windows OS operations gRPC plugin over Named Pipe for mutonse"
+
+[[bin]]
+name = "muton-plugin-os-windows"
+path = "src/main.rs"
+
+[dependencies]
+mutonse = { path = "../../../crates/mutonse" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+tonic = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
