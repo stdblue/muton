@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod event_log;
 pub mod executor;
 pub mod hlc;
 pub mod jit;
@@ -108,6 +109,7 @@ pub struct Engine {
     state_file: RwLock<Option<PathBuf>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_done: AtomicBool,
+    logger: event_log::EventLogger,
 }
 
 impl Engine {
@@ -192,6 +194,7 @@ impl Engine {
             state_file: RwLock::new(None),
             shutdown_tx: watch::channel(false).0,
             shutdown_done: AtomicBool::new(false),
+            logger: event_log::EventLogger::new(event_log::LogLevel::Info),
         }
     }
 
@@ -216,7 +219,38 @@ impl Engine {
 
     /// Signal this engine (and any attached gRPC listeners) to begin graceful shutdown.
     pub fn request_shutdown(&self) {
+        if !*self.shutdown_tx.borrow() {
+            self.log_event(
+                event_log::LogLevel::Info,
+                "lifecycle",
+                format!("shutdown requested for mutonse.{}", self.id),
+            );
+        }
         let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn set_log_level(&self, level: event_log::LogLevel) {
+        self.logger.set_level(level);
+    }
+
+    pub fn log_level(&self) -> event_log::LogLevel {
+        self.logger.level()
+    }
+
+    pub fn set_log_echo_stderr(&self, echo: bool) {
+        self.logger.set_echo_stderr(echo);
+    }
+
+    pub fn set_log_file(&self, path: Option<PathBuf>) -> Result<(), String> {
+        self.logger.set_log_file(path)
+    }
+
+    pub fn log_event(&self, level: event_log::LogLevel, category: &str, msg: impl AsRef<str>) {
+        self.logger.log(level, category, msg);
+    }
+
+    pub fn recent_logs(&self, limit: usize) -> Vec<String> {
+        self.logger.recent(limit)
     }
 
     /// Returns `true` once a graceful shutdown has been requested.
@@ -330,12 +364,28 @@ impl Engine {
 
         // 3. Persist state snapshot if configured
         if let Some(sf) = self.state_file_path() {
-            let _ = self.save_state(&sf);
+            match self.save_state(&sf) {
+                Ok(n) => self.log_event(
+                    event_log::LogLevel::Info,
+                    "lifecycle",
+                    format!("saved {n} root object(s) to {}", sf.display()),
+                ),
+                Err(err) => self.log_event(
+                    event_log::LogLevel::Warn,
+                    "lifecycle",
+                    format!("failed to save state to '{}': {err}", sf.display()),
+                ),
+            }
         }
 
         // 4. Clean up local discovery & admin token
         mesh::unregister_local_endpoint(&self.id);
         auth::remove_token_file(&self.id);
+        self.log_event(
+            event_log::LogLevel::Info,
+            "lifecycle",
+            format!("graceful shutdown complete for mutonse.{}", self.id),
+        );
     }
 
     /// Inject an in-memory string as `stdin` for this engine (useful for tests/embedding).
@@ -842,6 +892,15 @@ impl Engine {
             .write()
             .expect("object graph poisoned")
             .remove_prefix(&mount_ns);
+        if existed || removed_objs > 0 {
+            self.log_event(
+                event_log::LogLevel::Info,
+                "mesh",
+                format!(
+                    "peer disconnected: mutonse.{peer_id} (removed {removed_objs} mounted object(s))"
+                ),
+            );
+        }
         existed || removed_objs > 0
     }
 
@@ -911,6 +970,11 @@ impl Engine {
             .write()
             .expect("peers lock poisoned")
             .insert(remote_id.to_string(), endpoint.to_string());
+        self.log_event(
+            event_log::LogLevel::Info,
+            "mesh",
+            format!("connected to peer mutonse.{remote_id} ({endpoint})"),
+        );
         self.funcs
             .write()
             .expect("func registry poisoned")
@@ -938,6 +1002,11 @@ impl Engine {
         if parts.is_empty() {
             return Ok(String::new());
         }
+        self.log_event(
+            event_log::LogLevel::Debug,
+            "exec",
+            format!("admin command: :{body}"),
+        );
 
         let mut out = String::new();
         match parts[0] {
@@ -1100,6 +1169,21 @@ impl Engine {
             "shutdown" => {
                 self.request_shutdown();
                 out.push_str(&format!("shutting down mutonse.{}...\n", self.id));
+            }
+            "logs" => {
+                let limit = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(50);
+                let lines = self.recent_logs(limit);
+                if lines.is_empty() {
+                    out.push_str("(no events logged)\n");
+                } else {
+                    for line in lines {
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                }
             }
             _ => {
                 let (selector, msg_args) = parse_admin_message_call(body);
@@ -3826,6 +3910,42 @@ mod tests {
             node_b.request_shutdown();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle_b).await;
             auth::remove_token_file(&node_b.id);
+        });
+    }
+
+    #[test]
+    fn event_logs_capture_auth_failures_and_are_queryable_via_logs_command() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let engine = Arc::new(Engine::spawn());
+            engine.set_log_level(event_log::LogLevel::Debug);
+
+            let (addr, handle) = engine
+                .serve_grpc("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let url = format!("http://{addr}");
+
+            // Trigger an unauthenticated RPC failure (should emit WARN [auth])
+            let mut client = mesh::RemoteClient::connect(&url).await.unwrap();
+            client.set_token(None);
+            assert!(client.exec_command("id").await.is_err());
+
+            // Query `:logs 20` with valid token
+            client.set_token(Some(engine.admin_token().to_string()));
+            let logs_out = client.exec_command("logs 20").await.unwrap();
+            assert!(
+                logs_out.contains("[WARN] [auth]"),
+                "expected auth warning in logs, got:\n{logs_out}"
+            );
+            assert!(
+                logs_out.contains("[DEBUG] [auth] authenticated"),
+                "expected debug auth entry in logs, got:\n{logs_out}"
+            );
+
+            engine.request_shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+            auth::remove_token_file(&engine.id);
         });
     }
 }

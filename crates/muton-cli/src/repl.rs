@@ -249,6 +249,7 @@ pub fn run_remote_repl(target: &str, token: Option<&str>, auto_stop_on_exit: boo
                         println!("  :ir                            Show Block IR of the last executed snippet");
                         println!("  :uml [object|sequence|dag] [mermaid|plantuml]");
                         println!("                                 Render UML of the engine/boundary");
+                        println!("  :logs [N]                      Show recent engine event logs (default: 50)");
                         println!("  :cancel                        Cancel an in-progress multi-line input");
                         println!("  :detach                        Disconnect CLI (remote muton_se keeps running)");
                         if auto_stop_on_exit {
@@ -396,6 +397,7 @@ fn handle_command(msg_line: &str, engine: &Arc<Engine>, rt: &tokio::runtime::Run
             println!("  :ir                            Show Block IR of the last executed snippet");
             println!("  :uml [object|sequence|dag] [mermaid|plantuml]");
             println!("                                 Render UML of the engine/boundary");
+            println!("  :logs [N]                      Show recent engine event logs (default: 50)");
             println!("  :cancel                        Cancel an in-progress multi-line input");
             println!("  :quit    | :exit | :shutdown   Gracefully save state and exit REPL");
         }

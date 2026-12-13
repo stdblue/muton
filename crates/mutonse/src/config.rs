@@ -21,6 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::auth;
+use crate::event_log::LogLevel;
 use crate::jit::ExecutionMode;
 
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:50051";
@@ -39,6 +40,14 @@ pub struct RuntimeConfig {
     pub state_dir: Option<String>,
     /// Disable startup state restore and shutdown auto-save (`--no-state` / `state_file = none`).
     pub no_state: bool,
+    /// Optional explicit log level (`off|error|warn|info|debug|trace`).
+    pub log_level: Option<LogLevel>,
+    /// Verbose mode shorthand (raises default log level to `debug` and echoes to stderr).
+    pub verbose: bool,
+    /// Explicit event log file path (`--log-file <path>` / `log_file = <path>`).
+    pub log_file: Option<String>,
+    /// Disable log file writing (`log_file = none`).
+    pub no_log_file: bool,
     pub search_paths: Vec<String>,
     pub peers: Vec<String>,
     pub load_scripts: Vec<String>,
@@ -54,6 +63,10 @@ impl Default for RuntimeConfig {
             state_file: None,
             state_dir: None,
             no_state: false,
+            log_level: None,
+            verbose: false,
+            log_file: None,
+            no_log_file: false,
             search_paths: Vec::new(),
             peers: Vec::new(),
             load_scripts: Vec::new(),
@@ -141,6 +154,35 @@ impl RuntimeConfig {
                         cfg.state_dir = Some(val.to_string());
                     }
                 }
+                "log_level" | "loglevel" => {
+                    if !val.is_empty() {
+                        cfg.log_level = Some(
+                            LogLevel::parse(val)
+                                .map_err(|e| format!("config line {line_no}: {e}"))?,
+                        );
+                    }
+                }
+                "verbose" => match val.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => cfg.verbose = true,
+                    "false" | "0" | "no" => cfg.verbose = false,
+                    other => {
+                        return Err(format!(
+                            "config line {line_no}: invalid boolean '{other}' for 'verbose'"
+                        ));
+                    }
+                },
+                "log_file" | "logfile" => {
+                    if val.is_empty()
+                        || val.eq_ignore_ascii_case("none")
+                        || val.eq_ignore_ascii_case("false")
+                    {
+                        cfg.no_log_file = true;
+                        cfg.log_file = None;
+                    } else {
+                        cfg.no_log_file = false;
+                        cfg.log_file = Some(val.to_string());
+                    }
+                }
                 "search_path" | "search_paths" => {
                     for part in val.split(',') {
                         let p = strip_quotes(part.trim());
@@ -194,6 +236,37 @@ impl RuntimeConfig {
             }
         }
         Some(auth::default_state_file_path(engine_id))
+    }
+
+    /// Resolve effective `LogLevel`:
+    /// explicit `log_level` > `verbose` (`debug`) > `MUTON_LOG_LEVEL` env > `info`.
+    pub fn resolve_log_level(&self) -> LogLevel {
+        if let Some(lv) = self.log_level {
+            return lv;
+        }
+        if self.verbose {
+            return LogLevel::Debug;
+        }
+        if let Ok(env_lv) = env::var("MUTON_LOG_LEVEL") {
+            if let Ok(parsed) = LogLevel::parse(&env_lv) {
+                return parsed;
+            }
+        }
+        LogLevel::Info
+    }
+
+    /// Resolve effective event log file path (`None` if disabled or one-shot without explicit `--log-file`).
+    pub fn resolve_log_file(&self, engine_id: &str, is_permanent: bool) -> Option<PathBuf> {
+        if self.no_log_file {
+            return None;
+        }
+        if let Some(ref explicit) = self.log_file {
+            return Some(PathBuf::from(explicit));
+        }
+        if is_permanent {
+            return Some(auth::default_log_file_path(engine_id));
+        }
+        None
     }
 
     /// Load an existing named profile from `<user_data_dir>/profiles/<name>.conf`.
@@ -261,6 +334,17 @@ impl RuntimeConfig {
         }
         if let Some(ref sd) = self.state_dir {
             writeln!(out, "state_dir = {sd}").unwrap();
+        }
+        if let Some(lv) = self.log_level {
+            writeln!(out, "log_level = {}", lv.as_str()).unwrap();
+        }
+        if self.verbose {
+            writeln!(out, "verbose = true").unwrap();
+        }
+        if self.no_log_file {
+            writeln!(out, "log_file = none").unwrap();
+        } else if let Some(ref lf) = self.log_file {
+            writeln!(out, "log_file = {lf}").unwrap();
         }
         if !self.search_paths.is_empty() {
             writeln!(out, "search_path = {}", self.search_paths.join(", ")).unwrap();
@@ -363,6 +447,10 @@ mod tests {
             state_file: None,
             state_dir: Some("./states".to_string()),
             no_state: false,
+            log_level: Some(LogLevel::Debug),
+            verbose: true,
+            log_file: Some("./muton.log".to_string()),
+            no_log_file: false,
             search_paths: vec!["./std".to_string(), "./lib".to_string()],
             peers: vec!["http://127.0.0.1:50052".to_string()],
             load_scripts: vec!["./boot.mtn".to_string()],

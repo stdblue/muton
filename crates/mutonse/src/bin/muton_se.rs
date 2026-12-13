@@ -38,6 +38,11 @@ fn print_usage() {
     eprintln!("  --no-state             Disable startup state restore and shutdown auto-save");
     eprintln!("  --search-path <dir>    Add a module search directory (repeatable)");
     eprintln!("  --peer <url|id>        Connect to a peer muton_se in --permanent mode (repeatable)");
+    eprintln!("  -v, --verbose          Enable verbose (debug) event logging and echo to stderr");
+    eprintln!("  -vv                    Enable trace event logging and echo to stderr");
+    eprintln!("  -q, --quiet            Disable event logging (log_level = off)");
+    eprintln!("  --log-level <level>    Set log level (off|error|warn|info|debug|trace)");
+    eprintln!("  --log-file <path|none> Set event log file path (default: <user_data_dir>/logs/<id>.log)");
     eprintln!("  -h, --help             Show this help message");
 }
 
@@ -179,6 +184,48 @@ async fn main() {
                 };
                 cfg.peers.push(v.clone());
             }
+            "-v" | "--verbose" => {
+                cfg.verbose = true;
+                if cfg.log_level.is_none() {
+                    cfg.log_level = Some(mutonse::event_log::LogLevel::Debug);
+                }
+            }
+            "-vv" => {
+                cfg.verbose = true;
+                cfg.log_level = Some(mutonse::event_log::LogLevel::Trace);
+            }
+            "-q" | "--quiet" => {
+                cfg.verbose = false;
+                cfg.log_level = Some(mutonse::event_log::LogLevel::Off);
+            }
+            "--log-level" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing level after '--log-level'");
+                    process::exit(1);
+                };
+                match mutonse::event_log::LogLevel::parse(v) {
+                    Ok(lv) => cfg.log_level = Some(lv),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--log-file" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing path after '--log-file'");
+                    process::exit(1);
+                };
+                if v.eq_ignore_ascii_case("none") {
+                    cfg.no_log_file = true;
+                    cfg.log_file = None;
+                } else {
+                    cfg.no_log_file = false;
+                    cfg.log_file = Some(v.clone());
+                }
+            }
             other if other.starts_with('-') => {
                 eprintln!("error: unknown option '{other}'");
                 print_usage();
@@ -205,6 +252,26 @@ async fn main() {
     for dir in &cfg.search_paths {
         engine.add_search_path(dir);
     }
+
+    let eff_log_level = cfg.resolve_log_level();
+    engine.set_log_level(eff_log_level);
+    engine.set_log_echo_stderr(cfg.verbose);
+    if let Some(log_path) = cfg.resolve_log_file(&engine.id, cfg.permanent) {
+        if let Err(err) = engine.set_log_file(Some(log_path)) {
+            eprintln!("warning: failed to configure log file: {err}");
+        }
+    }
+    engine.log_event(
+        mutonse::event_log::LogLevel::Info,
+        "lifecycle",
+        format!(
+            "muton_se v{ENGINE_VERSION} started (id={}, owner={}, mode={:?}, log_level={})",
+            engine.id,
+            engine.owner().id,
+            engine.mode(),
+            eff_log_level
+        ),
+    );
 
     let resolved_state_file = cfg.resolve_state_file(&engine.id);
 

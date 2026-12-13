@@ -14,11 +14,12 @@ fn print_usage() {
         mutonse::ENGINE_VERSION
     );
     eprintln!("Usage:");
-    eprintln!("  muton_cli [--profile <name>] [--permanent] [--token <token>]");
+    eprintln!("  muton_cli [--profile <name>] [--permanent] [-v|--verbose] [--token <token>]");
     eprintln!("  muton_cli ps");
     eprintln!("  muton_cli profiles");
     eprintln!("  muton_cli attach [--token <token>] <ID | pipe://... | http://host:port>");
     eprintln!("  muton_cli stop   [--profile <name>] [--token <token>] [<ID | endpoint>... | --all]");
+    eprintln!("  muton_cli logs   [--profile <name>] [--token <token>] [-n <count>] [<ID | endpoint>]");
     eprintln!("  muton_cli repl   [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--state <file> | --state-dir <dir> | --no-state]");
     eprintln!("  muton_cli run    [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
     eprintln!("  muton_cli parse  <file | -e source>");
@@ -66,7 +67,11 @@ fn resolve_muton_se_binary() -> std::path::PathBuf {
     std::path::PathBuf::from(bin_name)
 }
 
-fn spawn_muton_se_for_profile(profile_name: &str, engine_id: &str) -> Result<String, String> {
+fn spawn_muton_se_for_profile(
+    profile_name: &str,
+    engine_id: &str,
+    verbose: bool,
+) -> Result<String, String> {
     let bin = resolve_muton_se_binary();
 
     let mut cmd = Command::new(&bin);
@@ -74,8 +79,11 @@ fn spawn_muton_se_for_profile(profile_name: &str, engine_id: &str) -> Result<Str
         .arg("--profile")
         .arg(profile_name)
         .arg("--engine-id")
-        .arg(engine_id)
-        .stdin(Stdio::null())
+        .arg(engine_id);
+    if verbose {
+        cmd.arg("--verbose");
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -113,7 +121,12 @@ fn spawn_muton_se_for_profile(profile_name: &str, engine_id: &str) -> Result<Str
     ))
 }
 
-fn launch_profile_session(profile_name: &str, force_permanent: bool, token: Option<&str>) {
+fn launch_profile_session(
+    profile_name: &str,
+    force_permanent: bool,
+    verbose: bool,
+    token: Option<&str>,
+) {
     let (cfg, created) = match mutonse::config::RuntimeConfig::load_or_create_profile(profile_name) {
         Ok(res) => res,
         Err(err) => {
@@ -144,7 +157,7 @@ fn launch_profile_session(profile_name: &str, force_permanent: bool, token: Opti
     } else {
         println!("Starting muton_se for profile '{profile_name}' ({engine_id})...");
     }
-    match spawn_muton_se_for_profile(profile_name, &engine_id) {
+    match spawn_muton_se_for_profile(profile_name, &engine_id, verbose) {
         Ok(id) => repl::run_remote_repl(&id, token, !keep_permanent),
         Err(err) => {
             eprintln!("error: {err}");
@@ -158,6 +171,7 @@ fn main() {
     if args.is_empty() || args[0].starts_with('-') {
         let mut profile_name = mutonse::auth::DEFAULT_PROFILE_NAME.to_string();
         let mut force_permanent = false;
+        let mut verbose = false;
         let mut token: Option<String> = None;
         let mut i = 0;
         while i < args.len() {
@@ -177,6 +191,9 @@ fn main() {
                 "--permanent" => {
                     force_permanent = true;
                 }
+                "-v" | "--verbose" => {
+                    verbose = true;
+                }
                 "--token" => {
                     i += 1;
                     token = args.get(i).cloned();
@@ -189,7 +206,7 @@ fn main() {
             }
             i += 1;
         }
-        launch_profile_session(&profile_name, force_permanent, token.as_deref());
+        launch_profile_session(&profile_name, force_permanent, verbose, token.as_deref());
         return;
     }
 
@@ -372,6 +389,103 @@ fn main() {
             }
             if failed {
                 process::exit(1);
+            }
+        }
+        "logs" => {
+            let mut token: Option<String> = None;
+            let mut profile_opt: Option<String> = None;
+            let mut target_opt: Option<String> = None;
+            let mut limit: usize = 50;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--token" => {
+                        i += 1;
+                        token = args.get(i).cloned();
+                    }
+                    "--profile" => {
+                        i += 1;
+                        let Some(name) = args.get(i) else {
+                            eprintln!("error: missing profile name after '--profile'");
+                            process::exit(1);
+                        };
+                        profile_opt = Some(name.clone());
+                    }
+                    "-n" | "--lines" => {
+                        i += 1;
+                        let Some(v) = args.get(i) else {
+                            eprintln!("error: missing count after '-n'");
+                            process::exit(1);
+                        };
+                        match v.parse::<usize>() {
+                            Ok(n) => limit = n,
+                            Err(_) => {
+                                eprintln!("error: invalid line count '{v}'");
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("error: unknown option '{other}' for logs");
+                        process::exit(1);
+                    }
+                    other => {
+                        target_opt = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let target = if let Some(t) = target_opt {
+                t
+            } else {
+                let pname = profile_opt
+                    .as_deref()
+                    .unwrap_or(mutonse::auth::DEFAULT_PROFILE_NAME);
+                match mutonse::config::RuntimeConfig::from_profile(pname) {
+                    Ok(cfg) => cfg.engine_id.unwrap_or_else(|| pname.to_string()),
+                    Err(err) => {
+                        eprintln!("error: failed to load profile '{pname}': {err}");
+                        process::exit(1);
+                    }
+                }
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime");
+            let rpc_res = rt.block_on(async {
+                let mut client =
+                    mutonse::mesh::RemoteClient::connect_with_token(&target, token.as_deref())
+                        .await?;
+                client.exec_command(&format!("logs {limit}")).await
+            });
+            match rpc_res {
+                Ok(output) => {
+                    print!("{output}");
+                    if !output.is_empty() && !output.ends_with('\n') {
+                        println!();
+                    }
+                }
+                Err(_) => {
+                    // Fallback to local log file when the engine is stopped.
+                    let log_path = mutonse::auth::default_log_file_path(&target);
+                    match fs::read_to_string(&log_path) {
+                        Ok(content) => {
+                            let lines: Vec<&str> = content.lines().collect();
+                            let skip = lines.len().saturating_sub(limit);
+                            for line in &lines[skip..] {
+                                println!("{line}");
+                            }
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "no running muton_se or local log file found for '{target}' (checked {})",
+                                log_path.display()
+                            );
+                            process::exit(1);
+                        }
+                    }
+                }
             }
         }
         "repl" => {

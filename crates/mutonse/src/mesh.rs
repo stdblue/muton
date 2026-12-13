@@ -312,6 +312,11 @@ impl MutonseMesh for MeshService {
         // Hook for future Phase 3 (v0.8.0) mTLS / peer signature verification.
         let req = request.into_inner();
         if !req.leaving_engine_id.is_empty() {
+            self.engine.log_event(
+                crate::event_log::LogLevel::Info,
+                "mesh",
+                format!("received LeavePeer from mutonse.{}", req.leaving_engine_id),
+            );
             self.engine.on_peer_disconnected(&req.leaving_engine_id);
         }
         Ok(Response::new(pb::PutObjectResponse {
@@ -382,21 +387,55 @@ fn authenticate_admin(
     engine: &Engine,
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<crate::auth::Principal, Status> {
-    let header = metadata
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            Status::permission_denied(
+    let header = match metadata.get("authorization").and_then(|v| v.to_str().ok()) {
+        Some(h) => h,
+        None => {
+            engine.log_event(
+                crate::event_log::LogLevel::Warn,
+                "auth",
+                "rejected unauthenticated RPC (missing authorization header)",
+            );
+            return Err(Status::permission_denied(
                 "unauthorized: admin bearer token required (set MUTON_ADMIN_TOKEN or --token)",
-            )
-        })?;
-    let token = header
+            ));
+        }
+    };
+    let token = match header
         .strip_prefix("Bearer ")
         .or_else(|| header.strip_prefix("bearer "))
-        .ok_or_else(|| Status::permission_denied("unauthorized: expected Bearer token"))?;
-    engine
-        .verify_admin_token(token)
-        .ok_or_else(|| Status::permission_denied("unauthorized: invalid admin token"))
+    {
+        Some(t) => t,
+        None => {
+            engine.log_event(
+                crate::event_log::LogLevel::Warn,
+                "auth",
+                "rejected RPC with non-Bearer authorization header",
+            );
+            return Err(Status::permission_denied(
+                "unauthorized: expected Bearer token",
+            ));
+        }
+    };
+    match engine.verify_admin_token(token) {
+        Some(principal) => {
+            engine.log_event(
+                crate::event_log::LogLevel::Debug,
+                "auth",
+                format!("authenticated principal={}", principal.id),
+            );
+            Ok(principal)
+        }
+        None => {
+            engine.log_event(
+                crate::event_log::LogLevel::Warn,
+                "auth",
+                "rejected RPC with invalid admin bearer token",
+            );
+            Err(Status::permission_denied(
+                "unauthorized: invalid admin token",
+            ))
+        }
+    }
 }
 
 fn registry_dir() -> PathBuf {

@@ -121,6 +121,11 @@ pub fn profiles_dir() -> PathBuf {
     user_data_dir().join("profiles")
 }
 
+/// Per-user event logs directory (`<base>/logs`).
+pub fn logs_dir() -> PathBuf {
+    user_data_dir().join("logs")
+}
+
 /// Sanitize an engine ID for safe single-segment filename use.
 fn safe_filename_segment(engine_id: &str) -> String {
     engine_id
@@ -153,6 +158,11 @@ pub fn default_state_file_path(engine_id: &str) -> PathBuf {
 /// Path to a named launch profile (`<base>/profiles/<name>.conf`).
 pub fn profile_file_path(name: &str) -> PathBuf {
     profiles_dir().join(format!("{}.conf", safe_filename_segment(name)))
+}
+
+/// Path to the per-engine event log file (`<base>/logs/<engine_id>.log`).
+pub fn default_log_file_path(engine_id: &str) -> PathBuf {
+    logs_dir().join(format!("{}.log", safe_filename_segment(engine_id)))
 }
 
 /// List all saved profile names in `<base>/profiles/` (sorted alphabetically).
