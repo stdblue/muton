@@ -146,6 +146,10 @@ pub fn run_program(
 
     let n = ir.blocks.len();
     if n == 0 {
+        funcs
+            .write()
+            .expect("func registry poisoned")
+            .record_ir(ir.clone());
         return Ok(ScheduleResult {
             stdout: String::new(),
             stderr: String::new(),
@@ -351,6 +355,11 @@ pub fn run_program(
     for batch in block_freezes.lock().expect("freezes mutex poisoned").iter() {
         all_freezes.extend(batch.iter().cloned());
     }
+
+    funcs
+        .write()
+        .expect("func registry poisoned")
+        .record_ir(ir.clone());
 
     Ok(ScheduleResult {
         stdout: combined_stdout,

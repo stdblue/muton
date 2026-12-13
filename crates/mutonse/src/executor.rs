@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use muton_lang::ast::*;
-use muton_lang::ir::IrBlock;
+use muton_lang::ir::{IrBlock, IrProgram};
+use muton_lang::uml::{generate_uml, UmlFormat, UmlKind};
 
 use crate::native::NativeRegistry;
 use crate::stdio::StdioContext;
@@ -26,9 +27,57 @@ pub struct FuncRegistry {
     pub wasm_plugins: HashMap<String, WasmPlugin>,
     /// L1 (gRPC namespaces): Mounted gRPC plugins & peers: `namespace -> gRPC endpoint URL`
     pub grpc_plugins: HashMap<String, String>,
+    /// Most recently executed IR program on this engine (excluding pure `:ir`/`:uml` queries).
+    pub last_ir: Option<IrProgram>,
+    /// Latest IR program recorded per boundary path (module full name or script namespace).
+    pub boundary_irs: BTreeMap<String, IrProgram>,
 }
 
 impl FuncRegistry {
+    /// Record an executed `IrProgram` for `:ir` and `:uml` boundary introspection.
+    pub fn record_ir(&mut self, ir: IrProgram) {
+        if is_introspection_only_ir(&ir) {
+            return;
+        }
+        let script_ns = format!("mutonse.{}.{}", ir.engine_id, ir.script_id);
+        self.boundary_irs.insert(script_ns, ir.clone());
+        for m in &ir.modules {
+            self.boundary_irs.insert(m.full_name(), ir.clone());
+        }
+        for b in &ir.blocks {
+            for path in b
+                .inputs
+                .iter()
+                .chain(b.outputs.iter())
+                .chain(b.init_vars.iter().map(|v| &v.path))
+            {
+                if let Some((parent, _)) = path.rsplit_once('.') {
+                    if !parent.is_empty() {
+                        self.boundary_irs.insert(parent.to_string(), ir.clone());
+                    }
+                }
+            }
+        }
+        self.last_ir = Some(ir);
+    }
+
+    /// Resolve the IR program associated with a boundary (or the whole engine).
+    pub fn ir_for_boundary(&self, target: &str, engine_id: &str) -> Option<IrProgram> {
+        if is_engine_target(target, engine_id) {
+            return self.last_ir.clone();
+        }
+        if let Some(ir) = self.boundary_irs.get(target) {
+            return Some(ir.clone());
+        }
+        // Fallback: check if any recorded boundary starts with `target.`
+        let target_dot = format!("{target}.");
+        for (k, ir) in &self.boundary_irs {
+            if k.starts_with(&target_dot) {
+                return Some(ir.clone());
+            }
+        }
+        None
+    }
     /// Register a standalone `func` under its owning boundary (`script_id`).
     pub fn register_standalone(&mut self, origin: &str, func: FuncDecl) {
         if origin == "repl" || origin.starts_with("script_") {
@@ -1318,8 +1367,12 @@ impl<'f> ExecContext<'f> {
                 }
             }
             let raw_dot = format!("{raw}.");
+            if raw == self.engine_id && !self.memory.contains_key(&resolved_path) {
+                return Ok(format!("mutonse.{}", self.engine_id));
+            }
             if raw == "mutonse"
                 || raw == "this"
+                || self.engine_prefix.as_deref() == Some(raw.as_str())
                 || self.funcs.natives.get(&raw, selector).is_some()
                 || self.funcs.wasm_plugins.contains_key(&raw)
                 || self.find_grpc_plugin(&raw).is_some()
@@ -1545,7 +1598,55 @@ impl<'f> ExecContext<'f> {
                 &self.frozen_paths,
                 &prefix,
             ))),
-            "id" if target_path == "mutonse" => Ok(Value::String(self.engine_id.clone())),
+            "ir" => match self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
+                Some(ir) => Ok(Value::String(format!("{ir}"))),
+                None => {
+                    if is_engine_target(&prefix, &self.engine_id) {
+                        Ok(Value::String("(no IR yet)".to_string()))
+                    } else {
+                        Ok(Value::String(format!("(no IR for boundary '{prefix}')")))
+                    }
+                }
+            },
+            "uml" => {
+                let (kind, format) = parse_uml_args(args)?;
+                match kind {
+                    UmlKind::Object => {
+                        if let Some(diagram) = render_runtime_object_uml(
+                            &self.memory,
+                            self.funcs,
+                            &prefix,
+                            &self.engine_id,
+                            format,
+                        ) {
+                            Ok(Value::String(diagram))
+                        } else if let Some(ir) = self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
+                            Ok(Value::String(generate_uml(&ir, kind, format)))
+                        } else if is_engine_target(&prefix, &self.engine_id) {
+                            Ok(Value::String("(no objects or IR yet)".to_string()))
+                        } else {
+                            Ok(Value::String(format!(
+                                "(no objects or IR for boundary '{prefix}')"
+                            )))
+                        }
+                    }
+                    UmlKind::Sequence | UmlKind::Dag => {
+                        match self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
+                            Some(ir) => Ok(Value::String(generate_uml(&ir, kind, format))),
+                            None => {
+                                if is_engine_target(&prefix, &self.engine_id) {
+                                    Ok(Value::String("(no IR yet)".to_string()))
+                                } else {
+                                    Ok(Value::String(format!("(no IR for boundary '{prefix}')")))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "id" if is_engine_target(&prefix, &self.engine_id) => {
+                Ok(Value::String(self.engine_id.clone()))
+            }
             other => Err(RuntimeError::new(format!(
                 "unknown message ':{other}' for memory space '{target_path}'"
             ))),
@@ -1869,4 +1970,220 @@ fn compare_ord<F: FnOnce(std::cmp::Ordering) -> bool>(
         }
     };
     Ok(Value::Bool(pred(ord)))
+}
+
+fn is_engine_target(target: &str, engine_id: &str) -> bool {
+    target == "mutonse"
+        || target.is_empty()
+        || target == engine_id
+        || target == format!("mutonse.{engine_id}")
+}
+
+fn is_introspection_only_ir(ir: &IrProgram) -> bool {
+    if !ir.modules.is_empty()
+        || !ir.funcs.is_empty()
+        || !ir.contracts.is_empty()
+        || !ir.imports.is_empty()
+        || ir.blocks.len() != 1
+    {
+        return false;
+    }
+    let body = &ir.blocks[0].body;
+    if body.len() != 1 {
+        return false;
+    }
+    matches!(
+        &body[0],
+        Stmt::Expr {
+            expr: Expr {
+                kind: ExprKind::Message { selector, .. },
+                ..
+            },
+            ..
+        } if selector == "ir" || selector == "uml"
+    )
+}
+
+fn parse_uml_args(args: &[Value]) -> Result<(UmlKind, UmlFormat), RuntimeError> {
+    let kind = match args.first() {
+        None => UmlKind::Object,
+        Some(Value::String(s)) => match s.as_str() {
+            "object" => UmlKind::Object,
+            "sequence" => UmlKind::Sequence,
+            "dag" => UmlKind::Dag,
+            other => {
+                return Err(RuntimeError::new(format!(
+                    "unknown UML kind '{other}' (expected object|sequence|dag)"
+                )))
+            }
+        },
+        Some(other) => {
+            return Err(RuntimeError::new(format!(
+                ":uml kind argument must be a string, got {other}"
+            )))
+        }
+    };
+    let format = match args.get(1) {
+        None => UmlFormat::Mermaid,
+        Some(Value::String(s)) => match s.as_str() {
+            "mermaid" => UmlFormat::Mermaid,
+            "plantuml" => UmlFormat::PlantUml,
+            other => {
+                return Err(RuntimeError::new(format!(
+                    "unknown UML format '{other}' (expected mermaid|plantuml)"
+                )))
+            }
+        },
+        Some(other) => {
+            return Err(RuntimeError::new(format!(
+                ":uml format argument must be a string, got {other}"
+            )))
+        }
+    };
+    Ok((kind, format))
+}
+
+fn sanitize_uml_id(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Int(_) => "Int",
+        Value::Float(_) => "Float",
+        Value::String(_) => "String",
+        Value::Bool(_) => "Bool",
+        Value::Array(_) => "Array",
+        Value::Null => "Null",
+    }
+}
+
+fn render_runtime_object_uml(
+    memory: &BTreeMap<String, Value>,
+    funcs: &FuncRegistry,
+    target: &str,
+    engine_id: &str,
+    format: UmlFormat,
+) -> Option<String> {
+    use std::fmt::Write;
+
+    let whole_engine = is_engine_target(target, engine_id);
+    let target_dot = format!("{target}.");
+
+    // boundary_name -> Vec<(field_name, type_name)>
+    let mut fields_by_boundary: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
+    // boundary_name -> Vec<func_name>
+    let mut funcs_by_boundary: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (path, val) in memory {
+        if !whole_engine && path != target && !path.starts_with(&target_dot) {
+            continue;
+        }
+        if let Some((parent, leaf)) = path.rsplit_once('.') {
+            fields_by_boundary
+                .entry(parent.to_string())
+                .or_default()
+                .push((leaf.to_string(), value_type_name(val)));
+        } else {
+            fields_by_boundary
+                .entry(path.clone())
+                .or_default()
+                .push(("value".to_string(), value_type_name(val)));
+        }
+    }
+
+    for (ns, fname) in funcs.module_funcs.keys() {
+        if !whole_engine && ns != target && !ns.starts_with(&target_dot) {
+            continue;
+        }
+        funcs_by_boundary
+            .entry(ns.clone())
+            .or_default()
+            .insert(fname.clone());
+    }
+
+    let mut boundaries: BTreeSet<String> = BTreeSet::new();
+    boundaries.extend(fields_by_boundary.keys().cloned());
+    boundaries.extend(funcs_by_boundary.keys().cloned());
+
+    if boundaries.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    match format {
+        UmlFormat::Mermaid => {
+            writeln!(out, "classDiagram").unwrap();
+            for b in &boundaries {
+                let bid = sanitize_uml_id(b);
+                writeln!(out, "    class {bid}[\"{b}\"] {{").unwrap();
+                writeln!(out, "        <<boundary>>").unwrap();
+                if let Some(fields) = fields_by_boundary.get(b) {
+                    for (name, ty) in fields {
+                        writeln!(out, "        +{name} : {ty}").unwrap();
+                    }
+                }
+                if let Some(fnames) = funcs_by_boundary.get(b) {
+                    for fname in fnames {
+                        writeln!(out, "        +:{fname}()").unwrap();
+                    }
+                }
+                writeln!(out, "    }}").unwrap();
+            }
+            for b in &boundaries {
+                if let Some((parent, _)) = b.rsplit_once('.') {
+                    if boundaries.contains(parent) {
+                        writeln!(
+                            out,
+                            "    {} *-- {}",
+                            sanitize_uml_id(parent),
+                            sanitize_uml_id(b)
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        UmlFormat::PlantUml => {
+            writeln!(out, "@startuml").unwrap();
+            let title = if whole_engine {
+                format!("mutonse.{engine_id}")
+            } else {
+                target.to_string()
+            };
+            writeln!(out, "title muton Object Diagram ({title})").unwrap();
+            for b in &boundaries {
+                let bid = sanitize_uml_id(b);
+                writeln!(out, "object \"{b}\" as {bid} <<boundary>> {{").unwrap();
+                if let Some(fields) = fields_by_boundary.get(b) {
+                    for (name, ty) in fields {
+                        writeln!(out, "    {name} : {ty}").unwrap();
+                    }
+                }
+                if let Some(fnames) = funcs_by_boundary.get(b) {
+                    for fname in fnames {
+                        writeln!(out, "    :{fname}()").unwrap();
+                    }
+                }
+                writeln!(out, "}}").unwrap();
+            }
+            for b in &boundaries {
+                if let Some((parent, _)) = b.rsplit_once('.') {
+                    if boundaries.contains(parent) {
+                        writeln!(
+                            out,
+                            "{} *-- {}",
+                            sanitize_uml_id(parent),
+                            sanitize_uml_id(b)
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            writeln!(out, "@enduml").unwrap();
+        }
+    }
+    Some(out)
 }

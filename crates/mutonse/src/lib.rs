@@ -841,14 +841,22 @@ impl Engine {
                 }
             }
             "save" => {
-                let path = parts.get(1).copied().unwrap_or(DEFAULT_STATE_FILE);
-                let n = self.save_state(path)?;
-                out.push_str(&format!("saved {n} root object(s) to {path}\n"));
+                let target = parts
+                    .get(1)
+                    .map(|s| PathBuf::from(*s))
+                    .or_else(|| self.state_file_path())
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_FILE));
+                let n = self.save_state(&target)?;
+                out.push_str(&format!("saved {n} root object(s) to {}\n", target.display()));
             }
             "load" => {
-                let path = parts.get(1).copied().unwrap_or(DEFAULT_STATE_FILE);
-                let n = self.load_state(path)?;
-                out.push_str(&format!("loaded {n} root object(s) from {path}\n"));
+                let target = parts
+                    .get(1)
+                    .map(|s| PathBuf::from(*s))
+                    .or_else(|| self.state_file_path())
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_FILE));
+                let n = self.load_state(&target)?;
+                out.push_str(&format!("loaded {n} root object(s) from {}\n", target.display()));
             }
             "peers" => {
                 let peers = self.peers();
@@ -932,10 +940,43 @@ impl Engine {
                 self.load_wasm_file(*ns, path)?;
                 out.push_str(&format!("loaded Wasm plugin '{ns}' from {path}\n"));
             }
-            other => {
-                return Err(format!(
-                    "unknown mutonse command ':{other}' (type ':help' for available commands)"
-                ));
+            _ => {
+                let (selector, msg_args) = parse_admin_message_call(body);
+                let working_copy = self
+                    .graph
+                    .read()
+                    .expect("object graph poisoned")
+                    .clone_working_copy();
+                let funcs_snapshot = self.funcs.read().expect("func registry poisoned").clone();
+                let (val, changes) = executor::execute_direct_message(
+                    "mutonse",
+                    &selector,
+                    &msg_args,
+                    working_copy,
+                    &self.id,
+                    &funcs_snapshot,
+                    &self.stdio,
+                )
+                .map_err(|e| e.to_string())?;
+                if !changes.is_empty() {
+                    let attached: Vec<(String, Value)> =
+                        changes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    self.graph
+                        .write()
+                        .expect("object graph poisoned")
+                        .attach(format!("mutonse:{selector}"), changes);
+                    self.propagate_changes(&attached, &[], &[]);
+                }
+                match val {
+                    Value::String(s) => {
+                        out.push_str(&s);
+                        if !s.is_empty() && !s.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    Value::Null => {}
+                    other_val => out.push_str(&format!("{other_val}\n")),
+                }
             }
         }
         Ok(out)
@@ -1607,6 +1648,50 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.time"
             | "muton.env"
     )
+}
+
+/// Parse a `mutonse:<selector> [args...]` or `mutonse:<selector>(arg1, arg2)` command body
+/// into a message selector and argument list for boundary message dispatch.
+fn parse_admin_message_call(body: &str) -> (String, Vec<Value>) {
+    let trimmed = body.trim();
+    if let Some(open) = trimmed.find('(') {
+        if let Some(close) = trimmed.rfind(')') {
+            if close > open {
+                let selector = trimmed[..open].trim().to_string();
+                let inner = trimmed[open + 1..close].trim();
+                let args = if inner.is_empty() {
+                    Vec::new()
+                } else {
+                    inner
+                        .split(',')
+                        .map(|tok| {
+                            let t = tok.trim();
+                            let unquoted = t
+                                .strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                                .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                                .unwrap_or(t);
+                            Value::String(unquoted.to_string())
+                        })
+                        .collect()
+                };
+                return (selector, args);
+            }
+        }
+    }
+    let mut parts = trimmed.split_whitespace();
+    let selector = parts.next().unwrap_or("").to_string();
+    let args = parts
+        .map(|p| {
+            let unquoted = p
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| p.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(p);
+            Value::String(unquoted.to_string())
+        })
+        .collect();
+    (selector, args)
 }
 
 #[cfg(test)]
@@ -3380,5 +3465,69 @@ mod tests {
             err.to_string().contains("Streamable") || err.to_string().contains("write"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn boundary_uml_and_ir_messages() {
+        let engine = Arc::new(Engine::new("e_test123"));
+        engine
+            .run_interactive("public app { var count = 1; func inc() { count = count + 1; } }")
+            .unwrap();
+        engine.run_interactive("app.count ++;").unwrap();
+
+        // 1. Boundary-scoped `:uml` (default object/mermaid)
+        let out = engine.run_interactive("app:uml;").unwrap();
+        let (_, val) = out.anonymous_result.expect("expected uml result");
+        let uml_str = match val {
+            Value::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert!(uml_str.contains("classDiagram"), "got:\n{uml_str}");
+        assert!(uml_str.contains("class app[\"app\"]"), "got:\n{uml_str}");
+        assert!(uml_str.contains("+count : Int"), "got:\n{uml_str}");
+        assert!(uml_str.contains("+:inc()"), "got:\n{uml_str}");
+
+        // 2. Boundary-scoped `:uml("object", "plantuml")`
+        let out = engine
+            .run_interactive("app:uml(\"object\", \"plantuml\");")
+            .unwrap();
+        let (_, val) = out.anonymous_result.expect("expected plantuml result");
+        let puml = match val {
+            Value::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert!(puml.contains("@startuml"), "got:\n{puml}");
+        assert!(puml.contains("object \"app\""), "got:\n{puml}");
+
+        // 3. Boundary-scoped `:ir` and engine-id shorthand `e_test123:ir;`
+        let out = engine.run_interactive("app:ir;").unwrap();
+        let (_, val) = out.anonymous_result.expect("expected ir result");
+        let ir_str = match val {
+            Value::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert!(ir_str.contains("// muton Block IR"), "got:\n{ir_str}");
+
+        let out = engine.run_interactive("e_test123:ir;").unwrap();
+        let (_, val) = out.anonymous_result.expect("expected engine ir result");
+        let engine_ir = match val {
+            Value::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert!(engine_ir.contains("// muton Block IR"), "got:\n{engine_ir}");
+
+        // 4. `:uml` / `:ir` routed through `execute_admin_command` (used by local & remote REPL)
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cmd_uml = rt.block_on(engine.execute_admin_command(":uml")).unwrap();
+        assert!(cmd_uml.contains("classDiagram"), "got:\n{cmd_uml}");
+        assert!(cmd_uml.contains("+count : Int"), "got:\n{cmd_uml}");
+
+        let cmd_seq = rt
+            .block_on(engine.execute_admin_command(":uml(\"sequence\", \"mermaid\")"))
+            .unwrap();
+        assert!(cmd_seq.contains("sequenceDiagram"), "got:\n{cmd_seq}");
+
+        let cmd_ir = rt.block_on(engine.execute_admin_command(":ir")).unwrap();
+        assert!(cmd_ir.contains("// muton Block IR"), "got:\n{cmd_ir}");
     }
 }
