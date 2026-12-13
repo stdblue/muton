@@ -236,7 +236,7 @@ muton[node_b]> room.count = 20;
 - **全体マニフェスト**: [docs/concept.md](docs/concept.md)
 - **設計検討記録 (ADR)**: [docs/design-decisions.md](docs/design-decisions.md)
 - **コーディングルール（制作者ポリシー）**: [docs/coding-style.md](docs/coding-style.md)
-- **ロードマップ（v0.2.0 課題）**: [docs/roadmap.md](docs/roadmap.md)
+- **ロードマップ（v1.0.0 に向けた実装計画）**: [docs/roadmap.md](docs/roadmap.md)
 - **将来実装検討事項（Dapr / 分散連携 / セキュリティ）**: [docs/future-considerations.md](docs/future-considerations.md)
 - **LLVM JIT セットアップ（任意）**: [docs/llvm-setup.md](docs/llvm-setup.md)
 - **サンプル集**: [examples/](examples/)
