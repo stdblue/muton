@@ -31,7 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use muton_lang::ir::IrProgram;
 use muton_lang::CompileError;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::executor::{FuncRegistry, RuntimeError};
@@ -106,6 +106,8 @@ pub struct Engine {
     search_paths: RwLock<Vec<PathBuf>>,
     loaded_imports: Mutex<BTreeSet<String>>,
     state_file: RwLock<Option<PathBuf>>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_done: AtomicBool,
 }
 
 impl Engine {
@@ -188,6 +190,8 @@ impl Engine {
             search_paths: RwLock::new(default_paths),
             loaded_imports: Mutex::new(BTreeSet::new()),
             state_file: RwLock::new(None),
+            shutdown_tx: watch::channel(false).0,
+            shutdown_done: AtomicBool::new(false),
         }
     }
 
@@ -208,6 +212,130 @@ impl Engine {
         } else {
             None
         }
+    }
+
+    /// Signal this engine (and any attached gRPC listeners) to begin graceful shutdown.
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Returns `true` once a graceful shutdown has been requested.
+    pub fn is_shutdown_requested(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    /// Subscribe to shutdown notifications (used by gRPC server listeners).
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Await until `request_shutdown()` is called on this engine.
+    pub async fn wait_for_shutdown(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+
+    /// Execute the full graceful shutdown sequence (Issue #2):
+    /// 1. Flush latest `public share` object states (value + HLC + freeze state) to connected peers.
+    /// 2. Unregister all mesh services owned by this engine and notify connected peers of departure.
+    /// 3. Persist local root state snapshot (if a state file is configured).
+    /// 4. Clean up local endpoint discovery entry and admin token file.
+    pub async fn graceful_shutdown(&self) {
+        self.request_shutdown();
+        if self.shutdown_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let peers_snapshot = self.peers.read().expect("peers lock poisoned").clone();
+        if !peers_snapshot.is_empty() {
+            // 1. Collect all local `public share` objects to flush to peers
+            let shared_items: Vec<(String, Value, u64, bool)> = {
+                let g = self.graph.read().expect("object graph poisoned");
+                g.snapshot()
+                    .into_iter()
+                    .filter(|(p, _)| g.is_shared(p))
+                    .map(|(p, v)| {
+                        let hlc = g.hlc_of(&p);
+                        let frozen = g.is_frozen(&p);
+                        (p, v, hlc, frozen)
+                    })
+                    .collect()
+            };
+
+            // 2. Collect services owned by this engine for departure gossip
+            let owned_services: Vec<ServiceInfo> = {
+                let mut cat = self
+                    .service_catalog
+                    .write()
+                    .expect("service_catalog poisoned");
+                let mut owned = Vec::new();
+                let mut to_remove = Vec::new();
+                for (name, svc) in cat.iter() {
+                    if svc.owner_engine_id == self.id {
+                        owned.push(ServiceInfo {
+                            service_name: svc.service_name.clone(),
+                            endpoint: svc.endpoint.clone(),
+                            owner_engine_id: self.id.clone(),
+                            unregister: true,
+                        });
+                        to_remove.push(name.clone());
+                    }
+                }
+                for name in to_remove {
+                    cat.remove(&name);
+                    mesh::unregister_service(&name);
+                }
+                owned
+            };
+
+            let flush_timeout = std::time::Duration::from_secs(2);
+            for (_peer_id, peer_ep) in &peers_snapshot {
+                for (path, val, hlc, frozen) in &shared_items {
+                    let _ = tokio::time::timeout(
+                        flush_timeout,
+                        mesh::push_remote_put(
+                            peer_ep.clone(),
+                            self.id.clone(),
+                            path.clone(),
+                            Some(val.clone()),
+                            *hlc,
+                            0,
+                            false,
+                            if *frozen { 1 } else { 0 },
+                        ),
+                    )
+                    .await;
+                }
+                for svc in &owned_services {
+                    let _ = tokio::time::timeout(
+                        flush_timeout,
+                        mesh::push_service_announcement(peer_ep.clone(), svc.clone()),
+                    )
+                    .await;
+                }
+                let _ = tokio::time::timeout(
+                    flush_timeout,
+                    mesh::push_peer_leave(peer_ep.clone(), self.id.clone()),
+                )
+                .await;
+            }
+        }
+
+        // 3. Persist state snapshot if configured
+        if let Some(sf) = self.state_file_path() {
+            let _ = self.save_state(&sf);
+        }
+
+        // 4. Clean up local discovery & admin token
+        mesh::unregister_local_endpoint(&self.id);
+        auth::remove_token_file(&self.id);
     }
 
     /// Inject an in-memory string as `stdin` for this engine (useful for tests/embedding).
@@ -709,7 +837,12 @@ impl Engine {
                 funcs.grpc_plugins.remove(&svc_name);
             }
         }
-        existed
+        let removed_objs = self
+            .graph
+            .write()
+            .expect("object graph poisoned")
+            .remove_prefix(&mount_ns);
+        existed || removed_objs > 0
     }
 
     /// Resolve a service endpoint from the distributed Service Mesh catalog (falling back to local OS registry).
@@ -963,6 +1096,10 @@ impl Engine {
                 };
                 self.load_wasm_file(*ns, path)?;
                 out.push_str(&format!("loaded Wasm plugin '{ns}' from {path}\n"));
+            }
+            "shutdown" => {
+                self.request_shutdown();
+                out.push_str(&format!("shutting down mutonse.{}...\n", self.id));
             }
             _ => {
                 let (selector, msg_args) = parse_admin_message_call(body);
@@ -3607,6 +3744,88 @@ mod tests {
 
             handle.abort();
             auth::remove_token_file(&engine.id);
+        });
+    }
+
+    #[test]
+    fn graceful_shutdown_flushes_shared_state_leaves_peer_and_saves_snapshot() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let node_a = Arc::new(Engine::spawn());
+            let node_b = Arc::new(Engine::spawn());
+
+            let state_path = std::env::temp_dir().join(format!("muton_shutdown_{}.bin", node_a.id));
+            let _ = fs::remove_file(&state_path);
+            node_a.enable_state_file(&state_path).unwrap();
+
+            node_a
+                .run_source(
+                    r#"
+                    public share cluster { var val = 10; }
+                    public solo { var x = 1; }
+                    "#,
+                )
+                .unwrap();
+            node_a.register_mesh_service("svc_a", "http://127.0.0.1:59999");
+
+            node_b
+                .run_source("public share cluster { var val = 0; }")
+                .unwrap();
+
+            let (addr_a, handle_a) = node_a
+                .serve_grpc("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let (addr_b, handle_b) = node_b
+                .serve_grpc("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let url_a = format!("http://{addr_a}");
+            let url_b = format!("http://{addr_b}");
+
+            node_b.connect_peer(&url_a).await.unwrap();
+            node_a.connect_peer(&url_b).await.unwrap();
+
+            let mounted_key = format!("mutonse.{}.solo.x", node_a.id);
+            assert_eq!(node_b.read(&mounted_key), Some(Value::Int(1)));
+            assert!(node_b.resolve_service("svc_a").is_some());
+
+            // Mutate shared state on node_a right before shutdown
+            node_a.run_source("cluster.val = 99;").unwrap();
+
+            // Unauthenticated :shutdown must be rejected
+            let mut client = mesh::RemoteClient::connect(&url_a).await.unwrap();
+            client.set_token(None);
+            assert!(client.exec_command("shutdown").await.is_err());
+            assert!(!node_a.is_shutdown_requested());
+
+            // Authenticated :shutdown succeeds and signals shutdown
+            client.set_token(Some(node_a.admin_token().to_string()));
+            let resp = client.exec_command("shutdown").await.unwrap();
+            assert!(resp.contains("shutting down"), "got: {resp}");
+            assert!(node_a.is_shutdown_requested());
+
+            // Drain gRPC server and run graceful_shutdown sequence
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle_a).await;
+            node_a.graceful_shutdown().await;
+
+            // Verify node_b received latest shared value and cleaned up node_a's mounts & services
+            assert_eq!(node_b.read("cluster.val"), Some(Value::Int(99)));
+            assert_eq!(node_b.read(&mounted_key), None);
+            assert!(node_b.resolve_service("svc_a").is_none());
+
+            // Verify state snapshot was saved and token file was removed
+            assert!(state_path.is_file());
+            assert!(auth::read_token_file(&node_a.id).is_none());
+            let restored = Engine::new("restored_check");
+            let loaded = restored.load_state(&state_path).unwrap();
+            assert!(loaded >= 2);
+            assert_eq!(restored.read("cluster.val"), Some(Value::Int(99)));
+
+            let _ = fs::remove_file(&state_path);
+            node_b.request_shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle_b).await;
+            auth::remove_token_file(&node_b.id);
         });
     }
 }

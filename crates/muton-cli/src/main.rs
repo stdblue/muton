@@ -18,6 +18,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  muton_cli ps");
     eprintln!("  muton_cli attach [--token <token>] <ID | pipe://... | http://host:port>");
+    eprintln!("  muton_cli stop   [--token <token>] <ID | pipe://... | http://host:port>... | --all");
     eprintln!("  muton_cli repl   [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--state <file> | --state-dir <dir> | --no-state]");
     eprintln!("  muton_cli run    [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
     eprintln!("  muton_cli parse  <file | -e source>");
@@ -233,6 +234,89 @@ fn main() {
                 process::exit(1);
             };
             repl::run_remote_repl(&target, token.as_deref());
+        }
+        "stop" => {
+            let mut token: Option<String> = None;
+            let mut stop_all = false;
+            let mut targets: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--token" => {
+                        i += 1;
+                        token = args.get(i).cloned();
+                    }
+                    "--all" => {
+                        stop_all = true;
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("error: unknown option '{other}' for stop");
+                        process::exit(1);
+                    }
+                    other => {
+                        targets.push(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if stop_all {
+                targets = mutonse::mesh::list_local_pipe_ids();
+                if targets.is_empty() {
+                    println!("no running local muton_se instances found");
+                    return;
+                }
+            }
+            if targets.is_empty() {
+                eprintln!("error: missing engine ID/endpoint or '--all' after 'stop'");
+                eprintln!("Usage: muton_cli stop [--token <token>] <ID | pipe://... | http://host:port>... | --all");
+                process::exit(1);
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime");
+            let mut failed = false;
+            for target in &targets {
+                let res = rt.block_on(async {
+                    let mut client =
+                        mutonse::mesh::RemoteClient::connect_with_token(target, token.as_deref())
+                            .await?;
+                    let engine_id = client.engine_id.clone();
+                    let endpoint = client.endpoint.clone();
+                    let msg = client.exec_command("shutdown").await?;
+                    Ok::<(String, String, String), String>((engine_id, endpoint, msg))
+                });
+                match res {
+                    Ok((engine_id, endpoint, msg)) => {
+                        if !msg.is_empty() {
+                            print!("{msg}");
+                            if !msg.ends_with('\n') {
+                                println!();
+                            }
+                        }
+                        if mutonse::mesh::is_pipe_endpoint(&endpoint) {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while Instant::now() < deadline {
+                                if !mutonse::mesh::list_local_pipe_ids()
+                                    .iter()
+                                    .any(|id| id == &engine_id)
+                                {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        println!("stopped mutonse.{engine_id}");
+                    }
+                    Err(err) => {
+                        eprintln!("failed to stop '{target}': {err}");
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                process::exit(1);
+            }
         }
         "repl" => {
             let mut mode = mutonse::jit::ExecutionMode::Interpreter;

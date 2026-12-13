@@ -14,6 +14,12 @@ pub struct ServiceEntry {
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LeavePeerRequest {
+    #[prost(string, tag = "1")]
+    pub leaving_engine_id: String,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HandshakeRequest {
     #[prost(string, tag = "1")]
     pub client_engine_id: String,
@@ -337,6 +343,18 @@ pub mod mutonse_mesh_client {
             self.inner.unary(request.into_request(), path, codec).await
         }
 
+        pub async fn leave_peer(
+            &mut self,
+            request: impl tonic::IntoRequest<super::LeavePeerRequest>,
+        ) -> Result<tonic::Response<super::PutObjectResponse>, tonic::Status> {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/mutonse.v1.MutonseMesh/LeavePeer");
+            self.inner.unary(request.into_request(), path, codec).await
+        }
+
         pub async fn exec_snippet(
             &mut self,
             request: impl tonic::IntoRequest<super::ExecSnippetRequest>,
@@ -404,6 +422,11 @@ pub mod mutonse_mesh_server {
         async fn announce_service(
             &self,
             request: tonic::Request<super::ServiceEntry>,
+        ) -> Result<tonic::Response<super::PutObjectResponse>, tonic::Status>;
+
+        async fn leave_peer(
+            &self,
+            request: tonic::Request<super::LeavePeerRequest>,
         ) -> Result<tonic::Response<super::PutObjectResponse>, tonic::Status>;
 
         async fn exec_snippet(
@@ -591,6 +614,28 @@ pub mod mutonse_mesh_server {
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec);
                         Ok(grpc.unary(AnnounceSvc(inner), req).await)
+                    })
+                }
+                "/mutonse.v1.MutonseMesh/LeavePeer" => {
+                    struct LeavePeerSvc<T: MutonseMesh>(Arc<T>);
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::LeavePeerRequest>
+                        for LeavePeerSvc<T>
+                    {
+                        type Response = super::PutObjectResponse;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::LeavePeerRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            Box::pin(async move { inner.leave_peer(request).await })
+                        }
+                    }
+                    let inner = Arc::clone(&self.inner);
+                    Box::pin(async move {
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec);
+                        Ok(grpc.unary(LeavePeerSvc(inner), req).await)
                     })
                 }
                 "/mutonse.v1.MutonseMesh/ExecSnippet" => {

@@ -305,6 +305,21 @@ impl MutonseMesh for MeshService {
         }))
     }
 
+    async fn leave_peer(
+        &self,
+        request: Request<pb::LeavePeerRequest>,
+    ) -> Result<Response<pb::PutObjectResponse>, Status> {
+        // Hook for future Phase 3 (v0.8.0) mTLS / peer signature verification.
+        let req = request.into_inner();
+        if !req.leaving_engine_id.is_empty() {
+            self.engine.on_peer_disconnected(&req.leaving_engine_id);
+        }
+        Ok(Response::new(pb::PutObjectResponse {
+            ok: true,
+            error: String::new(),
+        }))
+    }
+
     async fn exec_snippet(
         &self,
         request: Request<pb::ExecSnippetRequest>,
@@ -683,11 +698,17 @@ pub async fn serve_engine_pipe(
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<PipeStream, std::io::Error>>(32);
         let accept_path = os_path.clone();
+        let mut accept_shutdown = engine.subscribe_shutdown();
         tokio::spawn(async move {
             let mut server = first_server;
             loop {
-                if server.connect().await.is_err() {
-                    break;
+                tokio::select! {
+                    _ = wait_shutdown_rx(&mut accept_shutdown) => break,
+                    res = server.connect() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                 }
                 let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&accept_path);
                 if tx.send(Ok(PipeStream(server))).await.is_err() {
@@ -703,11 +724,12 @@ pub async fn serve_engine_pipe(
         register_local_endpoint(&engine_id, &normalized);
         let _ = crate::auth::write_token_file(&engine_id, engine.admin_token());
         let incoming = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let mut srv_shutdown = engine.subscribe_shutdown();
         let handle = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
                 .add_service(MutonseMeshServer::new(svc.clone()))
                 .add_service(MutonPluginServer::new(svc))
-                .serve_with_incoming(incoming)
+                .serve_with_incoming_shutdown(incoming, wait_shutdown_rx(&mut srv_shutdown))
                 .await;
             unregister_local_endpoint(&engine_id);
             crate::auth::remove_token_file(&engine_id);
@@ -725,11 +747,12 @@ pub async fn serve_engine_pipe(
         register_local_endpoint(&engine_id, &normalized);
         let _ = crate::auth::write_token_file(&engine_id, engine.admin_token());
         let cleanup_path = os_path.clone();
+        let mut srv_shutdown = engine.subscribe_shutdown();
         let handle = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
                 .add_service(MutonseMeshServer::new(svc.clone()))
                 .add_service(MutonPluginServer::new(svc))
-                .serve_with_incoming(incoming)
+                .serve_with_incoming_shutdown(incoming, wait_shutdown_rx(&mut srv_shutdown))
                 .await;
             let _ = fs::remove_file(&cleanup_path);
             unregister_local_endpoint(&engine_id);
@@ -771,13 +794,14 @@ pub async fn serve_engine(
     let _ = crate::auth::write_token_file(&engine.id, engine.admin_token());
     let incoming = TcpListenerStream::new(listener);
     let engine_id_cleanup = engine.id.clone();
+    let mut srv_shutdown = engine.subscribe_shutdown();
     let service = MeshService { engine };
 
     let handle = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .add_service(MutonseMeshServer::new(service.clone()))
             .add_service(MutonPluginServer::new(service))
-            .serve_with_incoming(incoming)
+            .serve_with_incoming_shutdown(incoming, wait_shutdown_rx(&mut srv_shutdown))
             .await;
         unregister_local_endpoint(&engine_id_cleanup);
         crate::auth::remove_token_file(&engine_id_cleanup);
@@ -993,9 +1017,8 @@ pub fn call_remote_message_blocking(
 
 /// Push a service announcement to a connected peer via `AnnounceService`.
 pub async fn push_service_announcement(endpoint: String, info: ServiceInfo) -> Result<(), String> {
-    let mut client = MutonseMeshClient::connect(endpoint.clone())
-        .await
-        .map_err(|e| format!("failed to connect to peer '{endpoint}': {e}"))?;
+    let channel = connect_channel(&endpoint).await?;
+    let mut client = MutonseMeshClient::new(channel);
     let resp = client
         .announce_service(pb::ServiceEntry {
             service_name: info.service_name,
@@ -1010,6 +1033,34 @@ pub async fn push_service_announcement(endpoint: String, info: ServiceInfo) -> R
         Ok(())
     } else {
         Err(resp.error)
+    }
+}
+
+/// Notify a connected peer that `leaving_engine_id` is gracefully shutting down and
+/// relinquishing ownership of its mounted objects and services.
+pub async fn push_peer_leave(endpoint: String, leaving_engine_id: String) -> Result<(), String> {
+    let channel = connect_channel(&endpoint).await?;
+    let mut client = MutonseMeshClient::new(channel);
+    let resp = client
+        .leave_peer(pb::LeavePeerRequest { leaving_engine_id })
+        .await
+        .map_err(|e| format!("leave_peer RPC failed: {e}"))?
+        .into_inner();
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error)
+    }
+}
+
+async fn wait_shutdown_rx(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
     }
 }
 

@@ -150,11 +150,9 @@ pub fn run_repl(
         }
     }
 
+    rt.block_on(engine.graceful_shutdown());
     if let Some(ref sf) = resolved_state {
-        match engine.save_state(sf) {
-            Ok(n) => println!("saved {n} root object(s) to {}", sf.display()),
-            Err(err) => eprintln!("warning: failed to save state to '{}': {err}", sf.display()),
-        }
+        println!("saved state to {}", sf.display());
     }
 }
 
@@ -234,7 +232,20 @@ pub fn run_remote_repl(target: &str, token: Option<&str>) {
                         println!("                                 Render UML of the engine/boundary");
                         println!("  :cancel                        Cancel an in-progress multi-line input");
                         println!("  :detach  | :quit               Disconnect CLI (remote muton_se keeps running)");
+                        println!("  :shutdown                      Gracefully stop remote muton_se and exit CLI");
                     }
+                    "shutdown" => match rt.block_on(client.exec_command("shutdown")) {
+                        Ok(output) => {
+                            if !output.is_empty() {
+                                print!("{output}");
+                                if !output.ends_with('\n') {
+                                    println!();
+                                }
+                            }
+                            break;
+                        }
+                        Err(err) => eprintln!("{err}"),
+                    },
                     _ => match rt.block_on(client.exec_command(msg)) {
                         Ok(output) => {
                             if !output.is_empty() {
@@ -308,7 +319,7 @@ fn handle_command(msg_line: &str, engine: &Arc<Engine>, rt: &tokio::runtime::Run
         return false;
     }
     match parts[0] {
-        "quit" | "exit" | "q" => return true,
+        "quit" | "exit" | "q" | "shutdown" => return true,
         "help" | "h" => {
             println!("mutonse messages (`:<msg>` is shorthand for `mutonse:<msg>`):");
             println!("  :id                            Show this mutonse script engine ID");
@@ -334,7 +345,7 @@ fn handle_command(msg_line: &str, engine: &Arc<Engine>, rt: &tokio::runtime::Run
             println!("  :uml [object|sequence|dag] [mermaid|plantuml]");
             println!("                                 Render UML of the engine/boundary");
             println!("  :cancel                        Cancel an in-progress multi-line input");
-            println!("  :quit    | :exit               Exit REPL");
+            println!("  :quit    | :exit | :shutdown   Gracefully save state and exit REPL");
         }
         "public" | "listen" => {
             let addr_str = parts.get(1).copied().unwrap_or("127.0.0.1:0");

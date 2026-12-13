@@ -227,6 +227,30 @@ impl ObjectGraph {
         self.attach_full(label, changes, deletes, frozen)
     }
 
+    /// Remove all entries equal to `prefix` or starting with `prefix.` (used when a remote peer leaves).
+    /// Returns the number of removed object paths.
+    pub fn remove_prefix(&mut self, prefix: &str) -> usize {
+        let prefix_dot = format!("{prefix}.");
+        let deletes: BTreeSet<String> = self
+            .current_node()
+            .snapshot
+            .keys()
+            .filter(|k| *k == prefix || k.starts_with(&prefix_dot))
+            .cloned()
+            .collect();
+        let count = deletes.len();
+        if count > 0 {
+            for k in &deletes {
+                self.path_visibility.remove(k);
+                self.path_hlc.remove(k);
+            }
+            let mut frozen = self.current_node().frozen_paths.clone();
+            frozen.retain(|p| p != prefix && !p.starts_with(&prefix_dot));
+            self.attach_full(format!("peer_leave:{prefix}"), BTreeMap::new(), deletes, frozen);
+        }
+        count
+    }
+
     /// Attach block outputs, deletions, and updated frozen-path set to the Object Graph.
     pub fn attach_full(
         &mut self,

@@ -248,7 +248,7 @@ async fn main() {
         .clone()
         .unwrap_or_else(|| mutonse::mesh::default_pipe_endpoint(&engine.id));
 
-    let (bound_endpoint, _server_handle) = match engine.serve_grpc_endpoint(&listen_target).await {
+    let (bound_endpoint, server_handle) = match engine.serve_grpc_endpoint(&listen_target).await {
         Ok(res) => res,
         Err(err) => {
             eprintln!("error: failed to start muton_se gRPC server: {err}");
@@ -276,24 +276,23 @@ async fn main() {
     } else {
         println!("Attach with: muton_cli attach {bound_endpoint}");
     }
-    println!("Press Ctrl+C to stop.");
+    println!("Press Ctrl+C or run 'muton_cli stop {}' to stop.", engine.id);
 
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        eprintln!("warning: failed to listen for Ctrl+C: {err}");
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            if let Err(err) = res {
+                eprintln!("warning: failed to listen for Ctrl+C: {err}");
+            }
+            engine.request_shutdown();
+        }
+        _ = engine.wait_for_shutdown() => {}
     }
 
     println!("\nmuton_se: shutting down...");
+    // Wait briefly for in-flight RPCs (including the :shutdown response) to drain cleanly.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_handle).await;
+    engine.graceful_shutdown().await;
     if let Some(ref sf) = resolved_state_file {
-        match engine.save_state(sf) {
-            Ok(n) => println!(
-                "muton_se: saved {n} root object(s) to {}",
-                sf.display()
-            ),
-            Err(err) => eprintln!(
-                "warning: failed to save state to '{}': {err}",
-                sf.display()
-            ),
-        }
+        println!("muton_se: state saved to {}", sf.display());
     }
-    mutonse::auth::remove_token_file(&engine.id);
 }
