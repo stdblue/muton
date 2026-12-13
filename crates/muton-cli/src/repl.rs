@@ -10,6 +10,8 @@ pub fn run_repl(
     listen_addr: Option<String>,
     mode: ExecutionMode,
     state_file: Option<String>,
+    state_dir: Option<String>,
+    no_state: bool,
 ) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -22,12 +24,20 @@ pub fn run_repl(
         None => Engine::spawn_with_mode(mode),
     });
 
+    let state_cfg = mutonse::config::RuntimeConfig {
+        state_file,
+        state_dir,
+        no_state,
+        ..Default::default()
+    };
+    let resolved_state = state_cfg.resolve_state_file(&engine.id);
+
     let mut restored_info: Option<(usize, String)> = None;
-    if let Some(ref sf) = state_file {
+    if let Some(ref sf) = resolved_state {
         match engine.enable_state_file(sf) {
-            Ok(n) if n > 0 => restored_info = Some((n, sf.clone())),
+            Ok(n) if n > 0 => restored_info = Some((n, sf.display().to_string())),
             Ok(_) => {}
-            Err(err) => eprintln!("warning: failed to restore state from '{sf}': {err}"),
+            Err(err) => eprintln!("warning: failed to restore state from '{}': {err}", sf.display()),
         }
     }
 
@@ -140,22 +150,24 @@ pub fn run_repl(
         }
     }
 
-    if let Some(ref sf) = state_file {
+    if let Some(ref sf) = resolved_state {
         match engine.save_state(sf) {
-            Ok(n) => println!("saved {n} root object(s) to {sf}"),
-            Err(err) => eprintln!("warning: failed to save state to '{sf}': {err}"),
+            Ok(n) => println!("saved {n} root object(s) to {}", sf.display()),
+            Err(err) => eprintln!("warning: failed to save state to '{}': {err}", sf.display()),
         }
     }
 }
 
 /// Attach to a running `muton_se` server over gRPC and run an interactive remote REPL.
-pub fn run_remote_repl(target: &str) {
+pub fn run_remote_repl(target: &str, token: Option<&str>) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
 
-    let mut client = match rt.block_on(mutonse::mesh::RemoteClient::connect(target)) {
+    let mut client = match rt.block_on(mutonse::mesh::RemoteClient::connect_with_token(
+        target, token,
+    )) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");

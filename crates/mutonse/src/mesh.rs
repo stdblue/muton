@@ -309,6 +309,7 @@ impl MutonseMesh for MeshService {
         &self,
         request: Request<pb::ExecSnippetRequest>,
     ) -> Result<Response<pb::ExecSnippetResponse>, Status> {
+        let _principal = authenticate_admin(&self.engine, request.metadata())?;
         let req = request.into_inner();
         let res = if req.interactive {
             self.engine.run_interactive(&req.source)
@@ -345,6 +346,7 @@ impl MutonseMesh for MeshService {
         &self,
         request: Request<pb::ExecCommandRequest>,
     ) -> Result<Response<pb::ExecCommandResponse>, Status> {
+        let _principal = authenticate_admin(&self.engine, request.metadata())?;
         let req = request.into_inner();
         match self.engine.execute_admin_command(&req.command).await {
             Ok(output) => Ok(Response::new(pb::ExecCommandResponse {
@@ -359,6 +361,27 @@ impl MutonseMesh for MeshService {
             })),
         }
     }
+}
+
+fn authenticate_admin(
+    engine: &Engine,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<crate::auth::Principal, Status> {
+    let header = metadata
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            Status::permission_denied(
+                "unauthorized: admin bearer token required (set MUTON_ADMIN_TOKEN or --token)",
+            )
+        })?;
+    let token = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .ok_or_else(|| Status::permission_denied("unauthorized: expected Bearer token"))?;
+    engine
+        .verify_admin_token(token)
+        .ok_or_else(|| Status::permission_denied("unauthorized: invalid admin token"))
 }
 
 fn registry_dir() -> PathBuf {
@@ -678,6 +701,7 @@ pub async fn serve_engine_pipe(
         });
 
         register_local_endpoint(&engine_id, &normalized);
+        let _ = crate::auth::write_token_file(&engine_id, engine.admin_token());
         let incoming = tokio_stream::wrappers::ReceiverStream::new(rx);
         let handle = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
@@ -686,6 +710,7 @@ pub async fn serve_engine_pipe(
                 .serve_with_incoming(incoming)
                 .await;
             unregister_local_endpoint(&engine_id);
+            crate::auth::remove_token_file(&engine_id);
         });
         Ok((normalized, handle))
     }
@@ -698,6 +723,7 @@ pub async fn serve_engine_pipe(
             .map_err(|e| format!("failed to bind unix socket '{}': {e}", os_path.display()))?;
         let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
         register_local_endpoint(&engine_id, &normalized);
+        let _ = crate::auth::write_token_file(&engine_id, engine.admin_token());
         let cleanup_path = os_path.clone();
         let handle = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
@@ -707,6 +733,7 @@ pub async fn serve_engine_pipe(
                 .await;
             let _ = fs::remove_file(&cleanup_path);
             unregister_local_endpoint(&engine_id);
+            crate::auth::remove_token_file(&engine_id);
         });
         Ok((normalized, handle))
     }
@@ -741,6 +768,7 @@ pub async fn serve_engine(
         .local_addr()
         .map_err(|e| format!("failed to query local_addr: {e}"))?;
     register_local_endpoint(&engine.id, &format!("http://{local_addr}"));
+    let _ = crate::auth::write_token_file(&engine.id, engine.admin_token());
     let incoming = TcpListenerStream::new(listener);
     let engine_id_cleanup = engine.id.clone();
     let service = MeshService { engine };
@@ -752,6 +780,7 @@ pub async fn serve_engine(
             .serve_with_incoming(incoming)
             .await;
         unregister_local_endpoint(&engine_id_cleanup);
+        crate::auth::remove_token_file(&engine_id_cleanup);
     });
 
     Ok((local_addr, handle))
@@ -1004,13 +1033,23 @@ pub struct RemoteClient {
     pub endpoint: String,
     pub engine_id: String,
     pub version: String,
+    token: Option<String>,
     client: MutonseMeshClient<tonic::transport::Channel>,
 }
 
 impl RemoteClient {
     /// Connect to a running `muton_se` by engine ID (`<id>` / `mutonse.<id>`),
-    /// pipe endpoint (`pipe://...` / `\\.\pipe\...`), or TCP URL (`http://host:port`).
+    /// pipe endpoint (`pipe://...` / `\\.\pipe\...`), or TCP URL (`http://host:port`),
+    /// automatically loading the local per-user admin token if present.
     pub async fn connect(target: &str) -> Result<Self, String> {
+        Self::connect_with_token(target, None).await
+    }
+
+    /// Connect to a running `muton_se` with an optional explicit admin bearer token.
+    pub async fn connect_with_token(
+        target: &str,
+        explicit_token: Option<&str>,
+    ) -> Result<Self, String> {
         let endpoint = resolve_endpoint(target)?;
         let channel = connect_channel(&endpoint).await?;
         let mut client = MutonseMeshClient::new(channel);
@@ -1021,12 +1060,29 @@ impl RemoteClient {
             .await
             .map_err(|e| format!("handshake with '{endpoint}' failed: {e}"))?
             .into_inner();
+        let token = crate::auth::resolve_client_token(&resp.engine_id, explicit_token);
         Ok(Self {
             endpoint,
             engine_id: resp.engine_id,
             version: resp.version,
+            token,
             client,
         })
+    }
+
+    /// Override or clear the bearer token sent on subsequent RPC calls (useful for tests).
+    pub fn set_token(&mut self, token: Option<String>) {
+        self.token = token;
+    }
+
+    fn attach_auth<T>(&self, mut req: tonic::Request<T>) -> Result<tonic::Request<T>, String> {
+        if let Some(ref tok) = self.token {
+            let val: tonic::metadata::MetadataValue<_> = format!("Bearer {tok}")
+                .parse()
+                .map_err(|e| format!("invalid admin token header: {e}"))?;
+            req.metadata_mut().insert("authorization", val);
+        }
+        Ok(req)
     }
 
     /// Execute a muton script snippet on the attached `muton_se`.
@@ -1035,12 +1091,13 @@ impl RemoteClient {
         source: &str,
         interactive: bool,
     ) -> Result<RemoteExecOutput, String> {
+        let req = self.attach_auth(tonic::Request::new(pb::ExecSnippetRequest {
+            source: source.to_string(),
+            interactive,
+        }))?;
         let resp = self
             .client
-            .exec_snippet(pb::ExecSnippetRequest {
-                source: source.to_string(),
-                interactive,
-            })
+            .exec_snippet(req)
             .await
             .map_err(|e| format!("remote execution failed: {e}"))?
             .into_inner();
@@ -1063,11 +1120,12 @@ impl RemoteClient {
 
     /// Execute a `mutonse:<cmd>` administrative command on the attached `muton_se`.
     pub async fn exec_command(&mut self, command: &str) -> Result<String, String> {
+        let req = self.attach_auth(tonic::Request::new(pb::ExecCommandRequest {
+            command: command.to_string(),
+        }))?;
         let resp = self
             .client
-            .exec_command(pb::ExecCommandRequest {
-                command: command.to_string(),
-            })
+            .exec_command(req)
             .await
             .map_err(|e| format!("remote command failed: {e}"))?
             .into_inner();

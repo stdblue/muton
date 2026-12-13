@@ -2,6 +2,7 @@
 //!
 //! Runtime environment for muton : The Multi-Threaded Object Notation.
 
+pub mod auth;
 pub mod config;
 pub mod executor;
 pub mod hlc;
@@ -87,6 +88,8 @@ pub struct RunOutput {
 /// Core muton script engine instance holding an Object Graph, Lock Manager, and Mesh peers.
 pub struct Engine {
     pub id: String,
+    owner: auth::Principal,
+    admin_token: String,
     is_public_engine: AtomicBool,
     graph: Arc<RwLock<ObjectGraph>>,
     locks: Arc<LockManager>,
@@ -167,6 +170,8 @@ impl Engine {
         default_funcs.natives = native::NativeRegistry::with_builtins();
         Self {
             id,
+            owner: auth::Principal::current_os_owner(),
+            admin_token: auth::generate_admin_token(),
             is_public_engine: AtomicBool::new(false),
             graph: Arc::new(RwLock::new(ObjectGraph::new())),
             locks: LockManager::new(),
@@ -183,6 +188,25 @@ impl Engine {
             search_paths: RwLock::new(default_paths),
             loaded_imports: Mutex::new(BTreeSet::new()),
             state_file: RwLock::new(None),
+        }
+    }
+
+    /// Return the launching OS owner principal of this engine.
+    pub fn owner(&self) -> &auth::Principal {
+        &self.owner
+    }
+
+    /// Return this engine's 256-bit admin bearer token (ADR-006 Phase 1).
+    pub fn admin_token(&self) -> &str {
+        &self.admin_token
+    }
+
+    /// Verify a presented bearer token in constant time, returning the authenticated `Principal`.
+    pub fn verify_admin_token(&self, presented: &str) -> Option<auth::Principal> {
+        if auth::constant_time_eq(&self.admin_token, presented.trim()) {
+            Some(self.owner.clone())
+        } else {
+            None
         }
     }
 
@@ -845,7 +869,7 @@ impl Engine {
                     .get(1)
                     .map(|s| PathBuf::from(*s))
                     .or_else(|| self.state_file_path())
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_FILE));
+                    .unwrap_or_else(|| auth::default_state_file_path(&self.id));
                 let n = self.save_state(&target)?;
                 out.push_str(&format!("saved {n} root object(s) to {}\n", target.display()));
             }
@@ -854,7 +878,7 @@ impl Engine {
                     .get(1)
                     .map(|s| PathBuf::from(*s))
                     .or_else(|| self.state_file_path())
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_FILE));
+                    .unwrap_or_else(|| auth::default_state_file_path(&self.id));
                 let n = self.load_state(&target)?;
                 out.push_str(&format!("loaded {n} root object(s) from {}\n", target.display()));
             }
@@ -1541,14 +1565,13 @@ impl Engine {
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("failed to create directory '{}': {e}", parent.display())
-                })?;
+                auth::ensure_private_dir(parent)?;
             }
         }
         let tmp_path = path.with_extension("tmp");
         fs::write(&tmp_path, &bytes)
             .map_err(|e| format!("failed to write state file '{}': {e}", tmp_path.display()))?;
+        auth::restrict_file_permissions(&tmp_path);
         if let Err(err) = fs::rename(&tmp_path, path) {
             // Fallback on Windows if rename over existing target fails
             let _ = fs::remove_file(path);
@@ -1560,6 +1583,7 @@ impl Engine {
                 )
             })?;
         }
+        auth::restrict_file_permissions(path);
         Ok(count)
     }
 
@@ -3529,5 +3553,60 @@ mod tests {
 
         let cmd_ir = rt.block_on(engine.execute_admin_command(":ir")).unwrap();
         assert!(cmd_ir.contains("// muton Block IR"), "got:\n{cmd_ir}");
+    }
+
+    #[test]
+    fn admin_token_authentication_and_per_engine_state_isolation() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let engine = Arc::new(Engine::spawn());
+            assert_eq!(engine.owner().role, auth::Role::Owner);
+            assert_eq!(engine.admin_token().len(), 64);
+
+            let (addr, handle) = engine
+                .serve_grpc("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let url = format!("http://{addr}");
+
+            // 1. Default RemoteClient::connect auto-loads the local per-user token file
+            let mut client = mesh::RemoteClient::connect(&url).await.unwrap();
+            let id_out = client.exec_command(":id").await.unwrap();
+            assert_eq!(id_out.trim(), engine.id);
+            client.exec_snippet("var x = 42;", true).await.unwrap();
+            let snip = client.exec_snippet("x;", true).await.unwrap();
+            assert_eq!(snip.anonymous_result.unwrap().1, Value::Int(42));
+
+            // 2. Missing or wrong token is rejected on both exec_command and exec_snippet
+            client.set_token(None);
+            let err_cmd = client.exec_command(":id").await.unwrap_err();
+            assert!(
+                err_cmd.contains("unauthorized") || err_cmd.contains("PermissionDenied"),
+                "unexpected error: {err_cmd}"
+            );
+            let err_snip = client.exec_snippet("1 + 1;", true).await.unwrap_err();
+            assert!(
+                err_snip.contains("unauthorized") || err_snip.contains("PermissionDenied"),
+                "unexpected error: {err_snip}"
+            );
+
+            client.set_token(Some("0000_invalid_token".to_string()));
+            let err_bad = client.exec_command(":ls").await.unwrap_err();
+            assert!(
+                err_bad.contains("unauthorized") || err_bad.contains("PermissionDenied"),
+                "unexpected error: {err_bad}"
+            );
+
+            // 3. Explicit valid token succeeds
+            let mut explicit =
+                mesh::RemoteClient::connect_with_token(&url, Some(engine.admin_token()))
+                    .await
+                    .unwrap();
+            let ok_id = explicit.exec_command(":id").await.unwrap();
+            assert_eq!(ok_id.trim(), engine.id);
+
+            handle.abort();
+            auth::remove_token_file(&engine.id);
+        });
     }
 }

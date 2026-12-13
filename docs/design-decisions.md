@@ -83,3 +83,31 @@
   - **実質的なリファレンス復活の防止**: 実行時に値を差し替えられる `id` 型に透過的なアクセスを許すと、名前を変えただけのポインタ／リファレンスとなり、コンパイル時の `[in]` / `[out]` 自動収集、`warding` ロック対象の静的決定、Promise DAG 依存解析、UML 自動生成がすべて破綻する。
   - **メンタルモデル汚染の防止**: たとえ透過アクセスを禁止したとしても、言語組み込みの `id` 型が存在すると、利用者が「`id`＝参照ポインタのように使ってよい型」と誤解しやすくなる。
   - **フラットデータモデルの純粋性維持**: プリミティブ型を最小限に保ち、「参照ではなく明示的に引くためのキー値である」ことを言語仕様として明確にすることで、Zarr / Redis / RDB 等の永続ストレージおよび分散メッシュとの完全な親和性を維持できる。
+
+---
+
+## ADR-006: 実行時ユーザー権限・トークン認証モデルおよびユーザー別ランタイム／シリアライズ領域の分離
+
+- **ステータス**: 確定（Phase 1 採用 / Phase 2–3 段階拡張）
+- **決定内容**:
+  1. **主体（`Principal`）とロール（`Role`）の段階導入**:
+     - `mutonse` は起動時の OS ユーザーを起動オーナー（`Principal { id: "os:<username>", role: Role::Owner }`）として保持し、将来の Capability / ACL / mTLS 認可へ拡張できる最小ロール体系（`Owner` / `Admin` / `User` / `Peer`）を定義する。
+  2. **ユーザー別ランタイム・データシリアライズ領域の分離**:
+     - ユーザー専用ディレクトリを基準とし、複数エンジン起動時・複数ユーザー間のファイル衝突および情報漏洩を防止する：
+       - **Windows**: `%LOCALAPPDATA%\muton\`（未設定時は `%USERPROFILE%\.muton\`）
+       - **Unix**: `$HOME/.muton/`（ディレクトリ `0700`、トークン・状態ファイル `0600`）
+     - 管理トークンは `<base>/run/<engine_id>.token`、デフォルト状態ファイルは `<base>/state/<engine_id>.bin` に配置する。
+     - パーマネント実行時のシリアライズ先は次の優先順位で解決する：
+       1. `--no-state` / `state_file = none`（永続化無効）
+       2. `--state <file>` / `state_file = <file>`（単一ファイル明示指定）
+       3. `--state-dir <dir>` / `state_dir = <dir>` / 環境変数 `MUTON_STATE_DIR` → `<dir>/<engine_id>.bin`
+       4. 未指定（デフォルト）→ `<base>/state/<engine_id>.bin`
+     - 前回状態を復元したい場合は、固定の `--engine-id <name>` または `--state <file>` を指定する運用とする。
+  3. **管理 RPC / リモート実行に対する Bearer トークン認証（Phase 1）**:
+     - エンジン起動時に 256-bit ランダム管理トークンを生成し、`<base>/run/<engine_id>.token` へ書き出す（終了時に削除）。
+     - `ExecCommand` および `ExecSnippet` の gRPC 呼び出しでは、メタデータ `authorization: Bearer <token>` の提示を必須とし、定数時間比較で照合する。
+     - `muton_cli`（`RemoteClient`）は接続先 `engine_id` のトークンファイルを自動読み込みするため、起動ユーザー本人の操作感は維持しつつ、他ユーザーおよび未認証 TCP からの不正実行・管理操作（`muton.fs` 悪用や不正終了等）を遮断する。管理者やリモート運用では `--token` または `MUTON_ADMIN_TOKEN` で明示指定できる。
+- **理由**:
+  - **デフォルトの安全性（Secure by Default）**: 現状のデフォルト `.mutonse_state.bin` 固定では複数エンジン間で状態ファイルの意図しない読み込み・上書き衝突が発生しており、また無認証の `ExecCommand` / `ExecSnippet` では他ユーザーやネットワーク上の第三者が `muton_se` の OS 権限を悪用できてしまうため。
+  - **OS 権限との自然な統合**: ユーザープロファイル配下（Windows `%LOCALAPPDATA%` / Unix `$HOME/.muton` `0700`）のトークンファイルを用いることで、起動ユーザー本人と管理者（Administrators / root）のみがアクセス可能という要件をクロスプラットフォームに簡潔に実現できる。
+  - **将来拡張への互換性**: `.proto` の破壊的変更なしに HTTP/2 メタデータ経由で認証を導入でき、Phase 2（Capability・操作別認可）および Phase 3（`v0.8.0` mTLS・バウンダリ ACL）へそのまま接続できる。

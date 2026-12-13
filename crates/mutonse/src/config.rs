@@ -16,11 +16,12 @@
 //! load = ./init.mtn
 //! ```
 
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::auth;
 use crate::jit::ExecutionMode;
-use crate::DEFAULT_STATE_FILE;
 
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:50051";
 
@@ -32,7 +33,12 @@ pub struct RuntimeConfig {
     /// When `None`, `--permanent` defaults to `pipe://muton_se_<engine_id>`.
     pub listen: Option<String>,
     pub mode: ExecutionMode,
+    /// Explicit single state snapshot file (`--state <file>` / `state_file = <file>`).
     pub state_file: Option<String>,
+    /// Explicit directory for per-engine state snapshots (`--state-dir <dir>` / `state_dir = <dir>`).
+    pub state_dir: Option<String>,
+    /// Disable startup state restore and shutdown auto-save (`--no-state` / `state_file = none`).
+    pub no_state: bool,
     pub search_paths: Vec<String>,
     pub peers: Vec<String>,
     pub load_scripts: Vec<String>,
@@ -45,7 +51,9 @@ impl Default for RuntimeConfig {
             permanent: false,
             listen: None,
             mode: ExecutionMode::Interpreter,
-            state_file: Some(DEFAULT_STATE_FILE.to_string()),
+            state_file: None,
+            state_dir: None,
+            no_state: false,
             search_paths: Vec::new(),
             peers: Vec::new(),
             load_scripts: Vec::new(),
@@ -118,9 +126,19 @@ impl RuntimeConfig {
                         || val.eq_ignore_ascii_case("none")
                         || val.eq_ignore_ascii_case("false")
                     {
+                        cfg.no_state = true;
                         cfg.state_file = None;
                     } else {
+                        cfg.no_state = false;
                         cfg.state_file = Some(val.to_string());
+                    }
+                }
+                "state_dir" | "state_directory" => {
+                    if val.is_empty() || val.eq_ignore_ascii_case("none") {
+                        cfg.state_dir = None;
+                    } else {
+                        cfg.no_state = false;
+                        cfg.state_dir = Some(val.to_string());
                     }
                 }
                 "search_path" | "search_paths" => {
@@ -152,6 +170,30 @@ impl RuntimeConfig {
             }
         }
         Ok(cfg)
+    }
+
+    /// Resolve the effective state snapshot path for `engine_id` (ADR-006):
+    /// 1. `--no-state` / `state_file = none` -> `None`
+    /// 2. `--state <file>` / `state_file = <file>` -> exact path
+    /// 3. `--state-dir <dir>` / `state_dir = <dir>` / `MUTON_STATE_DIR` -> `<dir>/<engine_id>.bin`
+    /// 4. Default -> per-user state dir `<user_data_dir>/state/<engine_id>.bin`
+    pub fn resolve_state_file(&self, engine_id: &str) -> Option<PathBuf> {
+        if self.no_state {
+            return None;
+        }
+        if let Some(ref explicit) = self.state_file {
+            return Some(PathBuf::from(explicit));
+        }
+        if let Some(ref dir) = self.state_dir {
+            return Some(auth::state_file_in_dir(Path::new(dir), engine_id));
+        }
+        if let Ok(env_dir) = env::var("MUTON_STATE_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Some(auth::state_file_in_dir(Path::new(trimmed), engine_id));
+            }
+        }
+        Some(auth::default_state_file_path(engine_id))
     }
 }
 
@@ -191,8 +233,33 @@ mod tests {
         assert_eq!(cfg.listen.as_deref(), Some("0.0.0.0:50051"));
         assert_eq!(cfg.mode, ExecutionMode::LlvmJit);
         assert_eq!(cfg.state_file, None);
+        assert!(cfg.no_state);
+        assert_eq!(cfg.resolve_state_file("prod_node_1"), None);
         assert_eq!(cfg.search_paths, vec!["./std", "./custom_libs"]);
         assert_eq!(cfg.peers, vec!["http://127.0.0.1:50052"]);
         assert_eq!(cfg.load_scripts, vec!["./boot.mtn"]);
+    }
+
+    #[test]
+    fn resolve_state_file_precedence_and_isolation() {
+        let mut cfg = RuntimeConfig::default();
+        let p_a = cfg.resolve_state_file("e_alpha").unwrap();
+        let p_b = cfg.resolve_state_file("e_beta").unwrap();
+        assert_ne!(p_a, p_b);
+        assert!(p_a.ends_with("e_alpha.bin"));
+        assert!(p_b.ends_with("e_beta.bin"));
+
+        cfg.state_dir = Some("custom_states".to_string());
+        let p_dir = cfg.resolve_state_file("e_alpha").unwrap();
+        assert_eq!(p_dir, PathBuf::from("custom_states").join("e_alpha.bin"));
+
+        cfg.state_file = Some("explicit.bin".to_string());
+        assert_eq!(
+            cfg.resolve_state_file("e_alpha").unwrap(),
+            PathBuf::from("explicit.bin")
+        );
+
+        cfg.no_state = true;
+        assert_eq!(cfg.resolve_state_file("e_alpha"), None);
     }
 }

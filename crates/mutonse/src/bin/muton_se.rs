@@ -32,7 +32,9 @@ fn print_usage() {
     eprintln!("                         Supports pipe://<name>, \\\\.\\pipe\\<name>, unix://<path>, or <host:port>");
     eprintln!("  --mode <interp|jit>    Execution mode (default: interpreter)");
     eprintln!("  --jit                  Shorthand for --mode jit");
-    eprintln!("  --state <file>         Root state snapshot file (default: .mutonse_state.bin)");
+    eprintln!("  --state <file>         Explicit root state snapshot file");
+    eprintln!("  --state-dir <dir>      Directory for per-engine state files (<dir>/<engine_id>.bin)");
+    eprintln!("                         (default: per-user muton state dir or MUTON_STATE_DIR)");
     eprintln!("  --no-state             Disable startup state restore and shutdown auto-save");
     eprintln!("  --search-path <dir>    Add a module search directory (repeatable)");
     eprintln!("  --peer <url|id>        Connect to a peer muton_se in --permanent mode (repeatable)");
@@ -132,9 +134,22 @@ async fn main() {
                     eprintln!("error: missing path after '--state'");
                     process::exit(1);
                 };
+                cfg.no_state = false;
                 cfg.state_file = Some(v.clone());
             }
-            "--no-state" => cfg.state_file = None,
+            "--state-dir" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing directory after '--state-dir'");
+                    process::exit(1);
+                };
+                cfg.no_state = false;
+                cfg.state_dir = Some(v.clone());
+            }
+            "--no-state" => {
+                cfg.no_state = true;
+                cfg.state_file = None;
+            }
             "--search-path" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -178,13 +193,21 @@ async fn main() {
         engine.add_search_path(dir);
     }
 
-    if let Some(ref sf) = cfg.state_file {
+    let resolved_state_file = cfg.resolve_state_file(&engine.id);
+
+    if let Some(ref sf) = resolved_state_file {
         match engine.enable_state_file(sf) {
             Ok(n) if n > 0 && cfg.permanent => {
-                println!("muton_se: restored {n} root object(s) from {sf}");
+                println!(
+                    "muton_se: restored {n} root object(s) from {}",
+                    sf.display()
+                );
             }
             Ok(_) => {}
-            Err(err) => eprintln!("warning: failed to restore state from '{sf}': {err}"),
+            Err(err) => eprintln!(
+                "warning: failed to restore state from '{}': {err}",
+                sf.display()
+            ),
         }
     }
 
@@ -208,9 +231,12 @@ async fn main() {
 
     // One-shot mode: exit cleanly after executing script(s) (state auto-saves on Drop / explicit save).
     if !cfg.permanent {
-        if let Some(ref sf) = cfg.state_file {
+        if let Some(ref sf) = resolved_state_file {
             if let Err(err) = engine.save_state(sf) {
-                eprintln!("warning: failed to save state to '{sf}': {err}");
+                eprintln!(
+                    "warning: failed to save state to '{}': {err}",
+                    sf.display()
+                );
             }
         }
         return;
@@ -257,10 +283,17 @@ async fn main() {
     }
 
     println!("\nmuton_se: shutting down...");
-    if let Some(ref sf) = cfg.state_file {
+    if let Some(ref sf) = resolved_state_file {
         match engine.save_state(sf) {
-            Ok(n) => println!("muton_se: saved {n} root object(s) to {sf}"),
-            Err(err) => eprintln!("warning: failed to save state to '{sf}': {err}"),
+            Ok(n) => println!(
+                "muton_se: saved {n} root object(s) to {}",
+                sf.display()
+            ),
+            Err(err) => eprintln!(
+                "warning: failed to save state to '{}': {err}",
+                sf.display()
+            ),
         }
     }
+    mutonse::auth::remove_token_file(&engine.id);
 }
