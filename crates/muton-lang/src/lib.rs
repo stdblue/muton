@@ -163,7 +163,6 @@ unwarded while (i < 10) {
 strict warding {
     i += 1;
 }
-/-- dash comment --/
 "#;
         let prog = parse(src).unwrap();
         assert_eq!(prog.items.len(), 3);
@@ -416,5 +415,10 @@ const Defaults { var port = 8080; }
         // Redundant `const var` must fail fast
         assert!(parse("const var LIMIT = 100;").is_err());
         assert!(parse("public const var MAX_RETRY = 3;").is_err());
+    }
+
+    #[test]
+    fn dash_comment_is_removed() {
+        assert!(parse("/-- dash comment --/ var x = 1;").is_err());
     }
 }

@@ -474,14 +474,6 @@ fn is_input_complete(src: &str) -> bool {
                 return false;
             }
         }
-        if rest.starts_with("/--") {
-            if let Some(end) = rest[3..].find("--/") {
-                i += 3 + end + 3;
-                continue;
-            } else {
-                return false;
-            }
-        }
 
         match ch {
             '"' => in_string = true,

@@ -50,7 +50,6 @@ qualified_ident := identifier ( '.' identifier )* ;
 (* コメント: 字句解析時にスキップ *)
 line_comment    := "//" ( any_char - newline )* ;
 block_comment   := "/*" ( any_char - "*/" )* "*/" ;
-dash_comment    := "/--" ( any_char - "--/" )* "--/" ;
 
 (* キーワード *)
 type_keyword    := "integer" | "float" | "string" | "bool" | "array" | "accessor" ;

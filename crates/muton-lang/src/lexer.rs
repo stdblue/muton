@@ -317,33 +317,6 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            if self.starts_with("/--") {
-                let start = self.pos;
-                let line = self.line;
-                let col = self.column;
-                self.bump();
-                self.bump();
-                self.bump();
-                let mut closed = false;
-                while self.peek().is_some() {
-                    if self.starts_with("--/") {
-                        self.bump();
-                        self.bump();
-                        self.bump();
-                        closed = true;
-                        break;
-                    }
-                    self.bump();
-                }
-                if !closed {
-                    return Err(LexError {
-                        message: "unterminated dash comment '/-- ... --/'".into(),
-                        span: Span::new(start, self.pos, line, col),
-                    });
-                }
-                continue;
-            }
-
             break;
         }
         Ok(())
