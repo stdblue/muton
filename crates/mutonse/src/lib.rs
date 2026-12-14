@@ -3059,7 +3059,7 @@ mod tests {
                 r#"
                 import muton.freezable;
 
-                const var LIMIT = 100;
+                const LIMIT = 100;
                 const Defaults {
                     var port = 8080;
                 }

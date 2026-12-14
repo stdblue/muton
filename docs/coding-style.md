@@ -20,7 +20,7 @@
 | **変数・引数名** | `snake_case`（小文字） | `raw_log`, `api_key`, `user_count` |
 | **ライブラリ・名前空間パス** | `snake_case`（`.` 区切り） | `muton.collection`, `muton.str`, `ext.curl` |
 | **`contract` 名（契約）** | `PascalCase`（明確に識別） | `Dictionary`, `Serializable`, `Freezable`, `Countable` |
-| **定数（`const` / 数学定数）** | `SCREAMING_SNAKE_CASE`（全大文字） | `const var MAX_RETRY = 3;`, `muton.math:PI` |
+| **定数（`const` / 数学定数）** | `SCREAMING_SNAKE_CASE`（全大文字） | `const MAX_RETRY = 3;`, `muton.math:PI` |
 
 ### ファイル拡張子
 - スクリプトおよび標準ライブラリのファイル拡張子は **`.mtn`** を使用します。

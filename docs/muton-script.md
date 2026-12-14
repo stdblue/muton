@@ -162,7 +162,7 @@ logger << "hello" << " " << "world";
 - **`public`**: 既存データへのリモートアクセスに加え、**リモートからのオブジェクト拡張（`var mutonse.<id>.<ns>.<name> = ...;`）も許可**する（他ノードからは所有者プレフィックス `mutonse.<owner_id>.*` 付きでマウント）。
 - **`public share`**: 複数 `mutonse` ノード間で**統合共有名前空間**を宣言する（例：`public share SharedRoom { var count = 0; }`）。接続ノード間で `mutonse.<id>.` プレフィックスを付けず直接 `SharedRoom.*` として双方向同期される。
 - **不変性（`const` と `contract Freezable`）**:
-  - `const var X = 10;` / `const Defaults { ... }` は**解除不可の永続定数**（書き換え・削除・`:unfreeze` はすべて Fail-Fast）。
+  - `const X = 10;` / `const Defaults { ... }` は**解除不可の永続定数**（書き換え・削除・`:unfreeze` はすべて Fail-Fast）。
   - 可変オブジェクトは標準ライブラリ `std/muton/freezable.mtn`（`public contract Freezable { func freeze; func unfreeze; func is_frozen; }`）および組み込み `:freeze` / `:unfreeze` / `:is_frozen` により動的に書き込み保護・解除でき、凍結状態も Object Graph（Undo / `try / recover`）で管理される。
 ### 5.4 メッセージングと `func`（ファンクタ）
 - 任意のメモリ空間（オブジェクト）に対し `<target>:<func_name>` / `<target>:<func_name>(args...)` でメッセージ送信できる。
@@ -173,7 +173,7 @@ logger << "hello" << " " << "world";
 - **推奨コーディングスタイル（must ではなく推奨。詳細は [coding-style.md](coding-style.md)）**:
   - **オブジェクト空間・変数・メッセージ / `func` 名**: 小文字スネークケース（`snake_case`、例: `user`, `shared_room`, `to_json`, `is_frozen`）。
   - **`contract` 名**: パスカルケース（`PascalCase`、例: `Serializable`, `Dictionary`, `Freezable`）。
-  - **定数（`const` / 数学定数）**: 大文字スネークケース（`SCREAMING_SNAKE_CASE`、例: `const var MAX_RETRY = 3;`, `muton.math:PI`）。
+  - **定数（`const` / 数学定数）**: 大文字スネークケース（`SCREAMING_SNAKE_CASE`、例: `const MAX_RETRY = 3;`, `muton.math:PI`）。
 - **メッセージ名前解決ルール（包含階層 L1 → L5 と明示修飾）**:
   - 短縮呼び出し `target:selector(args...)` はローカルの包含階層を内から外へ探索する（**`public share` や結合メッシュへの暗黙ネットワーク探索は行わない**）：
     1. **L1（対象オブジェクト固有）**: `target` 自身のモジュール内 `func` / 固有 Rust ネイティブ / 固有 Wasm / 固有 gRPC プラグイン

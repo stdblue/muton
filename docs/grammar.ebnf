@@ -58,7 +58,7 @@ ctrl_keyword    := "loop" | "define" | "condition"
                  | "if" | "else" | "switch" | "case" | "default"
                  | "for" | "foreach" | "in" | "while" | "do"
                  | "continue" | "break" | "return" ;
-mod_keyword     := "warding" | "import" | "var" | "func" | "contract" | "public" | "protected" | "private" | "strict" | "unwarded" ;
+mod_keyword     := "warding" | "import" | "var" | "const" | "func" | "contract" | "public" | "protected" | "private" | "strict" | "unwarded" ;
 lit_keyword     := "true" | "false" | "null" ;
 keyword         := type_keyword | ctrl_keyword | mod_keyword | lit_keyword ;
 
@@ -79,7 +79,7 @@ import_stmt     := "import" qualified_ident ';' ;
 visibility      := "public" | "protected" | "private" | "public shared";
 
 space_keyword   := "warding" | "unwarded" ;
-module_decl     := visibility? space_keyword? qualified_ident '{' item* '}' ;
+module_decl     := visibility? "const"? space_keyword? qualified_ident '{' item* '}' ;
 
 contract_member := "var" identifier type_annotation? ';'
                  | "func" identifier ( '(' param_list? ')' )? ';' ;
@@ -120,7 +120,7 @@ statement       := var_decl
 (* 変数宣言: 動的型付け ＋ オプショナルな型サジェスチョン ＋ 完全修飾パス対応 *)
 type_annotation := ':' ( type_keyword | qualified_ident ) ;
 var_binding     := qualified_ident type_annotation? ( '=' expr )? ;
-var_decl        := visibility? "var" var_binding ( ',' var_binding )* ';' ;
+var_decl        := visibility? ( "var" | "const" ) var_binding ( ',' var_binding )* ';' ;
 
 (* loop コア構文内の宣言部・条件部 *)
 define_stmt     := "define" var_decl ;

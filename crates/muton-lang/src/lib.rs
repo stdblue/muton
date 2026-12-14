@@ -380,4 +380,41 @@ var real = 2.5;
         assert!(ir_str.contains(": float"));
         assert!(!ir_str.contains(": real"));
     }
+
+    #[test]
+    fn const_declaration_without_var_and_const_var_rejected() {
+        let prog = parse(
+            r#"
+const LIMIT = 100;
+public const MAX_RETRY : integer = 3;
+const Defaults { var port = 8080; }
+"#,
+        )
+        .unwrap();
+        assert_eq!(prog.items.len(), 3);
+        assert!(matches!(
+            &prog.items[0],
+            Item::Stmt(Stmt::VarDecl(VarDecl {
+                visibility: Visibility::Private,
+                is_const: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            &prog.items[1],
+            Item::Stmt(Stmt::VarDecl(VarDecl {
+                visibility: Visibility::Public,
+                is_const: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            &prog.items[2],
+            Item::Module { is_const: true, .. }
+        ));
+
+        // Redundant `const var` must fail fast
+        assert!(parse("const var LIMIT = 100;").is_err());
+        assert!(parse("public const var MAX_RETRY = 3;").is_err());
+    }
 }

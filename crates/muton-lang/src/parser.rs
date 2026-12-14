@@ -623,7 +623,6 @@ impl Parser {
                     _ => unreachable!(),
                 };
                 if self.eat(&TokenKind::KwConst).is_some() {
-                    let _ = self.eat(&TokenKind::KwVar);
                     (vis, true, vis_tok.span)
                 } else {
                     let _var_tok = self.expect(&TokenKind::KwVar)?;
@@ -632,7 +631,6 @@ impl Parser {
             }
             TokenKind::KwConst => {
                 let c_tok = self.bump();
-                let _ = self.eat(&TokenKind::KwVar);
                 (Visibility::Private, true, c_tok.span)
             }
             _ => {
