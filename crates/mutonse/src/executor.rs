@@ -1594,7 +1594,7 @@ impl<'f> ExecContext<'f> {
                 self.frozen_changed = true;
                 Ok(Value::Bool(true))
             }
-            "is_freezed" => Ok(Value::Bool(crate::object_graph::path_or_ancestor_in(
+            "is_frozen" => Ok(Value::Bool(crate::object_graph::path_or_ancestor_in(
                 &self.frozen_paths,
                 &prefix,
             ))),
@@ -1731,7 +1731,7 @@ impl<'f> ExecContext<'f> {
                                 | "serialize"
                                 | "freeze"
                                 | "unfreeze"
-                                | "is_freezed",
+                                | "is_frozen",
                             0
                         ) | ("delete" | "push" | "restore", 1)
                     );

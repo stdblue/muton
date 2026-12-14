@@ -160,7 +160,7 @@ logger << "hello" << " " << "world";
 - **`public share`**: 複数 `mutonse` ノード間で**統合共有名前空間**を宣言する（例：`public share SharedRoom { var count = 0; }`）。接続ノード間で `mutonse.<id>.` プレフィックスを付けず直接 `SharedRoom.*` として双方向同期される。
 - **不変性（`const` と `contract Freezable`）**:
   - `const var X = 10;` / `const Defaults { ... }` は**解除不可の永続定数**（書き換え・削除・`:unfreeze` はすべて Fail-Fast）。
-  - 可変オブジェクトは標準ライブラリ `std/muton/freezable.mtn`（`public contract Freezable { func freeze; func unfreeze; func is_freezed; }`）および組み込み `:freeze` / `:unfreeze` / `:is_freezed` により動的に書き込み保護・解除でき、凍結状態も Object Graph（Undo / `try / recover`）で管理される。
+  - 可変オブジェクトは標準ライブラリ `std/muton/freezable.mtn`（`public contract Freezable { func freeze; func unfreeze; func is_frozen; }`）および組み込み `:freeze` / `:unfreeze` / `:is_frozen` により動的に書き込み保護・解除でき、凍結状態も Object Graph（Undo / `try / recover`）で管理される。
 ### 5.4 メッセージングと `func`（ファンクタ）
 - 任意のメモリ空間（オブジェクト）に対し `<target>:<func_name>` / `<target>:<func_name>(args...)` でメッセージ送信できる。
 - **`func` 定義の 2 形態と名前解決（内→外の 2 段階解決）**:
@@ -168,7 +168,7 @@ logger << "hello" << " " << "world";
   2. **独立定義（汎用・ライブラリ拡張の主軸）**: `func Count<T> { out << T.count; }` — 元のオブジェクトを拡張せずに適用でき、`protected` なリモートオブジェクト（`mutonse.<id>.SampleB:Count`）にもそのまま使える。
 - **出力ストリーム `out << expr;`**: `func` 内で `out << ...;` に流した値がメッセージ式の評価結果となる（`stdout << SampleA:Count;` のようにストリーム連携可能）。
 - **推奨コーディングスタイル（must ではなく推奨。詳細は [coding-style.md](coding-style.md)）**:
-  - **オブジェクト空間・変数・メッセージ / `func` 名**: 小文字スネークケース（`snake_case`、例: `user`, `shared_room`, `to_json`, `is_freezed`）。
+  - **オブジェクト空間・変数・メッセージ / `func` 名**: 小文字スネークケース（`snake_case`、例: `user`, `shared_room`, `to_json`, `is_frozen`）。
   - **`contract` 名**: パスカルケース（`PascalCase`、例: `Serializable`, `Dictionary`, `Freezable`）。
   - **定数（`const` / 数学定数）**: 大文字スネークケース（`SCREAMING_SNAKE_CASE`、例: `const var MAX_RETRY = 3;`, `muton.math:PI`）。
 - **メッセージ名前解決ルール（包含階層 L1 → L5 と明示修飾）**:
@@ -176,7 +176,7 @@ logger << "hello" << " " << "world";
     1. **L1（対象オブジェクト固有）**: `target` 自身のモジュール内 `func` / 固有 Rust ネイティブ / 固有 Wasm / 固有 gRPC プラグイン
     2. **L2 / L3（現在ブロック・現在スクリプト）**: 現在のスクリプトファイル／REPL 内で定義された独立 `func<T>`
     3. **L4（`import` ライブラリ）**: `import` された独立 `func<T>`（`.mtn` / ネイティブ / Wasm / gRPC は対等）。**複数の兄弟ライブラリに同名定義がある場合は後勝ちせず `AmbiguousMessage` で即停止（Fail-Fast）**
-    4. **L5（全オブジェクト共通プリミティブ）**: `:ls`, `:count`, `:keys`, `:delete`, `:serialize`, `:restore`, `:freeze`, `:unfreeze`, `:is_freezed` 等
+    4. **L5（全オブジェクト共通プリミティブ）**: `:ls`, `:count`, `:keys`, `:delete`, `:serialize`, `:restore`, `:freeze`, `:unfreeze`, `:is_frozen` 等
   - **明示修飾呼び出し `target:namespace.selector(args...)`**（例：`User:muton.serializable.to_text`, `Item:pkg.alpha.tag`）: 階層探索をバイパスして指定バウンダリーの関数を直接呼び出す（兄弟衝突の解消・L1 バイパス・`public share` の明示コールに使用）。
 - **構造的契約（`contract`）**: `contract Countable { var count : integer; }` のように必須フィールド（＋型）や必須 `func` を宣言し、`func read<T : Countable> { ... }` と制約を付けられる。対象オブジェクトが契約を満たさない場合は本体実行前に即座に停止する。
 

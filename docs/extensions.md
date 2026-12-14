@@ -60,7 +60,7 @@ Wasm モジュールが以下をエクスポートしている場合、Protobuf 
 1. **L1（対象固有）**: `target` のモジュール内 `func` / 固有 Rust ネイティブ / 固有 Wasm プラグイン / 固有 gRPC プラグイン・リモート所有オブジェクト
 2. **L2 / L3（現在スクリプト）**: 現在のスクリプト／REPL 境界内の独立 `func<T>`
 3. **L4（`import` ライブラリ）**: `import` 済みの独立 `func<T>`（複数ライブラリで同名衝突した場合は **`AmbiguousMessage` で即停止**）
-4. **L5（共通プリミティブ）**: `:ls`, `:count`, `:keys`, `:delete`, `:serialize`, `:restore`, `:freeze`, `:unfreeze`, `:is_freezed`, `:read_line`, `mutonse:id`
+4. **L5（共通プリミティブ）**: `:ls`, `:count`, `:keys`, `:delete`, `:serialize`, `:restore`, `:freeze`, `:unfreeze`, `:is_frozen`, `:read_line`, `mutonse:id`
 
 明示修飾 `<target>:<namespace>.<selector>(args...)` を書くと、上記探索をバイパスして `<namespace>` 上の定義を直接呼び出します。
 

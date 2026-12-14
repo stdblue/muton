@@ -3074,9 +3074,9 @@ mod tests {
         let out = engine
             .run_interactive(
                 r#"
-                var before = Config:is_freezed;
+                var before = Config:is_frozen;
                 Config:toggle_freeze;
-                var during = Config:is_freezed;
+                var during = Config:is_frozen;
                 var blocked = false;
                 try {
                     Config.host = "evil";
@@ -3095,7 +3095,7 @@ mod tests {
                 r#"
                 Config:unfreeze;
                 Config.host = "prod.local";
-                stdout << Config:is_freezed << "|" << Config.host;
+                stdout << Config:is_frozen << "|" << Config.host;
                 "#,
             )
             .unwrap();
@@ -3104,9 +3104,12 @@ mod tests {
         // Undo rolls back both the mutation and the unfreeze back to frozen state!
         assert!(engine.undo());
         let out3 = engine
-            .run_interactive("stdout << Config:is_freezed << \"|\" << Config.host;")
+            .run_interactive("stdout << Config:is_frozen << \"|\" << Config.host;")
             .unwrap();
         assert_eq!(out3.stdout, "true|localhost");
+
+        // Old misspelled `:is_freezed` is removed and must fail fast
+        assert!(engine.run_interactive("Config:is_freezed;").is_err());
     }
 
     #[test]
@@ -3324,7 +3327,7 @@ mod tests {
         node_a.run_interactive("SharedCfg:freeze;").unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let frozen_on_b = node_b
-            .run_interactive("stdout << SharedCfg:is_freezed;")
+            .run_interactive("stdout << SharedCfg:is_frozen;")
             .unwrap();
         assert_eq!(frozen_on_b.stdout, "true");
         assert!(node_b.run_interactive(r#"SharedCfg.host = "blocked";"#).is_err());

@@ -25,7 +25,7 @@ json_out >> clone_user:load_json;
 
 // Freeze clone_user so accidental writes fail fast
 clone_user:freeze;
-stdout << "clone_user frozen? " << clone_user:is_freezed << endl;
+stdout << "clone_user frozen? " << clone_user:is_frozen << endl;
 
 try {
     clone_user.age = 99;

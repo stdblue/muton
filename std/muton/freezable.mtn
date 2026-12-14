@@ -1,17 +1,17 @@
 // muton standard immutability / freeze contract and library (`import muton.freezable;`)
 //
 // `const` declarations are permanently immutable (cannot be unfrozen).
-// Mutable objects provide built-in `:freeze`, `:unfreeze`, and `:is_freezed` messages,
+// Mutable objects provide built-in `:freeze`, `:unfreeze`, and `:is_frozen` messages,
 // tracked inside the Object Graph (so `:undo` and `try / recover` roll back freeze transitions too).
 
 public contract Freezable {
     func freeze;
     func unfreeze;
-    func is_freezed;
+    func is_frozen;
 }
 
 public func toggle_freeze<T : Freezable> {
-    if (T:is_freezed) {
+    if (T:is_frozen) {
         T:unfreeze;
         out << false;
     } else {

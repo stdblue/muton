@@ -27,8 +27,8 @@
 ### `muton.freezable`（[freezable.mtn](../std/muton/freezable.mtn)）
 解除不可の `const` とは別に、動的な書き込み保護スイッチを提供します（凍結状態も Object Graph で Undo 可能）。
 
-- **契約**: `Freezable { func freeze; func unfreeze; func is_freezed; }`
-- **組み込みメッセージ**: `:freeze`, `:unfreeze`, `:is_freezed`
+- **契約**: `Freezable { func freeze; func unfreeze; func is_frozen; }`
+- **組み込みメッセージ**: `:freeze`, `:unfreeze`, `:is_frozen`
 - **提供 `func<T : Freezable>`**: `toggle_freeze`
 
 ### `muton.json`（[json.mtn](../std/muton/json.mtn)）

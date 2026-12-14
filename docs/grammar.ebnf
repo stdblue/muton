@@ -1,6 +1,6 @@
 (* ============================================================================
  * muton script 構文仕様 (EBNF v0.1)
- * - muton : The Multi-Threaded Object Notation (v0.0.0)
+ * - muton : The Multi-Threaded Object Notation (v0.1.2)
  * - これまでの最新設計（muton-script.md / mutonse.md）を優先し、
  *   字句衝突・構文の曖昧さを解消したパーサ実装向けベースライン。
  * ============================================================================ *)
@@ -53,12 +53,12 @@ block_comment   := "/*" ( any_char - "*/" )* "*/" ;
 dash_comment    := "/--" ( any_char - "--/" )* "--/" ;
 
 (* キーワード *)
-type_keyword    := "integer" | "real" | "string" | "bool" | "array" | "object" | "accessor" ;
+type_keyword    := "integer" | "real" | "string" | "bool" | "array" | "accessor" ;
 ctrl_keyword    := "loop" | "define" | "condition"
                  | "if" | "else" | "switch" | "case" | "default"
                  | "for" | "foreach" | "in" | "while" | "do"
                  | "continue" | "break" | "return" ;
-mod_keyword     := "ward" | "module" | "import" | "var" | "func" | "contract" | "public" | "protected" | "private" | "strict" | "unwarded" ;
+mod_keyword     := "warding" | "import" | "var" | "func" | "contract" | "public" | "protected" | "private" | "strict" | "unwarded" ;
 lit_keyword     := "true" | "false" | "null" ;
 keyword         := type_keyword | ctrl_keyword | mod_keyword | lit_keyword ;
 
@@ -76,9 +76,9 @@ item            := import_stmt
 
 import_stmt     := "import" qualified_ident ';' ;
 
-visibility      := "public" | "protected" | "private" ;
+visibility      := "public" | "protected" | "private" | "public shared";
 
-space_keyword   := "ward" | "object" | "module" ;
+space_keyword   := "warding" | "unwarded" ;
 module_decl     := visibility? space_keyword? qualified_ident '{' item* '}' ;
 
 contract_member := "var" identifier type_annotation? ';'
