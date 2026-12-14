@@ -3955,4 +3955,47 @@ mod tests {
             auth::remove_token_file(&engine.id);
         });
     }
+
+    #[test]
+    fn integer_and_float_casts_and_contract_type_checks() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                contract Metric {
+                    var rank : integer;
+                    var score : float;
+                }
+                func show<T : Metric> {
+                    out << (string)T.rank + ":" + (string)T.score;
+                }
+                item {
+                    var rank : integer = 0;
+                    var score : float = 0.0;
+                }
+                item.rank = (integer)"7";
+                item.score = (float)"3.5";
+                stdout << item:show;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "7:3.5");
+
+        // Contract violation when `: float` receives a string
+        let bad = engine.run_interactive(
+            r#"
+            bad_item {
+                var rank = 1;
+                var score = "not_a_float";
+            }
+            bad_item:show;
+            "#,
+        );
+        assert!(bad.is_err());
+
+        // Legacy `real` cast is no longer supported
+        assert!(Value::Int(1).cast_to("real").is_err());
+        assert_eq!(Value::Int(1).cast_to("float").unwrap(), Value::Float(1.0));
+        assert_eq!(Value::Float(2.9).cast_to("integer").unwrap(), Value::Int(2));
+    }
 }

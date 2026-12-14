@@ -358,4 +358,26 @@ while (i < 10) {
         let dag_p = uml::generate_uml(&ir, uml::UmlKind::Dag, uml::UmlFormat::PlantUml);
         assert!(dag_p.contains("B0 --> B1 : Promise"));
     }
+
+    #[test]
+    fn numeric_types_use_integer_and_float_and_real_is_ordinary_ident() {
+        let src = r#"
+var n : integer = 1;
+var f : float = 1.5;
+var c = (float)n;
+var real = 2.5;
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "num");
+        let vars = &ir.blocks[0].init_vars;
+        assert_eq!(vars[0].inferred_type, ir::InferredType::Integer);
+        assert_eq!(vars[1].inferred_type, ir::InferredType::Float);
+        assert_eq!(vars[2].inferred_type, ir::InferredType::Float);
+        assert_eq!(vars[3].inferred_type, ir::InferredType::Float);
+
+        let ir_str = format!("{ir}");
+        assert!(ir_str.contains(": integer"));
+        assert!(ir_str.contains(": float"));
+        assert!(!ir_str.contains(": real"));
+    }
 }

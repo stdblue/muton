@@ -7,7 +7,7 @@ use crate::token::Span;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferredType {
     Integer,
-    Real,
+    Float,
     String,
     Bool,
     Array,
@@ -20,7 +20,7 @@ impl fmt::Display for InferredType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InferredType::Integer => write!(f, "integer"),
-            InferredType::Real => write!(f, "real"),
+            InferredType::Float => write!(f, "float"),
             InferredType::String => write!(f, "string"),
             InferredType::Bool => write!(f, "bool"),
             InferredType::Array => write!(f, "array"),
@@ -1327,7 +1327,7 @@ fn infer_binding_type(binding: &VarBinding) -> InferredType {
         let joined = hint.join(".");
         return match joined.as_str() {
             "integer" => InferredType::Integer,
-            "real" => InferredType::Real,
+            "float" => InferredType::Float,
             "string" => InferredType::String,
             "bool" => InferredType::Bool,
             "array" => InferredType::Array,
@@ -1343,14 +1343,14 @@ fn infer_binding_type(binding: &VarBinding) -> InferredType {
 fn infer_expr_type(expr: &Expr) -> InferredType {
     match &expr.kind {
         ExprKind::Literal(Literal::Int(_)) => InferredType::Integer,
-        ExprKind::Literal(Literal::Float(_)) => InferredType::Real,
+        ExprKind::Literal(Literal::Float(_)) => InferredType::Float,
         ExprKind::Literal(Literal::String(_)) => InferredType::String,
         ExprKind::Literal(Literal::Bool(_)) => InferredType::Bool,
         ExprKind::Literal(Literal::Null) => InferredType::Null,
         ExprKind::Array(_) => InferredType::Array,
         ExprKind::Cast { type_name, .. } => match type_name.as_str() {
             "integer" => InferredType::Integer,
-            "real" => InferredType::Real,
+            "float" => InferredType::Float,
             "string" => InferredType::String,
             "bool" => InferredType::Bool,
             "array" => InferredType::Array,

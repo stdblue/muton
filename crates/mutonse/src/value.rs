@@ -35,7 +35,7 @@ impl Value {
                     .map_err(|e| format!("cannot cast string '{s}' to integer: {e}")),
                 other => Err(format!("cannot cast {other:?} to integer")),
             },
-            "real" => match self {
+            "float" => match self {
                 Value::Float(v) => Ok(Value::Float(*v)),
                 Value::Int(v) => Ok(Value::Float(*v as f64)),
                 Value::Bool(b) => Ok(Value::Float(if *b { 1.0 } else { 0.0 })),
@@ -43,8 +43,8 @@ impl Value {
                     .trim()
                     .parse::<f64>()
                     .map(Value::Float)
-                    .map_err(|e| format!("cannot cast string '{s}' to real: {e}")),
-                other => Err(format!("cannot cast {other:?} to real")),
+                    .map_err(|e| format!("cannot cast string '{s}' to float: {e}")),
+                other => Err(format!("cannot cast {other:?} to float")),
             },
             "string" => Ok(Value::String(self.to_string())),
             "bool" => Ok(Value::Bool(self.is_truthy())),

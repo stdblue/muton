@@ -55,7 +55,7 @@ pub enum TokenKind {
 
     // Type keywords
     KwInteger,
-    KwReal,
+    KwFloat,
     KwString,
     KwBool,
     KwArray,
@@ -145,7 +145,7 @@ impl TokenKind {
         matches!(
             self,
             TokenKind::KwInteger
-                | TokenKind::KwReal
+                | TokenKind::KwFloat
                 | TokenKind::KwString
                 | TokenKind::KwBool
                 | TokenKind::KwArray
@@ -156,7 +156,7 @@ impl TokenKind {
     pub fn type_keyword_name(&self) -> Option<&'static str> {
         match self {
             TokenKind::KwInteger => Some("integer"),
-            TokenKind::KwReal => Some("real"),
+            TokenKind::KwFloat => Some("float"),
             TokenKind::KwString => Some("string"),
             TokenKind::KwBool => Some("bool"),
             TokenKind::KwArray => Some("array"),
@@ -176,7 +176,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Null => write!(f, "null"),
             TokenKind::Ident(s) => write!(f, "{s}"),
             TokenKind::KwInteger => write!(f, "integer"),
-            TokenKind::KwReal => write!(f, "real"),
+            TokenKind::KwFloat => write!(f, "float"),
             TokenKind::KwString => write!(f, "string"),
             TokenKind::KwBool => write!(f, "bool"),
             TokenKind::KwArray => write!(f, "array"),

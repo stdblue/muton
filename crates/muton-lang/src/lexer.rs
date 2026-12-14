@@ -595,7 +595,7 @@ impl<'a> Lexer<'a> {
             "false" => TokenKind::Bool(false),
             "null" => TokenKind::Null,
             "integer" => TokenKind::KwInteger,
-            "real" => TokenKind::KwReal,
+            "float" => TokenKind::KwFloat,
             "string" => TokenKind::KwString,
             "bool" => TokenKind::KwBool,
             "array" => TokenKind::KwArray,

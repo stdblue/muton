@@ -1848,7 +1848,7 @@ impl<'f> ExecContext<'f> {
 fn value_matches_type(val: &Value, expected: &str) -> bool {
     match expected {
         "integer" => matches!(val, Value::Int(_)),
-        "real" => matches!(val, Value::Float(_) | Value::Int(_)),
+        "float" => matches!(val, Value::Float(_) | Value::Int(_)),
         "string" => matches!(val, Value::String(_)),
         "bool" => matches!(val, Value::Bool(_)),
         "array" => matches!(val, Value::Array(_)),
