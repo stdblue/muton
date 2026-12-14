@@ -140,14 +140,14 @@ muton[main_server]> :detach
 
 ```powershell
 # ファイルを指定すると実行後に終了（<file> は --load <file> の省略形）
-muton_se --no-state examples/hello.muton
+muton_se --no-state examples/hello.mtn
 
 # --permanent と --load（またはファイル指定）を組み合わせると、
 # スクリプトを実行したあとそのままサーバーモードで稼働を継続
 muton_se --permanent --engine-id app_srv --load examples/collection_and_json.mtn
 
 # 稼働中の muton_se に対してローカルのスクリプトファイルを送り込んで実行
-muton_cli run --attach main_server examples/hello.muton
+muton_cli run --attach main_server examples/hello.mtn
 ```
 
 ---

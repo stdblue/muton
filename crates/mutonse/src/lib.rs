@@ -393,7 +393,7 @@ impl Engine {
         self.stdio.set_stdin_str(input);
     }
 
-    /// Add a directory to the `.muton` module import search path.
+    /// Add a directory to the `.mtn` module import search path.
     pub fn add_search_path(&self, path: impl Into<PathBuf>) {
         self.search_paths
             .write()
@@ -409,7 +409,7 @@ impl Engine {
         self.mode
     }
 
-    /// Read and execute a `.mtn`/`.muton` file, automatically decoding per `//! muton:encoding`,
+    /// Read and execute a `.mtn` file, automatically decoding per `//! muton:encoding`,
     /// checking `//! muton:version`, applying `//! muton:boundary`, and resolving `import`s
     /// relative to its directory.
     pub fn run_file(&self, path: impl AsRef<Path>) -> Result<RunOutput, EngineError> {
@@ -651,17 +651,15 @@ impl Engine {
                 .cloned(),
         );
 
-        // 1. `.mtn` / `.muton` library files
+        // 1. `.mtn` library files
         for root in &candidates_roots {
-            for ext in ["mtn", "muton"] {
-                let direct = root.join(&rel).with_extension(ext);
-                if direct.is_file() {
-                    return Some(ImportSource::MutonFile(direct));
-                }
-                let mod_file = root.join(&rel).join(format!("mod.{ext}"));
-                if mod_file.is_file() {
-                    return Some(ImportSource::MutonFile(mod_file));
-                }
+            let direct = root.join(&rel).with_extension("mtn");
+            if direct.is_file() {
+                return Some(ImportSource::MutonFile(direct));
+            }
+            let mod_file = root.join(&rel).join("mod.mtn");
+            if mod_file.is_file() {
+                return Some(ImportSource::MutonFile(mod_file));
             }
         }
 
@@ -2280,8 +2278,9 @@ mod tests {
         )
         .unwrap();
 
-        fs::write(pkg_dir.join("cyc_a.muton"), "import mylib.cyc_b;").unwrap();
-        fs::write(pkg_dir.join("cyc_b.muton"), "import mylib.cyc_a;").unwrap();
+        fs::write(pkg_dir.join("cyc_a.mtn"), "import mylib.cyc_b;").unwrap();
+        fs::write(pkg_dir.join("cyc_b.mtn"), "import mylib.cyc_a;").unwrap();
+        fs::write(pkg_dir.join("legacy.muton"), "var ignored = 1;").unwrap();
 
         let engine = Engine::new("local");
         engine.add_search_path(&tmp);
@@ -2306,6 +2305,11 @@ mod tests {
         let cyc = engine.run_source("import mylib.cyc_a;");
         assert!(cyc.is_err());
         assert!(cyc.unwrap_err().to_string().contains("circular import"));
+
+        // Legacy `.muton` extension is no longer resolved by `import`
+        let legacy = engine.run_source("import mylib.legacy;");
+        assert!(legacy.is_err());
+        assert!(legacy.unwrap_err().to_string().contains("not found"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

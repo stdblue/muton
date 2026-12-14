@@ -53,7 +53,7 @@ block_comment   := "/*" ( any_char - "*/" )* "*/" ;
 dash_comment    := "/--" ( any_char - "--/" )* "--/" ;
 
 (* キーワード *)
-type_keyword    := "integer" | "real" | "string" | "bool" | "array" | "accessor" ;
+type_keyword    := "integer" | "float" | "string" | "bool" | "array" | "accessor" ;
 ctrl_keyword    := "loop" | "define" | "condition"
                  | "if" | "else" | "switch" | "case" | "default"
                  | "for" | "foreach" | "in" | "while" | "do"

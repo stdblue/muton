@@ -20,7 +20,7 @@
 3. `llvm-jit` 機能を有効にしてテスト・実行する：
    ```powershell
    cargo test --features llvm-jit
-   cargo run --features llvm-jit -p muton-cli -- run --jit examples/hello.muton
+   cargo run --features llvm-jit -p muton-cli -- run --jit examples/hello.mtn
    ```
 
 ---

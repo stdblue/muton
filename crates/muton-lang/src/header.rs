@@ -1,6 +1,6 @@
 //! File header directive parser for muton scripts.
 //!
-//! Leading `//! muton:<key> <value>` comments at the top of a `.mtn`/`.muton` file
+//! Leading `//! muton:<key> <value>` comments at the top of a `.mtn` file
 //! declare file-level metadata before the code body begins:
 //!
 //! ```muton

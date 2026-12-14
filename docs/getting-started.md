@@ -55,7 +55,7 @@ cargo test --workspace
 | `muton_cli stop [--profile <name>] [--token <token>] [<ID>... \| --all]` | 稼働中の `muton_se` をグレースフル終了（引数なしは `default` プロファイルを停止） |
 | `muton_cli logs [--profile <name>] [-n <count>] [<ID>]` | エンジンの直近イベントログを表示（停止中はローカルログファイルから読込） |
 | `muton_cli repl [--profile <name>] [--attach <ID\|url>] [options]` | ローカル対話エンジンを起動（`--attach` 指定時はリモート接続） |
-| `muton_cli run [--profile <name>] [--attach <ID\|url>] [options] <file \| -e source>` | `.muton` / `.mtn` スクリプトを実行（`--attach` 指定時はリモート実行） |
+| `muton_cli run [--profile <name>] [--attach <ID\|url>] [options] <file \| -e source>` | `.mtn` スクリプトを実行（`--attach` 指定時はリモート実行） |
 | `muton_cli parse <file \| -e source>` | パース結果（AST）を表示 |
 | `muton_cli ir <file \| -e source>` | ブロック IR と Promise 依存 DAG を表示 |
 | `muton_cli uml [--kind object\|sequence\|dag] [--format mermaid\|plantuml] <file \| -e source>` | コードから UML 図を生成 |
@@ -111,7 +111,7 @@ cargo run -p muton-cli --bin muton_cli -- attach main_server
 保存先の優先順位：`--no-state` > `--state <file>` > `--state-dir <dir>` > 環境変数 `MUTON_STATE_DIR` > ユーザー別デフォルト。
 
 ```powershell
-cargo run -p muton-cli -- run --no-state examples/hello.muton
+cargo run -p muton-cli -- run --no-state examples/hello.mtn
 ```
 
 ---
@@ -130,5 +130,5 @@ stdout << "Hello, muton!" << endl;
 
 ```powershell
 cargo run -p muton-cli -- run --no-state hello.mtn
-cargo run -p muton-cli -- uml --kind sequence --format mermaid examples/counter_demo.muton
+cargo run -p muton-cli -- uml --kind sequence --format mermaid examples/counter_demo.mtn
 ```

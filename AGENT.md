@@ -85,9 +85,9 @@ module my.programs.memory.space
   - `cargo test` — 全ワークスペースのビルド＆単体テスト（デフォルト・LLVM 不要）
   - `cargo test --features llvm-jit` — LLVM 18 (`inkwell`) JIT 有効時のビルド＆テスト（手順: [docs/llvm-setup.md](docs/llvm-setup.md)）
   - `cargo run -p muton-cli -- repl [--listen 127.0.0.1:50051]` — 対話環境（`:id` / `:listen` / `:connect` / `:peers` / `:objects` / `:graph` / `:undo` / `:redo` / `:commit` / `:transact` / `:rollback` / `:ir` / `:uml`）
-  - `cargo run -p muton-cli -- run examples/hello.muton` — スクリプト実行（`--jit` 指定で LLVM JIT 実行）
-  - `cargo run -p muton-cli -- ir examples/hello.muton` — Block IR ダンプ
-  - `cargo run -p muton-cli -- uml --kind object|sequence|dag --format mermaid|plantuml examples/hello.muton` — UML 出力
+  - `cargo run -p muton-cli -- run examples/hello.mtn` — スクリプト実行（`--jit` 指定で LLVM JIT 実行）
+  - `cargo run -p muton-cli -- ir examples/hello.mtn` — Block IR ダンプ
+  - `cargo run -p muton-cli -- uml --kind object|sequence|dag --format mermaid|plantuml examples/hello.mtn` — UML 出力
 
 ---
 

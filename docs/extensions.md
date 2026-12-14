@@ -8,7 +8,7 @@
 
 | 層 | 種別 | 主な用途 | 推奨度 |
 | :--- | :--- | :--- | :--- |
-| **第 0 層** | **`.mtn` / `.muton` ライブラリ** | `contract` / `func<T>` / `warding` / `unwarded`（例: `collection.mtn`, `serializable.mtn`, `freezable.mtn`, `json.mtn`） | ⭐⭐⭐ 標準 |
+| **第 0 層** | **`.mtn` ライブラリ** | `contract` / `func<T>` / `warding` / `unwarded`（例: `collection.mtn`, `serializable.mtn`, `freezable.mtn`, `json.mtn`） | ⭐⭐⭐ 標準 |
 | **第 1 層** | **Wasm プラグイン（`wasmi`）** | 計算・パース・変換などポータブルな基本拡張 | ⭐⭐⭐ 基本拡張の主軸 |
 | **第 2 層** | **gRPC プラグイン（サービスメッシュ）** | HTTP / DB / 他言語連携などサードパーティ拡張 | ⭐⭐⭐ 外部・OS 資源連携 |
 | **第 3 層** | **Rust 組み込み（`NativeRegistry`）** | `muton.stdio` / `muton.fs` / `muton.str` / `muton.math` / `muton.time` / `muton.env` / `muton.memmap` | ⭐⭐ 基盤・超低レイテンシ |
@@ -20,7 +20,7 @@
 
 `import a.b;` を実行すると、`mutonse` は以下の順序で自動解決します：
 
-1. **`.mtn` / `.muton` ファイル**: 検索パス（実行ファイル親ディレクトリ → `.` → `std/` → `MUTON_PATH`）上の `a/b.mtn`, `a/b/mod.mtn`, `a/b.muton`, `a/b/mod.muton`
+1. **`.mtn` ファイル**: 検索パス（実行ファイル親ディレクトリ → `.` → `std/` → `MUTON_PATH`）上の `a/b.mtn`, `a/b/mod.mtn`
 2. **`.wasm` プラグイン**: 検索パス上の `a/b.wasm`（自動的に `a.b` 名前空間へ Wasm プラグインとしてマウント）
 3. **gRPC サービスメッシュ**: サービスメッシュレジストリに `a.b` が登録されていればエンドポイントを自動発見して gRPC プラグインとしてマウント
 4. **組み込みネイティブ仮想空間**: `muton.io.console`, `muton.stdio`, `muton.fs` 等
