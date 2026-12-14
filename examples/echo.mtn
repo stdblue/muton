@@ -1,2 +1,3 @@
-import muton.stdio;
+
+import muton.io.console;
 loop { stdout << stdin; }

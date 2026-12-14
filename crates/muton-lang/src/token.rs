@@ -59,7 +59,6 @@ pub enum TokenKind {
     KwString,
     KwBool,
     KwArray,
-    KwObject,
     KwAccessor,
 
     // Control keywords
@@ -83,10 +82,9 @@ pub enum TokenKind {
     KwRetry,
     KwRecover,
 
-    // Module / declaration / modifier keywords
-    KwWard,
+    // Boundary / declaration / modifier keywords
+    KwWarding,
     KwShare,
-    KwModule,
     KwImport,
     KwVar,
     KwConst,
@@ -151,7 +149,6 @@ impl TokenKind {
                 | TokenKind::KwString
                 | TokenKind::KwBool
                 | TokenKind::KwArray
-                | TokenKind::KwObject
                 | TokenKind::KwAccessor
         )
     }
@@ -163,7 +160,6 @@ impl TokenKind {
             TokenKind::KwString => Some("string"),
             TokenKind::KwBool => Some("bool"),
             TokenKind::KwArray => Some("array"),
-            TokenKind::KwObject => Some("object"),
             TokenKind::KwAccessor => Some("accessor"),
             _ => None,
         }
@@ -184,7 +180,6 @@ impl fmt::Display for TokenKind {
             TokenKind::KwString => write!(f, "string"),
             TokenKind::KwBool => write!(f, "bool"),
             TokenKind::KwArray => write!(f, "array"),
-            TokenKind::KwObject => write!(f, "object"),
             TokenKind::KwAccessor => write!(f, "accessor"),
             TokenKind::KwLoop => write!(f, "loop"),
             TokenKind::KwDefine => write!(f, "define"),
@@ -205,9 +200,8 @@ impl fmt::Display for TokenKind {
             TokenKind::KwTry => write!(f, "try"),
             TokenKind::KwRetry => write!(f, "retry"),
             TokenKind::KwRecover => write!(f, "recover"),
-            TokenKind::KwWard => write!(f, "ward"),
+            TokenKind::KwWarding => write!(f, "warding"),
             TokenKind::KwShare => write!(f, "share"),
-            TokenKind::KwModule => write!(f, "module"),
             TokenKind::KwImport => write!(f, "import"),
             TokenKind::KwVar => write!(f, "var"),
             TokenKind::KwConst => write!(f, "const"),

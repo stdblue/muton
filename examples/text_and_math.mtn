@@ -1,6 +1,7 @@
 // muton v0.1.0 Example: Perl-inspired string/regex pipeline + fast math & stats
 import muton.str;
 import muton.math;
+import muton.io.console;
 
 var raw_log = "  user_001: alice , user_002: bob , user_003: charlie  ";
 

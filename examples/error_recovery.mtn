@@ -1,6 +1,7 @@
 // muton v0.1.0 Example: Transactional try / retry / recover (no `throw` jumps!)
 import muton.collection;
 import muton.json;
+import muton.io.console;
 
 account {
     var balance = 100;

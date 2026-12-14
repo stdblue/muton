@@ -88,7 +88,7 @@ impl Parser {
     }
 
     fn is_ident_like(kind: &TokenKind) -> bool {
-        matches!(kind, TokenKind::Ident(_) | TokenKind::KwWard | TokenKind::KwShare)
+        matches!(kind, TokenKind::Ident(_) | TokenKind::KwShare)
     }
 
     fn expect_ident(&mut self) -> Result<(String, Span), ParseError> {
@@ -97,10 +97,6 @@ impl Parser {
             TokenKind::Ident(name) => {
                 self.bump();
                 Ok((name, tok.span))
-            }
-            TokenKind::KwWard => {
-                self.bump();
-                Ok(("ward".to_string(), tok.span))
             }
             TokenKind::KwShare => {
                 self.bump();
@@ -142,18 +138,15 @@ impl Parser {
     fn parse_item(&mut self) -> Result<Item, ParseError> {
         match &self.peek().kind {
             TokenKind::KwImport => self.parse_import(),
-            TokenKind::KwModule | TokenKind::KwObject => {
-                self.parse_module(Visibility::Private, false, false, None)
-            }
-            TokenKind::KwWard if self.is_module_shorthand_at(1) => {
-                self.parse_module(Visibility::Private, false, false, None)
-            }
             TokenKind::KwConst => {
-                let next = &self.peek_nth(1).kind;
-                if matches!(next, TokenKind::KwModule | TokenKind::KwObject)
-                    || (matches!(next, TokenKind::KwWard) && self.is_module_shorthand_at(2))
-                    || (Self::is_ident_like(next) && self.is_module_shorthand_at(1))
-                {
+                let mut look = 1;
+                while matches!(
+                    self.peek_nth(look).kind,
+                    TokenKind::KwWarding | TokenKind::KwUnwarded
+                ) {
+                    look += 1;
+                }
+                if self.is_module_shorthand_at(look) {
                     let c_tok = self.bump();
                     self.parse_module(Visibility::Private, true, false, Some(c_tok.span))
                 } else {
@@ -172,12 +165,16 @@ impl Parser {
                 None,
             )?)),
             TokenKind::KwPublic | TokenKind::KwProtected | TokenKind::KwPrivate => {
-                // Peek past optional visibility + block modifiers to see if `ward`/`space`/`module`, shorthand `Ident {`, or `func` follows
+                // Peek past optional visibility + block modifiers to see if a boundary declaration or `func` follows
                 let mut look = 1;
+                let mut saw_strict = false;
                 while matches!(
                     self.peek_nth(look).kind,
-                    TokenKind::KwStrict | TokenKind::KwUnwarded
+                    TokenKind::KwStrict | TokenKind::KwWarding | TokenKind::KwUnwarded
                 ) {
+                    if matches!(self.peek_nth(look).kind, TokenKind::KwStrict) {
+                        saw_strict = true;
+                    }
                     look += 1;
                 }
                 match &self.peek_nth(look).kind {
@@ -189,11 +186,14 @@ impl Parser {
                         self.parse_module(vis, is_const, true, Some(vis_tok.span))
                     }
                     TokenKind::KwConst if look == 1 => {
-                        let after = &self.peek_nth(2).kind;
-                        if matches!(after, TokenKind::KwModule | TokenKind::KwObject)
-                            || (matches!(after, TokenKind::KwWard) && self.is_module_shorthand_at(3))
-                            || (Self::is_ident_like(after) && self.is_module_shorthand_at(2))
-                        {
+                        let mut c_look = 2;
+                        while matches!(
+                            self.peek_nth(c_look).kind,
+                            TokenKind::KwWarding | TokenKind::KwUnwarded
+                        ) {
+                            c_look += 1;
+                        }
+                        if self.is_module_shorthand_at(c_look) {
                             let vis_tok = self.bump();
                             let _const_tok = self.bump();
                             let vis = token_to_visibility(&vis_tok.kind);
@@ -202,17 +202,10 @@ impl Parser {
                             Ok(Item::Stmt(self.parse_stmt()?))
                         }
                     }
-                    TokenKind::KwModule | TokenKind::KwObject if look == 1 => {
-                        let vis_tok = self.bump();
-                        let vis = token_to_visibility(&vis_tok.kind);
-                        self.parse_module(vis, false, false, Some(vis_tok.span))
-                    }
-                    TokenKind::KwWard if look == 1 && self.is_module_shorthand_at(2) => {
-                        let vis_tok = self.bump();
-                        let vis = token_to_visibility(&vis_tok.kind);
-                        self.parse_module(vis, false, false, Some(vis_tok.span))
-                    }
-                    k if look == 1 && Self::is_ident_like(k) && self.is_module_shorthand_at(1) => {
+                    k if !saw_strict
+                        && Self::is_ident_like(k)
+                        && self.is_module_shorthand_at(look) =>
+                    {
                         let vis_tok = self.bump();
                         let vis = token_to_visibility(&vis_tok.kind);
                         self.parse_module(vis, false, false, Some(vis_tok.span))
@@ -225,27 +218,33 @@ impl Parser {
                     TokenKind::KwFunc => {
                         let vis_tok = self.bump();
                         let vis = token_to_visibility(&vis_tok.kind);
-                        let (mods, _) = self.parse_block_modifiers();
+                        let (mods, _) = self.parse_block_modifiers()?;
                         Ok(Item::Func(self.parse_func(vis, mods, Some(vis_tok.span))?))
                     }
                     _ => Ok(Item::Stmt(self.parse_stmt()?)),
                 }
             }
-            TokenKind::KwStrict | TokenKind::KwUnwarded => {
+            TokenKind::KwStrict | TokenKind::KwWarding | TokenKind::KwUnwarded => {
                 let mut look = 0;
+                let mut saw_strict = false;
                 while matches!(
                     self.peek_nth(look).kind,
-                    TokenKind::KwStrict | TokenKind::KwUnwarded
+                    TokenKind::KwStrict | TokenKind::KwWarding | TokenKind::KwUnwarded
                 ) {
+                    if matches!(self.peek_nth(look).kind, TokenKind::KwStrict) {
+                        saw_strict = true;
+                    }
                     look += 1;
                 }
                 if matches!(self.peek_nth(look).kind, TokenKind::KwFunc) {
-                    let (mods, mod_span) = self.parse_block_modifiers();
+                    let (mods, mod_span) = self.parse_block_modifiers()?;
                     Ok(Item::Func(self.parse_func(
                         Visibility::Private,
                         mods,
                         mod_span,
                     )?))
+                } else if !saw_strict && self.is_module_shorthand_at(look) {
+                    self.parse_module(Visibility::Private, false, false, None)
                 } else {
                     Ok(Item::Stmt(self.parse_stmt()?))
                 }
@@ -404,14 +403,36 @@ impl Parser {
         is_shared: bool,
         pub_span: Option<Span>,
     ) -> Result<Item, ParseError> {
-        let (kind, kw_span) = match self.peek().kind {
-            TokenKind::KwObject => (SpaceKind::Object, Some(self.bump().span)),
-            TokenKind::KwWard if self.is_module_shorthand_at(1) => {
-                (SpaceKind::Ward, Some(self.bump().span))
+        let mut kind: Option<SpaceKind> = None;
+        let mut kw_span: Option<Span> = None;
+        loop {
+            match self.peek().kind {
+                TokenKind::KwWarding => {
+                    let t = self.bump();
+                    if kind == Some(SpaceKind::Unwarded) {
+                        return Err(ParseError {
+                            message: "cannot specify both 'warding' and 'unwarded'".to_string(),
+                            span: t.span,
+                        });
+                    }
+                    kind = Some(SpaceKind::Warding);
+                    kw_span = Some(kw_span.map_or(t.span, |s| s.merge(t.span)));
+                }
+                TokenKind::KwUnwarded => {
+                    let t = self.bump();
+                    if kind == Some(SpaceKind::Warding) {
+                        return Err(ParseError {
+                            message: "cannot specify both 'warding' and 'unwarded'".to_string(),
+                            span: t.span,
+                        });
+                    }
+                    kind = Some(SpaceKind::Unwarded);
+                    kw_span = Some(kw_span.map_or(t.span, |s| s.merge(t.span)));
+                }
+                _ => break,
             }
-            TokenKind::KwModule => (SpaceKind::Ward, Some(self.bump().span)),
-            _ => (SpaceKind::Ward, None),
-        };
+        }
+        let kind = kind.unwrap_or(SpaceKind::Warding);
         let (path, path_span) = self.parse_qualified_ident()?;
         let start_span = pub_span.or(kw_span).unwrap_or(path_span);
         self.expect(&TokenKind::LBrace)?;
@@ -431,7 +452,7 @@ impl Parser {
         })
     }
 
-    fn parse_block_modifiers(&mut self) -> (BlockModifiers, Option<Span>) {
+    fn parse_block_modifiers(&mut self) -> Result<(BlockModifiers, Option<Span>), ParseError> {
         let mut mods = BlockModifiers::default();
         let mut span: Option<Span> = None;
         loop {
@@ -441,15 +462,32 @@ impl Parser {
                     mods.strict = true;
                     span = Some(span.map_or(t.span, |s| s.merge(t.span)));
                 }
+                TokenKind::KwWarding => {
+                    let t = self.bump();
+                    if mods.warding == Some(SpaceKind::Unwarded) {
+                        return Err(ParseError {
+                            message: "cannot specify both 'warding' and 'unwarded'".to_string(),
+                            span: t.span,
+                        });
+                    }
+                    mods.warding = Some(SpaceKind::Warding);
+                    span = Some(span.map_or(t.span, |s| s.merge(t.span)));
+                }
                 TokenKind::KwUnwarded => {
                     let t = self.bump();
-                    mods.unwarded = true;
+                    if mods.warding == Some(SpaceKind::Warding) {
+                        return Err(ParseError {
+                            message: "cannot specify both 'warding' and 'unwarded'".to_string(),
+                            span: t.span,
+                        });
+                    }
+                    mods.warding = Some(SpaceKind::Unwarded);
                     span = Some(span.map_or(t.span, |s| s.merge(t.span)));
                 }
                 _ => break,
             }
         }
-        (mods, span)
+        Ok((mods, span))
     }
 
     fn parse_brace_stmts(&mut self) -> Result<(Vec<Stmt>, Span), ParseError> {
@@ -463,8 +501,11 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
-        if matches!(self.peek().kind, TokenKind::KwStrict | TokenKind::KwUnwarded) {
-            let (modifiers, mod_span) = self.parse_block_modifiers();
+        if matches!(
+            self.peek().kind,
+            TokenKind::KwStrict | TokenKind::KwWarding | TokenKind::KwUnwarded
+        ) {
+            let (modifiers, mod_span) = self.parse_block_modifiers()?;
             let start = mod_span.unwrap();
             return match self.peek().kind {
                 TokenKind::KwLoop => self.parse_loop(modifiers, Some(start)),
@@ -1355,13 +1396,6 @@ impl Parser {
                 self.bump();
                 Ok(Expr {
                     kind: ExprKind::Ident(name),
-                    span: tok.span,
-                })
-            }
-            TokenKind::KwWard => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::Ident("ward".to_string()),
                     span: tok.span,
                 })
             }

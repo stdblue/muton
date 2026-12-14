@@ -11,6 +11,8 @@
 //     muton> stdout << shared_room.count << ":" << shared_room.topic << endl;
 //     muton> shared_room.count = 42;   // Syncs back to Terminal A via HLC/ETag!
 
+import muton.io.console;
+
 public share shared_room {
     var count = 10;
     var topic = "muton-mesh";

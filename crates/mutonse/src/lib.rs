@@ -2004,8 +2004,8 @@ mod tests {
         let out = engine
             .run_source(
                 r#"
-                module space.a { var x = 0; }
-                module space.b { var y = 0; }
+                warding space.a { var x = 0; }
+                unwarded space.b { var y = 0; }
                 strict {
                     space.a.x = 42;
                 }
@@ -2024,7 +2024,7 @@ mod tests {
     fn fail_fast_does_not_attach_on_division_by_zero() {
         let engine = Engine::new("local");
         engine
-            .run_source("module safe.box { var v = 0; } { safe.box.v = 7; }")
+            .run_source("safe.box { var v = 0; } { safe.box.v = 7; }")
             .unwrap();
         assert_eq!(engine.read("safe.box.v"), Some(Value::Int(7)));
 
@@ -2087,13 +2087,13 @@ mod tests {
         engine_a
             .run_source(
                 r#"
-                public module shared.space {
+                public shared.space {
                     public var count = 10;
                 }
-                protected module guarded.box {
+                protected guarded.box {
                     var value = 50;
                 }
-                module internal.vault {
+                internal.vault {
                     var secret = 99;
                 }
                 "#,
@@ -2167,7 +2167,7 @@ mod tests {
         engine
             .run_interactive(
                 r#"
-                module SampleA {
+                SampleA {
                     var x = 1;
                     var y = 2;
                 }

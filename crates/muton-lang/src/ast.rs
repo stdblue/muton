@@ -46,14 +46,14 @@ pub struct FuncDecl {
     pub span: Span,
 }
 
-/// Lock semantics of an object / namespace declaration.
+/// Lock semantics of a memory boundary declaration or block modifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpaceKind {
-    /// Default (`ward` or omitted): boundary-level `warding` lock.
+    /// Default (`warding` or omitted): boundary-level `warding` lock.
     #[default]
-    Ward,
-    /// `object`: per-variable individual lock.
-    Object,
+    Warding,
+    /// `unwarded`: per-variable individual lock.
+    Unwarded,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,7 +87,8 @@ pub enum Visibility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlockModifiers {
     pub strict: bool,
-    pub unwarded: bool,
+    /// Explicit lock granularity modifier (`warding` / `unwarded`), or `None` to inherit from the target boundary.
+    pub warding: Option<SpaceKind>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

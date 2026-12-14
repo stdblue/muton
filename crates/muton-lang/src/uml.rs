@@ -77,8 +77,8 @@ fn render_object_mermaid(ir: &IrProgram) -> String {
         let full = m.full_name();
         let mid = sanitize_id(&full);
         let kind_name = match m.kind {
-            crate::ast::SpaceKind::Ward => "ward",
-            crate::ast::SpaceKind::Object => "object",
+            crate::ast::SpaceKind::Warding => "warding",
+            crate::ast::SpaceKind::Unwarded => "unwarded",
         };
         let stereo = match m.visibility {
             Visibility::Public => format!("<<public {kind_name}>>"),
@@ -353,8 +353,10 @@ fn render_dag_mermaid(ir: &IrProgram) -> String {
         if b.modifiers.strict {
             tags.push("strict");
         }
-        if b.modifiers.unwarded {
-            tags.push("unwarded");
+        match b.modifiers.warding {
+            Some(crate::ast::SpaceKind::Warding) => tags.push("warding"),
+            Some(crate::ast::SpaceKind::Unwarded) => tags.push("unwarded"),
+            None => {}
         }
         if b.is_loop {
             tags.push("loop");

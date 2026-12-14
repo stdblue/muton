@@ -96,8 +96,9 @@ func_decl       := visibility? block_modifier* "func" identifier
  * 3. 文・ブロック・修飾子 (Statements & Blocks)
  * ---------------------------------------------------------------------------- *)
 
-(* ブロック修飾子: 組み合わせ可能（例: strict loop { ... }, strict unwarded { ... }） *)
-block_modifier  := "strict" | "unwarded" ;
+(* ブロック修飾子: 組み合わせ可能（例: strict loop { ... }, strict warding { ... }, strict unwarded { ... }）
+ * ※ warding と unwarded の同時指定は構文エラー *)
+block_modifier  := "strict" | "warding" | "unwarded" ;
 
 block           := block_modifier* '{' statement* '}' ;
 

@@ -225,7 +225,7 @@ muton[node_b]> room.count = 20;
 
 | カテゴリ | 内容 |
 | :--- | :--- |
-| **言語コア** | `var` / `const`、`ward`（境界ロック）vs `object`（変数ロック）、`private` / `protected` / `public` / `public share`、`func<T : Contract>`、`loop`（`define` / 任意位置・複数 `condition`、`while`/`for`/`foreach`/`if`/`switch`）、`//! muton:*` ヘッダディレクティブ |
+| **言語コア** | `var` / `const`、`warding`（境界ロック）vs `unwarded`（変数ロック）、`private` / `protected` / `public` / `public share`、`func<T : Contract>`、`loop`（`define` / 任意位置・複数 `condition`、`while`/`for`/`foreach`/`if`/`switch`）、`//! muton:*` ヘッダディレクティブ |
 | **動的エラー回復** | `throw` なしのトランザクショナル `try { ... } recover (err)` / `retry(N)` / `>> recover`（失敗時はブロック実行前へ完全ロールバック） |
 | **実行環境 (`mutonse`)** | `muton_se` / `muton_cli` 分離構成、Named Pipe / TCP gRPC、Object Graph（Undo/Redo/`commit`/`transact`）、Promise DAG 並列スケジューラ、起動時復元／終了時自動保存、UML 生成（Mermaid / PlantUML） |
 | **標準ライブラリ (`.mtn`)** | `muton.collection`（`Collection` / `Dictionary`）、`muton.serializable`（`Serializable`）、`muton.freezable`（`Freezable`）、`muton.json`、`muton.streamable`（`Streamable` / `ReadableStream`） |

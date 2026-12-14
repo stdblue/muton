@@ -8,7 +8,7 @@
 
 | 層 | 種別 | 主な用途 | 推奨度 |
 | :--- | :--- | :--- | :--- |
-| **第 0 層** | **`.mtn` / `.muton` ライブラリ** | `contract` / `func<T>` / `ward` / `object`（例: `collection.mtn`, `serializable.mtn`, `freezable.mtn`, `json.mtn`） | ⭐⭐⭐ 標準 |
+| **第 0 層** | **`.mtn` / `.muton` ライブラリ** | `contract` / `func<T>` / `warding` / `unwarded`（例: `collection.mtn`, `serializable.mtn`, `freezable.mtn`, `json.mtn`） | ⭐⭐⭐ 標準 |
 | **第 1 層** | **Wasm プラグイン（`wasmi`）** | 計算・パース・変換などポータブルな基本拡張 | ⭐⭐⭐ 基本拡張の主軸 |
 | **第 2 層** | **gRPC プラグイン（サービスメッシュ）** | HTTP / DB / 他言語連携などサードパーティ拡張 | ⭐⭐⭐ 外部・OS 資源連携 |
 | **第 3 層** | **Rust 組み込み（`NativeRegistry`）** | `muton.stdio` / `muton.fs` / `muton.str` / `muton.math` / `muton.time` / `muton.env` / `muton.memmap` | ⭐⭐ 基盤・超低レイテンシ |

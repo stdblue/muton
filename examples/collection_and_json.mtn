@@ -2,6 +2,7 @@
 import muton.collection;
 import muton.freezable;
 import muton.json;
+import muton.io.console;
 
 // Every object / namespace is inherently a hierarchical Dictionary.
 user {

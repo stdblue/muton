@@ -2,6 +2,7 @@
 import muton.collection;
 import muton.time;
 import muton.env;
+import muton.io.console;
 
 // Leap-year date arithmetic via pipeline
 var next_day = "2024-02-28T12:30:00Z"

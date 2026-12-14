@@ -122,9 +122,9 @@ loop { stdout << stdin; }
     }
 
     #[test]
-    fn parse_module_and_var_with_optional_type() {
+    fn parse_boundary_and_var_with_optional_type() {
         let src = r#"
-public module my.programs.memory.space
+public warding my.programs.memory.space
 {
     var count : integer = 0;
     public var ratio = 1.25e-2;
@@ -135,11 +135,13 @@ public module my.programs.memory.space
         match &prog.items[0] {
             Item::Module {
                 visibility,
+                kind,
                 path,
                 items,
                 ..
             } => {
                 assert_eq!(*visibility, Visibility::Public);
+                assert_eq!(*kind, SpaceKind::Warding);
                 assert_eq!(path, &["my", "programs", "memory", "space"]);
                 assert_eq!(items.len(), 2);
             }
@@ -158,16 +160,19 @@ strict loop {
 unwarded while (i < 10) {
     i = (integer)i + 1;
 }
+strict warding {
+    i += 1;
+}
 /-- dash comment --/
 "#;
         let prog = parse(src).unwrap();
-        assert_eq!(prog.items.len(), 2);
+        assert_eq!(prog.items.len(), 3);
         assert!(matches!(
             &prog.items[0],
             Item::Stmt(Stmt::Loop {
                 modifiers: BlockModifiers {
                     strict: true,
-                    unwarded: false
+                    warding: None
                 },
                 ..
             })
@@ -177,7 +182,17 @@ unwarded while (i < 10) {
             Item::Stmt(Stmt::While {
                 modifiers: BlockModifiers {
                     strict: false,
-                    unwarded: true
+                    warding: Some(SpaceKind::Unwarded)
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            &prog.items[2],
+            Item::Stmt(Stmt::Block {
+                modifiers: BlockModifiers {
+                    strict: true,
+                    warding: Some(SpaceKind::Warding)
                 },
                 ..
             })
@@ -263,29 +278,56 @@ unwarded {
     }
 
     #[test]
-    fn ward_vs_object_lock_granularity() {
+    fn warding_vs_unwarded_lock_granularity_and_overrides() {
         let src = r#"
-ward Guarded { var a = 0; }
-object OpenPool { var b = 0; }
+warding Guarded { var a = 0; }
+unwarded OpenPool { var b = 0; }
 { Guarded.a = 1; }
 { OpenPool.b = 2; }
+warding { OpenPool.b = 3; }
+unwarded { Guarded.a = 4; }
 "#;
         let prog = parse(src).unwrap();
         let ir = ir::lower_to_ir(&prog, "eng0", "s2");
-        assert_eq!(ir.blocks.len(), 2);
-        // `ward` -> boundary lock on `Guarded`
+        assert_eq!(ir.blocks.len(), 4);
+        // `warding` boundary -> boundary lock on `Guarded`
         assert_eq!(ir.blocks[0].lock_targets[0].target_path, "Guarded");
         assert!(ir.blocks[0].lock_targets[0].warding);
-        // `object` -> per-variable lock on `OpenPool.b`
+        // `unwarded` boundary -> per-variable lock on `OpenPool.b`
         assert_eq!(ir.blocks[1].lock_targets[0].target_path, "OpenPool.b");
         assert!(!ir.blocks[1].lock_targets[0].warding);
+        // Explicit `warding` block overrides `unwarded` boundary -> boundary lock on `OpenPool`
+        assert_eq!(ir.blocks[2].lock_targets[0].target_path, "OpenPool");
+        assert!(ir.blocks[2].lock_targets[0].warding);
+        // Explicit `unwarded` block overrides `warding` boundary -> per-variable lock on `Guarded.a`
+        assert_eq!(ir.blocks[3].lock_targets[0].target_path, "Guarded.a");
+        assert!(!ir.blocks[3].lock_targets[0].warding);
+    }
+
+    #[test]
+    fn conflicting_modifiers_and_removed_keywords_fail_fast() {
+        // Conflicting `warding` and `unwarded` must fail fast
+        assert!(parse("warding unwarded { var x = 1; }").is_err());
+        assert!(parse("unwarded warding { var x = 1; }").is_err());
+        assert!(parse("warding unwarded Bad { var x = 1; }").is_err());
+        assert!(parse("public warding unwarded Bad { var x = 1; }").is_err());
+
+        // Removed boundary keywords `module`, `object`, `ward` are no longer valid prefixes
+        assert!(parse("module Legacy { var x = 1; }").is_err());
+        assert!(parse("object Legacy { var x = 1; }").is_err());
+        assert!(parse("ward Legacy { var x = 1; }").is_err());
+        assert!(parse("public module Legacy { var x = 1; }").is_err());
+
+        // `object`, `module`, and `ward` are now ordinary identifiers
+        let prog = parse("var object = 1; var module = 2; var ward = 3;").unwrap();
+        assert_eq!(prog.items.len(), 3);
     }
 
     #[test]
     fn uml_generation_all_kinds_and_formats() {
         let src = r#"
 import muton.io.console;
-public module my.space {
+public my.space {
     var count = 0;
 }
 var i = 0;

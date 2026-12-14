@@ -129,8 +129,8 @@ impl fmt::Display for IrProgram {
                 Visibility::Private => "",
             };
             let kind_kw = match m.kind {
-                SpaceKind::Ward => "ward",
-                SpaceKind::Object => "object",
+                SpaceKind::Warding => "warding",
+                SpaceKind::Unwarded => "unwarded",
             };
             writeln!(f, "{vis}{kind_kw} {} {{", m.full_name())?;
             for v in &m.vars {
@@ -153,8 +153,10 @@ impl fmt::Display for IrProgram {
             if b.modifiers.strict {
                 prefix.push_str("strict ");
             }
-            if b.modifiers.unwarded {
-                prefix.push_str("unwarded ");
+            match b.modifiers.warding {
+                Some(SpaceKind::Warding) => prefix.push_str("warding "),
+                Some(SpaceKind::Unwarded) => prefix.push_str("unwarded "),
+                None => {}
             }
             writeln!(f, "{prefix}{{")?;
             writeln!(f, "    init {{")?;
@@ -207,7 +209,7 @@ struct IrBuilder {
     blocks: Vec<IrBlock>,
     /// Variables declared at script scope: short name -> full path
     script_vars: BTreeMap<String, String>,
-    /// Namespaces declared with `space` (per-variable locking instead of boundary `warding`)
+    /// Namespaces declared with `unwarded` (per-variable locking instead of boundary `warding`)
     per_var_spaces: BTreeSet<String>,
     /// Last block ID that produced/wrote a given object path (for Promise DAG)
     last_writer: BTreeMap<String, usize>,
@@ -305,7 +307,7 @@ impl IrBuilder {
         let mut full_path = parent_path.to_vec();
         full_path.extend_from_slice(path);
         let full_prefix = full_path.join(".");
-        if kind == SpaceKind::Object {
+        if kind == SpaceKind::Unwarded {
             self.per_var_spaces.insert(full_prefix.clone());
         }
 
@@ -1191,24 +1193,28 @@ impl IrBuilder {
     ) {
         let mut lock_map: BTreeMap<String, (bool, LockMode)> = BTreeMap::new();
 
-        let resolve_target = |p: &String, block_unwarded: bool| -> (String, bool) {
+        let resolve_target = |p: &String, block_warding: Option<SpaceKind>| -> (String, bool) {
             let parent = parent_boundary(p);
-            // `space` namespaces or `unwarded` blocks use per-variable locking (`warding = false`)
-            if block_unwarded || self.per_var_spaces.contains(&parent) {
-                (p.clone(), false)
-            } else {
+            let use_warding = match block_warding {
+                Some(SpaceKind::Warding) => true,
+                Some(SpaceKind::Unwarded) => false,
+                None => !self.per_var_spaces.contains(&parent),
+            };
+            if use_warding {
                 (parent, true)
+            } else {
+                (p.clone(), false)
             }
         };
 
         if modifiers.strict {
             for p in reads.iter().chain(writes.iter()) {
-                let (target, warding) = resolve_target(p, modifiers.unwarded);
+                let (target, warding) = resolve_target(p, modifiers.warding);
                 lock_map.insert(target, (warding, LockMode::Strict));
             }
         } else {
             for p in &writes {
-                let (target, warding) = resolve_target(p, modifiers.unwarded);
+                let (target, warding) = resolve_target(p, modifiers.warding);
                 lock_map.insert(target, (warding, LockMode::Write));
             }
         }
