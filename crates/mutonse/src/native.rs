@@ -497,10 +497,10 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
         ))
     });
 
-    // 2-arg (pattern_or_delim, target) — thread-last for `target >> muton.str:fn(arg)`
+    // 2-arg (target, pattern_or_delim) — thread-first for `target >> muton.str:fn(arg)`
     reg.register("muton.str", "split", |args| {
-        let delim = expect_str_arg("muton.str:split", args, 0)?;
-        let s = expect_str_arg("muton.str:split", args, 1)?;
+        let s = expect_str_arg("muton.str:split", args, 0)?;
+        let delim = expect_str_arg("muton.str:split", args, 1)?;
         Ok(Value::Array(
             muton_str::split(delim, s)
                 .into_iter()
@@ -509,87 +509,80 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
         ))
     });
     reg.register("muton.str", "join", |args| {
-        let delim = expect_str_arg("muton.str:join", args, 0)?;
-        let items = match args.get(1) {
+        let items = match args.first() {
             Some(Value::Array(elems)) => elems.iter().map(ToString::to_string).collect::<Vec<_>>(),
             Some(other) => {
                 return Err(RuntimeError::new(format!(
-                    "muton.str:join: argument 2 must be array, got {other:?}"
+                    "muton.str:join: argument 1 must be array, got {other:?}"
                 )))
             }
-            None => return Err(RuntimeError::new("muton.str:join: missing argument 2")),
+            None => return Err(RuntimeError::new("muton.str:join: missing argument 1")),
         };
+        let delim = expect_str_arg("muton.str:join", args, 1)?;
         Ok(Value::String(muton_str::join(delim, &items)))
     });
     reg.register("muton.str", "contains", |args| {
-        let needle = expect_str_arg("muton.str:contains", args, 0)?;
-        let haystack = expect_str_arg("muton.str:contains", args, 1)?;
+        let haystack = expect_str_arg("muton.str:contains", args, 0)?;
+        let needle = expect_str_arg("muton.str:contains", args, 1)?;
         Ok(Value::Bool(muton_str::contains(needle, haystack)))
     });
     reg.register("muton.str", "starts_with", |args| {
-        let prefix = expect_str_arg("muton.str:starts_with", args, 0)?;
-        let s = expect_str_arg("muton.str:starts_with", args, 1)?;
+        let s = expect_str_arg("muton.str:starts_with", args, 0)?;
+        let prefix = expect_str_arg("muton.str:starts_with", args, 1)?;
         Ok(Value::Bool(muton_str::starts_with(prefix, s)))
     });
     reg.register("muton.str", "ends_with", |args| {
-        let suffix = expect_str_arg("muton.str:ends_with", args, 0)?;
-        let s = expect_str_arg("muton.str:ends_with", args, 1)?;
+        let s = expect_str_arg("muton.str:ends_with", args, 0)?;
+        let suffix = expect_str_arg("muton.str:ends_with", args, 1)?;
         Ok(Value::Bool(muton_str::ends_with(suffix, s)))
     });
     reg.register("muton.str", "match", |args| {
-        let pat = expect_str_arg("muton.str:match", args, 0)?;
-        let s = expect_str_arg("muton.str:match", args, 1)?;
+        let s = expect_str_arg("muton.str:match", args, 0)?;
+        let pat = expect_str_arg("muton.str:match", args, 1)?;
         muton_str::is_match(pat, s)
             .map(Value::Bool)
             .map_err(RuntimeError::new)
     });
     reg.register("muton.str", "split_re", |args| {
-        let pat = expect_str_arg("muton.str:split_re", args, 0)?;
-        let s = expect_str_arg("muton.str:split_re", args, 1)?;
+        let s = expect_str_arg("muton.str:split_re", args, 0)?;
+        let pat = expect_str_arg("muton.str:split_re", args, 1)?;
         muton_str::split_re(pat, s)
             .map(|v| Value::Array(v.into_iter().map(Value::String).collect()))
             .map_err(RuntimeError::new)
     });
     reg.register("muton.str", "find_all", |args| {
-        let pat = expect_str_arg("muton.str:find_all", args, 0)?;
-        let s = expect_str_arg("muton.str:find_all", args, 1)?;
+        let s = expect_str_arg("muton.str:find_all", args, 0)?;
+        let pat = expect_str_arg("muton.str:find_all", args, 1)?;
         muton_str::find_all(pat, s)
             .map(|v| Value::Array(v.into_iter().map(Value::String).collect()))
             .map_err(RuntimeError::new)
     });
     reg.register("muton.str", "captures", |args| {
-        let pat = expect_str_arg("muton.str:captures", args, 0)?;
-        let s = expect_str_arg("muton.str:captures", args, 1)?;
+        let s = expect_str_arg("muton.str:captures", args, 0)?;
+        let pat = expect_str_arg("muton.str:captures", args, 1)?;
         muton_str::captures(pat, s)
             .map(|v| Value::Array(v.into_iter().map(Value::String).collect()))
             .map_err(RuntimeError::new)
     });
 
-    // 3-arg (from/pattern, to/replacement, target) — thread-last for `target >> muton.str:replace(a, b)`
+    // 3-arg (target, from/pattern, to/replacement) — thread-first for `target >> muton.str:replace(a, b)`
     reg.register("muton.str", "replace", |args| {
-        let from = expect_str_arg("muton.str:replace", args, 0)?;
-        let to = expect_str_arg("muton.str:replace", args, 1)?;
-        let s = expect_str_arg("muton.str:replace", args, 2)?;
+        let s = expect_str_arg("muton.str:replace", args, 0)?;
+        let from = expect_str_arg("muton.str:replace", args, 1)?;
+        let to = expect_str_arg("muton.str:replace", args, 2)?;
         Ok(Value::String(muton_str::replace(from, to, s)))
     });
     reg.register("muton.str", "replace_re", |args| {
-        let pat = expect_str_arg("muton.str:replace_re", args, 0)?;
-        let rep = expect_str_arg("muton.str:replace_re", args, 1)?;
-        let s = expect_str_arg("muton.str:replace_re", args, 2)?;
+        let s = expect_str_arg("muton.str:replace_re", args, 0)?;
+        let pat = expect_str_arg("muton.str:replace_re", args, 1)?;
+        let rep = expect_str_arg("muton.str:replace_re", args, 2)?;
         muton_str::replace_re(pat, rep, s)
             .map(Value::String)
             .map_err(RuntimeError::new)
     });
     reg.register("muton.str", "slice", |args| {
-        let start = match args.first() {
-            Some(Value::Int(n)) => *n,
-            other => {
-                return Err(RuntimeError::new(format!(
-                    "muton.str:slice: argument 1 must be integer, got {other:?}"
-                )))
-            }
-        };
-        let end = match args.get(1) {
+        let s = expect_str_arg("muton.str:slice", args, 0)?;
+        let start = match args.get(1) {
             Some(Value::Int(n)) => *n,
             other => {
                 return Err(RuntimeError::new(format!(
@@ -597,7 +590,14 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
                 )))
             }
         };
-        let s = expect_str_arg("muton.str:slice", args, 2)?;
+        let end = match args.get(2) {
+            Some(Value::Int(n)) => *n,
+            other => {
+                return Err(RuntimeError::new(format!(
+                    "muton.str:slice: argument 3 must be integer, got {other:?}"
+                )))
+            }
+        };
         Ok(Value::String(muton_str::slice(start, end, s)))
     });
 }
@@ -1115,20 +1115,20 @@ fn register_time_builtins(reg: &mut NativeRegistry) {
             .map(Value::Int)
             .map_err(RuntimeError::new)
     });
-    // Thread-last pipeline-friendly arithmetic: `ts >> muton.time:add_days(7)`
+    // Thread-first pipeline-friendly arithmetic: `ts >> muton.time:add_days(7)`
     reg.register("muton.time", "add_days", |args| {
-        let days = expect_int_arg("muton.time:add_days", args, 0)?;
-        let ts = expect_int_arg("muton.time:add_days", args, 1)?;
+        let ts = expect_int_arg("muton.time:add_days", args, 0)?;
+        let days = expect_int_arg("muton.time:add_days", args, 1)?;
         Ok(Value::Int(ts + days * 86_400))
     });
     reg.register("muton.time", "add_hours", |args| {
-        let hours = expect_int_arg("muton.time:add_hours", args, 0)?;
-        let ts = expect_int_arg("muton.time:add_hours", args, 1)?;
+        let ts = expect_int_arg("muton.time:add_hours", args, 0)?;
+        let hours = expect_int_arg("muton.time:add_hours", args, 1)?;
         Ok(Value::Int(ts + hours * 3600))
     });
     reg.register("muton.time", "add_secs", |args| {
-        let secs = expect_int_arg("muton.time:add_secs", args, 0)?;
-        let ts = expect_int_arg("muton.time:add_secs", args, 1)?;
+        let ts = expect_int_arg("muton.time:add_secs", args, 0)?;
+        let secs = expect_int_arg("muton.time:add_secs", args, 1)?;
         Ok(Value::Int(ts + secs))
     });
     reg.register("muton.time", "diff_secs", |args| {

@@ -182,7 +182,17 @@ impl<'a> Lexer<'a> {
                     match self.peek() {
                         Some('<') => {
                             self.bump();
-                            TokenKind::Shl
+                            if self.peek() == Some('<') {
+                                self.bump();
+                                if self.peek() == Some('=') {
+                                    self.bump();
+                                    TokenKind::ShlEq
+                                } else {
+                                    TokenKind::BitShl
+                                }
+                            } else {
+                                TokenKind::StreamOut
+                            }
                         }
                         Some('=') => {
                             self.bump();
@@ -196,7 +206,17 @@ impl<'a> Lexer<'a> {
                     match self.peek() {
                         Some('>') => {
                             self.bump();
-                            TokenKind::Shr
+                            if self.peek() == Some('>') {
+                                self.bump();
+                                if self.peek() == Some('=') {
+                                    self.bump();
+                                    TokenKind::ShrEq
+                                } else {
+                                    TokenKind::BitShr
+                                }
+                            } else {
+                                TokenKind::Pipe
+                            }
                         }
                         Some('=') => {
                             self.bump();
@@ -406,6 +426,40 @@ impl<'a> Lexer<'a> {
             return Ok(TokenKind::Int(val));
         }
 
+        // Binary: 0b / 0B
+        if self.starts_with("0b") || self.starts_with("0B") {
+            self.bump();
+            self.bump();
+            let mut digits = String::new();
+            while let Some(c) = self.peek() {
+                if c == '0' || c == '1' {
+                    digits.push(c);
+                    self.bump();
+                } else if c == '_' {
+                    self.bump();
+                } else if c.is_ascii_digit() {
+                    self.bump();
+                    return Err(LexError {
+                        message: format!("invalid digit '{c}' in binary literal"),
+                        span: Span::new(start, self.pos, line, col),
+                    });
+                } else {
+                    break;
+                }
+            }
+            if digits.is_empty() {
+                return Err(LexError {
+                    message: "binary literal requires at least one binary digit".into(),
+                    span: Span::new(start, self.pos, line, col),
+                });
+            }
+            let val = i64::from_str_radix(&digits, 2).map_err(|e| LexError {
+                message: format!("invalid binary literal: {e}"),
+                span: Span::new(start, self.pos, line, col),
+            })?;
+            return Ok(TokenKind::Int(val));
+        }
+
         // Starts with '0': could be 0, float (0.5 / 0e5), or octal (037 / 0_3)
         if self.peek() == Some('0') {
             self.bump();
@@ -593,7 +647,7 @@ impl<'a> Lexer<'a> {
             "retry" => TokenKind::KwRetry,
             "recover" => TokenKind::KwRecover,
             "warding" => TokenKind::KwWarding,
-            "share" => TokenKind::KwShare,
+            "shared" => TokenKind::KwShared,
             "import" => TokenKind::KwImport,
             "var" => TokenKind::KwVar,
             "const" => TokenKind::KwConst,

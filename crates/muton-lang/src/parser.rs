@@ -24,11 +24,16 @@ impl std::error::Error for ParseError {}
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    in_returnable_depth: usize,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            in_returnable_depth: 0,
+        }
     }
 
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
@@ -88,7 +93,7 @@ impl Parser {
     }
 
     fn is_ident_like(kind: &TokenKind) -> bool {
-        matches!(kind, TokenKind::Ident(_) | TokenKind::KwShare)
+        matches!(kind, TokenKind::Ident(_) | TokenKind::KwShared)
     }
 
     fn expect_ident(&mut self) -> Result<(String, Span), ParseError> {
@@ -98,15 +103,23 @@ impl Parser {
                 self.bump();
                 Ok((name, tok.span))
             }
-            TokenKind::KwShare => {
+            TokenKind::KwShared => {
                 self.bump();
-                Ok(("share".to_string(), tok.span))
+                Ok(("shared".to_string(), tok.span))
             }
             _ => Err(ParseError {
                 message: format!("expected identifier, found '{}'", tok.kind),
                 span: tok.span,
             }),
         }
+    }
+
+    fn expect_func_name(&mut self) -> Result<(String, Span), ParseError> {
+        if let Some(ty_name) = self.peek().kind.type_keyword_name() {
+            let tok = self.bump();
+            return Ok((ty_name.to_string(), tok.span));
+        }
+        self.expect_ident()
     }
 
     fn parse_qualified_ident(&mut self) -> Result<(Vec<String>, Span), ParseError> {
@@ -178,9 +191,15 @@ impl Parser {
                     look += 1;
                 }
                 match &self.peek_nth(look).kind {
-                    TokenKind::KwShare if look == 1 => {
+                    TokenKind::KwShared
+                        if look == 1
+                            && !matches!(
+                                self.peek_nth(2).kind,
+                                TokenKind::Dot | TokenKind::LBrace
+                            ) =>
+                    {
                         let vis_tok = self.bump();
-                        let _share_tok = self.bump();
+                        let _shared_tok = self.bump();
                         let vis = token_to_visibility(&vis_tok.kind);
                         let is_const = self.eat(&TokenKind::KwConst).is_some();
                         self.parse_module(vis, is_const, true, Some(vis_tok.span))
@@ -282,13 +301,16 @@ impl Parser {
                 }
                 TokenKind::KwFunc => {
                     let f_kw = self.bump();
-                    let (m_name, _) = self.expect_ident()?;
+                    let (m_name, _) = self.expect_func_name()?;
                     let mut param_count = 0;
                     if self.eat(&TokenKind::LParen).is_some() {
                         if !self.check(&TokenKind::RParen) {
                             let _ = self.parse_func_param()?;
                             param_count += 1;
                             while self.eat(&TokenKind::Comma).is_some() {
+                                if self.check(&TokenKind::RParen) {
+                                    break;
+                                }
                                 let _ = self.parse_func_param()?;
                                 param_count += 1;
                             }
@@ -331,7 +353,7 @@ impl Parser {
     ) -> Result<FuncDecl, ParseError> {
         let kw = self.expect(&TokenKind::KwFunc)?;
         let start_span = prefix_span.unwrap_or(kw.span);
-        let (name, _) = self.expect_ident()?;
+        let (name, _) = self.expect_func_name()?;
 
         let (target_param, target_contract) = if self.eat(&TokenKind::Lt).is_some() {
             let (tp, _) = self.expect_ident()?;
@@ -351,13 +373,19 @@ impl Parser {
             if !self.check(&TokenKind::RParen) {
                 params.push(self.parse_func_param()?);
                 while self.eat(&TokenKind::Comma).is_some() {
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
                     params.push(self.parse_func_param()?);
                 }
             }
             self.expect(&TokenKind::RParen)?;
         }
 
-        let (body, body_span) = self.parse_brace_stmts()?;
+        self.in_returnable_depth += 1;
+        let body_res = self.parse_brace_stmts();
+        self.in_returnable_depth -= 1;
+        let (body, body_span) = body_res?;
         Ok(FuncDecl {
             visibility,
             modifiers,
@@ -580,6 +608,12 @@ impl Parser {
             }
             TokenKind::KwReturn => {
                 let kw = self.bump();
+                if self.in_returnable_depth == 0 {
+                    return Err(ParseError {
+                        message: "'return' is only allowed inside a 'func' or pipeline 'recover' block".to_string(),
+                        span: kw.span,
+                    });
+                }
                 let value = if self.check(&TokenKind::Semi) {
                     None
                 } else {
@@ -975,7 +1009,7 @@ impl Parser {
     }
 
     fn parse_assign_expr(&mut self) -> Result<Expr, ParseError> {
-        let left = self.parse_or_expr()?;
+        let left = self.parse_stream_expr()?;
         let op = match self.peek().kind {
             TokenKind::Eq => Some(AssignOp::Assign),
             TokenKind::PlusEq => Some(AssignOp::AddAssign),
@@ -983,9 +1017,17 @@ impl Parser {
             TokenKind::StarEq => Some(AssignOp::MulAssign),
             TokenKind::SlashEq => Some(AssignOp::DivAssign),
             TokenKind::PercentEq => Some(AssignOp::ModAssign),
+            TokenKind::ShlEq => Some(AssignOp::ShlAssign),
+            TokenKind::ShrEq => Some(AssignOp::ShrAssign),
             _ => None,
         };
         if let Some(op) = op {
+            if !is_lvalue(&left) {
+                return Err(ParseError {
+                    message: "left-hand side of assignment must be a variable, field, or index expression".to_string(),
+                    span: left.span,
+                });
+            }
             self.bump();
             let right = self.parse_assign_expr()?;
             let span = left.span.merge(right.span);
@@ -1000,6 +1042,23 @@ impl Parser {
         } else {
             Ok(left)
         }
+    }
+
+    fn parse_stream_expr(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_or_expr()?;
+        while self.eat(&TokenKind::StreamOut).is_some() {
+            let right = self.parse_or_expr()?;
+            let span = left.span.merge(right.span);
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::StreamOut,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
     }
 
     fn parse_or_expr(&mut self) -> Result<Expr, ParseError> {
@@ -1060,7 +1119,7 @@ impl Parser {
     }
 
     fn parse_relational_expr(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_shift_expr()?;
+        let mut left = self.parse_pipe_expr()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Lt => BinaryOp::Lt,
@@ -1070,7 +1129,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let right = self.parse_shift_expr()?;
+            let right = self.parse_pipe_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
                 kind: ExprKind::Binary {
@@ -1084,16 +1143,10 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_shift_expr(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_add_expr()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Shl => BinaryOp::Shl,
-                TokenKind::Shr => BinaryOp::Shr,
-                _ => break,
-            };
-            self.bump();
-            if op == BinaryOp::Shr && self.eat(&TokenKind::KwRecover).is_some() {
+    fn parse_pipe_expr(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_shift_expr()?;
+        while self.eat(&TokenKind::Pipe).is_some() {
+            if self.eat(&TokenKind::KwRecover).is_some() {
                 let err_var = if self.eat(&TokenKind::LParen).is_some() {
                     let (name, _) = self.expect_ident()?;
                     self.expect(&TokenKind::RParen)?;
@@ -1101,7 +1154,10 @@ impl Parser {
                 } else {
                     None
                 };
-                let (recover_body, rspan) = self.parse_brace_stmts()?;
+                self.in_returnable_depth += 1;
+                let rbody_res = self.parse_brace_stmts();
+                self.in_returnable_depth -= 1;
+                let (recover_body, rspan) = rbody_res?;
                 let span = left.span.merge(rspan);
                 left = Expr {
                     kind: ExprKind::PipeRecover {
@@ -1113,6 +1169,43 @@ impl Parser {
                 };
                 continue;
             }
+            if self.eat(&TokenKind::Colon).is_some() {
+                let (qualifier, selector, args, end_span) = self.parse_message_suffix()?;
+                let span = left.span.merge(end_span);
+                left = Expr {
+                    kind: ExprKind::Message {
+                        target: Box::new(left),
+                        qualifier,
+                        selector,
+                        args,
+                    },
+                    span,
+                };
+                continue;
+            }
+            let right = self.parse_postfix_expr()?;
+            let span = left.span.merge(right.span);
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Pipe,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_shift_expr(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_add_expr()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::BitShl => BinaryOp::Shl,
+                TokenKind::BitShr => BinaryOp::Shr,
+                _ => break,
+            };
+            self.bump();
             let right = self.parse_add_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1151,7 +1244,7 @@ impl Parser {
     }
 
     fn parse_mul_expr(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_cast_expr()?;
+        let mut left = self.parse_unary_expr()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => BinaryOp::Mul,
@@ -1160,7 +1253,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let right = self.parse_cast_expr()?;
+            let right = self.parse_unary_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
                 kind: ExprKind::Binary {
@@ -1174,37 +1267,18 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_cast_expr(&mut self) -> Result<Expr, ParseError> {
-        if self.check(&TokenKind::LParen)
-            && self.peek_nth(1).kind.is_type_keyword()
-            && matches!(self.peek_nth(2).kind, TokenKind::RParen)
-        {
-            let open = self.bump();
-            let ty_tok = self.bump();
-            let _close = self.bump();
-            let type_name = ty_tok
-                .kind
-                .type_keyword_name()
-                .expect("checked type keyword")
-                .to_string();
-            let expr = self.parse_cast_expr()?;
-            let span = open.span.merge(expr.span);
-            return Ok(Expr {
-                kind: ExprKind::Cast {
-                    type_name,
-                    expr: Box::new(expr),
-                },
-                span,
-            });
-        }
-        self.parse_unary_expr()
-    }
-
     fn parse_unary_expr(&mut self) -> Result<Expr, ParseError> {
         match self.peek().kind {
             TokenKind::PlusPlus => {
                 let tok = self.bump();
                 let expr = self.parse_unary_expr()?;
+                if !is_lvalue(&expr) {
+                    return Err(ParseError {
+                        message: "operand of '++' must be a variable, field, or index expression"
+                            .to_string(),
+                        span: expr.span,
+                    });
+                }
                 let span = tok.span.merge(expr.span);
                 Ok(Expr {
                     kind: ExprKind::Unary {
@@ -1217,6 +1291,13 @@ impl Parser {
             TokenKind::MinusMinus => {
                 let tok = self.bump();
                 let expr = self.parse_unary_expr()?;
+                if !is_lvalue(&expr) {
+                    return Err(ParseError {
+                        message: "operand of '--' must be a variable, field, or index expression"
+                            .to_string(),
+                        span: expr.span,
+                    });
+                }
                 let span = tok.span.merge(expr.span);
                 Ok(Expr {
                     kind: ExprKind::Unary {
@@ -1235,7 +1316,7 @@ impl Parser {
                     TokenKind::Tilde => UnaryOp::BitNot,
                     _ => unreachable!(),
                 };
-                let expr = self.parse_cast_expr()?;
+                let expr = self.parse_unary_expr()?;
                 let span = tok.span.merge(expr.span);
                 Ok(Expr {
                     kind: ExprKind::Unary {
@@ -1272,6 +1353,9 @@ impl Parser {
                     if !self.check(&TokenKind::RParen) {
                         args.push(self.parse_expr()?);
                         while self.eat(&TokenKind::Comma).is_some() {
+                            if self.check(&TokenKind::RParen) {
+                                break;
+                            }
                             args.push(self.parse_expr()?);
                         }
                     }
@@ -1299,20 +1383,7 @@ impl Parser {
                 }
                 TokenKind::Colon => {
                     self.bump();
-                    let (mut parts, mut end_span) = self.parse_qualified_ident()?;
-                    let selector = parts.pop().expect("qualified ident is non-empty");
-                    let qualifier = if parts.is_empty() { None } else { Some(parts) };
-                    let mut args = Vec::new();
-                    if self.eat(&TokenKind::LParen).is_some() {
-                        if !self.check(&TokenKind::RParen) {
-                            args.push(self.parse_expr()?);
-                            while self.eat(&TokenKind::Comma).is_some() {
-                                args.push(self.parse_expr()?);
-                            }
-                        }
-                        let close = self.expect(&TokenKind::RParen)?;
-                        end_span = close.span;
-                    }
+                    let (qualifier, selector, args, end_span) = self.parse_message_suffix()?;
                     let span = expr.span.merge(end_span);
                     expr = Expr {
                         kind: ExprKind::Message {
@@ -1325,6 +1396,13 @@ impl Parser {
                     };
                 }
                 TokenKind::PlusPlus => {
+                    if !is_lvalue(&expr) {
+                        return Err(ParseError {
+                            message: "operand of '++' must be a variable, field, or index expression"
+                                .to_string(),
+                            span: expr.span,
+                        });
+                    }
                     let tok = self.bump();
                     let span = expr.span.merge(tok.span);
                     expr = Expr {
@@ -1336,6 +1414,13 @@ impl Parser {
                     };
                 }
                 TokenKind::MinusMinus => {
+                    if !is_lvalue(&expr) {
+                        return Err(ParseError {
+                            message: "operand of '--' must be a variable, field, or index expression"
+                                .to_string(),
+                            span: expr.span,
+                        });
+                    }
                     let tok = self.bump();
                     let span = expr.span.merge(tok.span);
                     expr = Expr {
@@ -1350,6 +1435,52 @@ impl Parser {
             }
         }
         Ok(expr)
+    }
+
+    /// Parses the part after `:` in `target:selector(args...)` or `val >> :selector(args...)`.
+    /// Allows both identifiers and primitive type keywords (`integer`, `float`, `string`, `bool`, `array`, `accessor`) as the terminal selector.
+    fn parse_message_suffix(
+        &mut self,
+    ) -> Result<(Option<Vec<String>>, String, Vec<Expr>, Span), ParseError> {
+        let mut parts = Vec::new();
+        let mut end_span;
+        if let Some(ty_name) = self.peek().kind.type_keyword_name() {
+            let tok = self.bump();
+            parts.push(ty_name.to_string());
+            end_span = tok.span;
+        } else {
+            let (first, first_span) = self.expect_ident()?;
+            parts.push(first);
+            end_span = first_span;
+            while self.eat(&TokenKind::Dot).is_some() {
+                if let Some(ty_name) = self.peek().kind.type_keyword_name() {
+                    let tok = self.bump();
+                    parts.push(ty_name.to_string());
+                    end_span = end_span.merge(tok.span);
+                    break;
+                }
+                let (next, next_span) = self.expect_ident()?;
+                parts.push(next);
+                end_span = end_span.merge(next_span);
+            }
+        }
+        let selector = parts.pop().expect("selector path is non-empty");
+        let qualifier = if parts.is_empty() { None } else { Some(parts) };
+        let mut args = Vec::new();
+        if self.eat(&TokenKind::LParen).is_some() {
+            if !self.check(&TokenKind::RParen) {
+                args.push(self.parse_expr()?);
+                while self.eat(&TokenKind::Comma).is_some() {
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
+                    args.push(self.parse_expr()?);
+                }
+            }
+            let close = self.expect(&TokenKind::RParen)?;
+            end_span = close.span;
+        }
+        Ok((qualifier, selector, args, end_span))
     }
 
     fn parse_primary_expr(&mut self) -> Result<Expr, ParseError> {
@@ -1397,6 +1528,13 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::KwShared => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Ident("shared".to_string()),
+                    span: tok.span,
+                })
+            }
             TokenKind::LParen => {
                 let open = self.bump();
                 let mut inner = self.parse_expr()?;
@@ -1410,6 +1548,9 @@ impl Parser {
                 if !self.check(&TokenKind::RBracket) {
                     elems.push(self.parse_expr()?);
                     while self.eat(&TokenKind::Comma).is_some() {
+                        if self.check(&TokenKind::RBracket) {
+                            break;
+                        }
                         elems.push(self.parse_expr()?);
                     }
                 }
@@ -1425,6 +1566,13 @@ impl Parser {
             }),
         }
     }
+}
+
+fn is_lvalue(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Ident(_) | ExprKind::Member { .. } | ExprKind::Index { .. }
+    )
 }
 
 fn token_to_visibility(kind: &TokenKind) -> Visibility {

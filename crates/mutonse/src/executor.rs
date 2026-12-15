@@ -208,12 +208,12 @@ pub fn execute_direct_message(
         engine_prefix: Some(format!("mutonse.{engine_id}")),
         stdout: String::new(),
         stderr: String::new(),
-        out_values: Vec::new(),
         last_expr_value: None,
         mutated_paths: BTreeSet::new(),
         deleted_paths: BTreeSet::new(),
         const_paths: BTreeSet::new(),
         pending_consts: BTreeSet::new(),
+        type_constraints: HashMap::new(),
         frozen_paths: BTreeSet::new(),
         frozen_changed: false,
         eof_hit: false,
@@ -250,11 +250,15 @@ pub fn execute_block(
     }
 
     // Local `init_vars` override external short names
+    let mut type_constraints: HashMap<String, String> = HashMap::new();
     for var in &block.init_vars {
         name_map.insert(var.name.clone(), var.path.clone());
         working_copy.entry(var.path.clone()).or_insert(Value::Null);
         if var.is_const {
             pending_consts.insert(var.path.clone());
+        }
+        if let Some(ty) = &var.explicit_type {
+            type_constraints.insert(var.path.clone(), ty.clone());
         }
     }
 
@@ -269,12 +273,12 @@ pub fn execute_block(
         engine_prefix: Some(format!("mutonse.{engine_id}")),
         stdout: String::new(),
         stderr: String::new(),
-        out_values: Vec::new(),
         last_expr_value: None,
         mutated_paths: BTreeSet::new(),
         deleted_paths: BTreeSet::new(),
         const_paths,
         pending_consts,
+        type_constraints,
         frozen_paths,
         frozen_changed: false,
         eof_hit: false,
@@ -294,7 +298,7 @@ pub fn execute_block(
         loop {
             if let Some(cond) = &block.before_loop_condition {
                 let v = ctx.eval_expr(cond)?;
-                if !v.is_truthy() {
+                if !expect_bool(&v, "loop condition")? {
                     break;
                 }
             }
@@ -324,7 +328,7 @@ pub fn execute_block(
 
             if let Some(cond) = &block.after_loop_condition {
                 let v = ctx.eval_expr(cond)?;
-                if !v.is_truthy() {
+                if !expect_bool(&v, "loop condition")? {
                     break;
                 }
             }
@@ -377,12 +381,12 @@ struct ExecContext<'f> {
     engine_prefix: Option<String>,
     stdout: String,
     stderr: String,
-    out_values: Vec<Value>,
     last_expr_value: Option<Value>,
     mutated_paths: BTreeSet<String>,
     deleted_paths: BTreeSet<String>,
     const_paths: BTreeSet<String>,
     pending_consts: BTreeSet<String>,
+    type_constraints: HashMap<String, String>,
     frozen_paths: BTreeSet<String>,
     frozen_changed: bool,
     eof_hit: bool,
@@ -465,6 +469,16 @@ impl<'f> ExecContext<'f> {
                             local
                         }
                     };
+                    if let Some(hint) = &b.type_hint {
+                        let expected = hint.join(".");
+                        if b.init.is_some() && !value_matches_type(&val, &expected) {
+                            return Err(RuntimeError::new(format!(
+                                "TypeError: variable '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                b.name, expected, val, expected
+                            )));
+                        }
+                        self.type_constraints.insert(path.clone(), expected);
+                    }
                     self.memory.insert(path.clone(), val);
                     if decl.is_const {
                         self.const_paths.insert(path);
@@ -477,20 +491,18 @@ impl<'f> ExecContext<'f> {
                     || matches!(
                         &expr.kind,
                         ExprKind::Binary {
-                            op: BinaryOp::Shl,
+                            op: BinaryOp::StreamOut,
                             left,
                             ..
-                        } if is_stream_chain(left, "stdout")
-                            || is_stream_chain(left, "stderr")
-                            || is_stream_chain(left, "out")
+                        } if is_stream_chain(left, "stdout") || is_stream_chain(left, "stderr")
                     )
                     || matches!(
                         &expr.kind,
                         ExprKind::Binary {
-                            op: BinaryOp::Shr,
+                            op: BinaryOp::Pipe,
                             right,
                             ..
-                        } if matches!(&right.kind, ExprKind::Ident(n) if n == "stdout" || n == "stderr" || n == "out")
+                        } if matches!(&right.kind, ExprKind::Ident(n) if n == "stdout" || n == "stderr")
                     );
                 let val = self.eval_expr(expr)?;
                 if self.eof_hit {
@@ -518,7 +530,8 @@ impl<'f> ExecContext<'f> {
                 else_body,
                 ..
             } => {
-                if self.eval_expr(condition)?.is_truthy() {
+                let cond_val = self.eval_expr(condition)?;
+                if expect_bool(&cond_val, "if condition")? {
                     for s in then_body {
                         let cf = self.exec_stmt(s)?;
                         if !matches!(cf, ControlFlow::Normal) {
@@ -528,7 +541,8 @@ impl<'f> ExecContext<'f> {
                     return Ok(ControlFlow::Normal);
                 }
                 for (c, b) in else_ifs {
-                    if self.eval_expr(c)?.is_truthy() {
+                    let elif_val = self.eval_expr(c)?;
+                    if expect_bool(&elif_val, "else if condition")? {
                         for s in b {
                             let cf = self.exec_stmt(s)?;
                             if !matches!(cf, ControlFlow::Normal) {
@@ -557,7 +571,7 @@ impl<'f> ExecContext<'f> {
                 let target = self.eval_expr(expr)?;
                 for case in cases {
                     let case_val = literal_to_value(&case.value);
-                    if target == case_val {
+                    if values_equal(&target, &case_val) {
                         for s in &case.body {
                             let cf = self.exec_stmt(s)?;
                             if !matches!(cf, ControlFlow::Normal) {
@@ -588,7 +602,8 @@ impl<'f> ExecContext<'f> {
             }
             Stmt::Empty(_) => Ok(ControlFlow::Normal),
             Stmt::Condition { expr, .. } => {
-                if !self.eval_expr(expr)?.is_truthy() {
+                let val = self.eval_expr(expr)?;
+                if !expect_bool(&val, "condition statement")? {
                     Ok(ControlFlow::Break)
                 } else {
                     Ok(ControlFlow::Normal)
@@ -634,7 +649,11 @@ impl<'f> ExecContext<'f> {
             } => {
                 const MAX_NESTED: usize = 100_000;
                 let mut iters = 0;
-                while self.eval_expr(condition)?.is_truthy() {
+                loop {
+                    let cond_val = self.eval_expr(condition)?;
+                    if !expect_bool(&cond_val, "while condition")? {
+                        break;
+                    }
                     iters += 1;
                     if iters > MAX_NESTED {
                         return Err(RuntimeError::new("nested while loop exceeded iteration limit"));
@@ -677,7 +696,8 @@ impl<'f> ExecContext<'f> {
                 let mut iters = 0;
                 loop {
                     if let Some(cond) = condition {
-                        if !self.eval_expr(cond)?.is_truthy() {
+                        let cond_val = self.eval_expr(cond)?;
+                        if !expect_bool(&cond_val, "for condition")? {
                             break;
                         }
                     }
@@ -861,9 +881,6 @@ impl<'f> ExecContext<'f> {
                         }
                     };
                 }
-                if name == "out" {
-                    return Ok(Value::String("<out>".to_string()));
-                }
                 let path = self.resolve_path(expr)?;
                 self.memory
                     .get(&path)
@@ -927,11 +944,21 @@ impl<'f> ExecContext<'f> {
                             AssignOp::MulAssign => BinaryOp::Mul,
                             AssignOp::DivAssign => BinaryOp::Div,
                             AssignOp::ModAssign => BinaryOp::Mod,
+                            AssignOp::ShlAssign => BinaryOp::Shl,
+                            AssignOp::ShrAssign => BinaryOp::Shr,
                             AssignOp::Assign => unreachable!(),
                         };
                         eval_binary(bin_op, cur, rhs)?
                     }
                 };
+                if let Some(expected) = self.type_constraints.get(&path) {
+                    if !value_matches_type(&new_val, expected) {
+                        return Err(RuntimeError::new(format!(
+                            "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                            path, expected, new_val, expected
+                        )));
+                    }
+                }
                 self.memory.insert(path.clone(), new_val.clone());
                 self.deleted_paths.remove(&path);
                 self.mutated_paths.insert(path.clone());
@@ -941,41 +968,31 @@ impl<'f> ExecContext<'f> {
                 Ok(new_val)
             }
             ExprKind::Binary { op, left, right } => {
-                // Stream output: `stdout << expr`
-                if *op == BinaryOp::Shl && is_stream_chain(left, "stdout") {
-                    self.eval_expr(left)?;
-                    let val = self.eval_expr(right)?;
-                    if !self.eof_hit {
-                        self.stdout.push_str(&val.to_string());
+                // Stream output operator `<<`:
+                //   stdout << expr, stderr << expr, streamable << expr
+                // Always returns the left-hand stream target itself for chaining.
+                if *op == BinaryOp::StreamOut {
+                    if is_stream_chain(left, "stdout") {
+                        self.eval_expr(left)?;
+                        let val = self.eval_expr(right)?;
+                        if !self.eof_hit {
+                            self.stdout.push_str(&val.to_string());
+                        }
+                        return Ok(Value::String("<stdout>".to_string()));
                     }
-                    return Ok(Value::String("<stdout>".to_string()));
-                }
-                // Stream output: `stderr << expr`
-                if *op == BinaryOp::Shl && is_stream_chain(left, "stderr") {
-                    self.eval_expr(left)?;
-                    let val = self.eval_expr(right)?;
-                    if !self.eof_hit {
-                        self.stderr.push_str(&val.to_string());
+                    if is_stream_chain(left, "stderr") {
+                        self.eval_expr(left)?;
+                        let val = self.eval_expr(right)?;
+                        if !self.eof_hit {
+                            self.stderr.push_str(&val.to_string());
+                        }
+                        return Ok(Value::String("<stderr>".to_string()));
                     }
-                    return Ok(Value::String("<stderr>".to_string()));
-                }
-                // Functor output stream: `out << expr`
-                if *op == BinaryOp::Shl && is_stream_chain(left, "out") {
-                    self.eval_expr(left)?;
-                    let val = self.eval_expr(right)?;
-                    if !self.eof_hit {
-                        self.out_values.push(val);
-                    }
-                    return Ok(Value::String("<out>".to_string()));
-                }
-                // User-defined `Streamable` object output stream: `target << expr [<< expr2 ...]`
-                // Dispatches `target:write(val)` when the leftmost target defines `func write`.
-                if *op == BinaryOp::Shl {
                     if let Some(target_path) = self.resolve_streamable_chain_target(left) {
                         if matches!(
                             left.kind,
                             ExprKind::Binary {
-                                op: BinaryOp::Shl,
+                                op: BinaryOp::StreamOut,
                                 ..
                             }
                         ) {
@@ -987,12 +1004,16 @@ impl<'f> ExecContext<'f> {
                         }
                         return Ok(Value::String(format!("<stream:{target_path}>")));
                     }
+                    return Err(RuntimeError::new(
+                        "operator '<<' requires a stream target (stdout, stderr, or Streamable object); use '<<<' for integer bit shift",
+                    ));
                 }
                 // Forward pipeline operator `>>`:
-                //   val >> stdout / stderr / out
-                //   val >> target:Message(args...)  (appends `val` as piped argument)
-                //   val >> FuncName                 (passes `val` to standalone func)
-                if *op == BinaryOp::Shr {
+                //   val >> stdout / stderr           (writes and tees `val` through)
+                //   val >> ns:fn(args...)            (always inserts `val` as 1st arg)
+                //   val >> fn / fn(args...)          (standalone func, always inserts `val` as 1st arg)
+                //   val >> streamable                (calls `target:write(val)` and tees `val` through)
+                if *op == BinaryOp::Pipe {
                     match &right.kind {
                         ExprKind::Ident(name) if name == "stdout" => {
                             let val = self.eval_expr(left)?;
@@ -1008,13 +1029,6 @@ impl<'f> ExecContext<'f> {
                             }
                             return Ok(val);
                         }
-                        ExprKind::Ident(name) if name == "out" => {
-                            let val = self.eval_expr(left)?;
-                            if !self.eof_hit {
-                                self.out_values.push(val.clone());
-                            }
-                            return Ok(val);
-                        }
                         ExprKind::Message {
                             target,
                             qualifier,
@@ -1027,17 +1041,29 @@ impl<'f> ExecContext<'f> {
                             }
                             let target_path =
                                 self.resolve_message_target(target, qualifier.as_deref(), selector)?;
-                            let mut eval_args = Vec::with_capacity(args.len() + 1);
-                            for a in args {
-                                eval_args.push(self.eval_expr(a)?);
-                            }
-                            eval_args.push(piped);
+                            let eval_args = self.eval_pipe_args(args, piped)?;
                             return self.dispatch_message(
                                 &target_path,
                                 qualifier.as_deref(),
                                 selector,
                                 &eval_args,
                             );
+                        }
+                        ExprKind::Call { callee, args } => {
+                            if let ExprKind::Ident(func_name) = &callee.kind {
+                                if let Some(func) = self
+                                    .funcs
+                                    .resolve_global(func_name, "_")
+                                    .map_err(RuntimeError::new)?
+                                {
+                                    let piped = self.eval_expr(left)?;
+                                    if self.eof_hit {
+                                        return Ok(Value::Null);
+                                    }
+                                    let eval_args = self.eval_pipe_args(args, piped)?;
+                                    return self.invoke_func(&func, None, &eval_args);
+                                }
+                            }
                         }
                         ExprKind::Ident(func_name)
                             if self.funcs.has_any_global(func_name) =>
@@ -1055,24 +1081,44 @@ impl<'f> ExecContext<'f> {
                                 })?;
                             return self.invoke_func(&func, None, &[piped]);
                         }
-                        // User-defined `Streamable` object sink: `expr >> target` -> `target:write(expr)`
+                        // User-defined `Streamable` object sink: `expr >> target` -> `target:write(expr)` and tee `expr`
                         ExprKind::Ident(_) | ExprKind::Member { .. } => {
                             if let Some(target_path) = self.resolve_streamable_target(right) {
                                 let piped = self.eval_expr(left)?;
                                 if self.eof_hit {
                                     return Ok(Value::Null);
                                 }
-                                let res = self.dispatch_message(
+                                let _ = self.dispatch_message(
                                     &target_path,
                                     None,
                                     "write",
                                     &[piped.clone()],
                                 )?;
-                                return Ok(if matches!(res, Value::Null) { piped } else { res });
+                                return Ok(piped);
                             }
                         }
                         _ => {}
                     }
+                    return Err(RuntimeError::new(
+                        "invalid right-hand side for pipeline operator '>>'; use '>>>' for integer bit shift",
+                    ));
+                }
+                // Short-circuit logical operators `&&` / `||` (strict bool)
+                if *op == BinaryOp::And {
+                    let l = self.eval_expr(left)?;
+                    if !expect_bool(&l, "operator '&&'")? {
+                        return Ok(Value::Bool(false));
+                    }
+                    let r = self.eval_expr(right)?;
+                    return Ok(Value::Bool(expect_bool(&r, "operator '&&'")?));
+                }
+                if *op == BinaryOp::Or {
+                    let l = self.eval_expr(left)?;
+                    if expect_bool(&l, "operator '||'")? {
+                        return Ok(Value::Bool(true));
+                    }
+                    let r = self.eval_expr(right)?;
+                    return Ok(Value::Bool(expect_bool(&r, "operator '||'")?));
                 }
                 let l = self.eval_expr(left)?;
                 let r = self.eval_expr(right)?;
@@ -1105,7 +1151,10 @@ impl<'f> ExecContext<'f> {
                     Value::Float(f) => Ok(Value::Float(-f)),
                     other => Err(RuntimeError::new(format!("cannot negate {other:?}"))),
                 },
-                UnaryOp::Not => Ok(Value::Bool(!self.eval_expr(inner)?.is_truthy())),
+                UnaryOp::Not => {
+                    let val = self.eval_expr(inner)?;
+                    Ok(Value::Bool(!expect_bool(&val, "unary '!'")?))
+                }
                 UnaryOp::BitNot => match self.eval_expr(inner)? {
                     Value::Int(n) => Ok(Value::Int(!n)),
                     other => Err(RuntimeError::new(format!("cannot bitwise-not {other:?}"))),
@@ -1131,10 +1180,6 @@ impl<'f> ExecContext<'f> {
                 };
                 self.memory.insert(path, next);
                 Ok(cur)
-            }
-            ExprKind::Cast { type_name, expr } => {
-                let val = self.eval_expr(expr)?;
-                val.cast_to(type_name).map_err(RuntimeError::new)
             }
             ExprKind::Index { target, index } => {
                 let idx = self.eval_expr(index)?;
@@ -1186,13 +1231,42 @@ impl<'f> ExecContext<'f> {
                 selector,
                 args,
             } => {
-                let target_path =
-                    self.resolve_message_target(target, qualifier.as_deref(), selector)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    eval_args.push(self.eval_expr(a)?);
+                // Try object/path message resolution first (L1 -> L3/L4 -> L5) so that
+                // objects can override `func string`, `func integer`, etc. at L1.
+                if let Ok(target_path) =
+                    self.resolve_message_target(target, qualifier.as_deref(), selector)
+                {
+                    let mut eval_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        eval_args.push(self.eval_expr(a)?);
+                    }
+                    return self.dispatch_message(
+                        &target_path,
+                        qualifier.as_deref(),
+                        selector,
+                        &eval_args,
+                    );
                 }
-                self.dispatch_message(&target_path, qualifier.as_deref(), selector, &eval_args)
+                // Value-receiver messages (e.g. `"123":integer`, `"123" >> :integer`, `"hello" >> :len`)
+                let val = self.eval_expr(target)?;
+                if qualifier.is_none() && args.is_empty() {
+                    if matches!(
+                        selector.as_str(),
+                        "integer" | "float" | "string" | "bool" | "array" | "accessor"
+                    ) {
+                        return val.cast_to(selector).map_err(RuntimeError::new);
+                    }
+                    if selector == "len" {
+                        match val {
+                            Value::Array(items) => return Ok(Value::Int(items.len() as i64)),
+                            Value::String(s) => return Ok(Value::Int(s.chars().count() as i64)),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(RuntimeError::new(format!(
+                    "unknown message ':{selector}' for value {val:?}"
+                )))
             }
             ExprKind::PipeRecover {
                 expr,
@@ -1215,7 +1289,6 @@ impl<'f> ExecContext<'f> {
                         self.stdout = snap_out;
                         self.stderr = snap_err;
 
-                        let prev_out_len = self.out_values.len();
                         let prev_last = self.last_expr_value.take();
                         let cf = self.run_recover_body(
                             err_var.as_deref(),
@@ -1225,8 +1298,6 @@ impl<'f> ExecContext<'f> {
                         )?;
                         let result = if let ControlFlow::Return(v) = cf {
                             v
-                        } else if self.out_values.len() > prev_out_len {
-                            self.out_values.pop().unwrap_or(Value::Null)
                         } else {
                             self.last_expr_value.take().unwrap_or(Value::Null)
                         };
@@ -1236,6 +1307,19 @@ impl<'f> ExecContext<'f> {
                 }
             }
         }
+    }
+
+    fn eval_pipe_args(
+        &mut self,
+        args: &[Expr],
+        piped: Value,
+    ) -> Result<Vec<Value>, RuntimeError> {
+        let mut eval_args = Vec::with_capacity(args.len() + 1);
+        eval_args.push(piped);
+        for a in args {
+            eval_args.push(self.eval_expr(a)?);
+        }
+        Ok(eval_args)
     }
 
     fn run_recover_body(
@@ -1307,7 +1391,7 @@ impl<'f> ExecContext<'f> {
     fn resolve_streamable_chain_target(&self, expr: &Expr) -> Option<String> {
         let mut cur = expr;
         while let ExprKind::Binary {
-            op: BinaryOp::Shl,
+            op: BinaryOp::StreamOut,
             left,
             ..
         } = &cur.kind
@@ -1647,6 +1731,17 @@ impl<'f> ExecContext<'f> {
             "id" if is_engine_target(&prefix, &self.engine_id) => {
                 Ok(Value::String(self.engine_id.clone()))
             }
+            "integer" | "float" | "string" | "bool" | "array" | "accessor"
+                if args.is_empty() =>
+            {
+                if let Some(val) = self.memory.get(&prefix) {
+                    val.cast_to(selector).map_err(RuntimeError::new)
+                } else {
+                    Err(RuntimeError::new(format!(
+                        "cannot convert memory space '{target_path}' to '{selector}' (no scalar value and no L1 'func {selector}' override)"
+                    )))
+                }
+            }
             other => Err(RuntimeError::new(format!(
                 "unknown message ':{other}' for memory space '{target_path}'"
             ))),
@@ -1763,8 +1858,19 @@ impl<'f> ExecContext<'f> {
 
         let mut child_memory = self.memory.clone();
         let mut child_name_map = HashMap::new();
+        let mut child_type_constraints = HashMap::new();
         for (param, val) in func.params.iter().zip(args.iter()) {
             let local_key = format!("__arg.{}", param.name);
+            if let Some(hint) = &param.type_hint {
+                let expected = hint.join(".");
+                if !value_matches_type(val, &expected) {
+                    return Err(RuntimeError::new(format!(
+                        "TypeError: parameter '{}' of func '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                        param.name, func.name, expected, val, expected
+                    )));
+                }
+                child_type_constraints.insert(local_key.clone(), expected);
+            }
             child_name_map.insert(param.name.clone(), local_key.clone());
             child_memory.insert(local_key, val.clone());
         }
@@ -1786,12 +1892,12 @@ impl<'f> ExecContext<'f> {
             engine_prefix: self.engine_prefix.clone(),
             stdout: String::new(),
             stderr: String::new(),
-            out_values: Vec::new(),
             last_expr_value: None,
             mutated_paths: BTreeSet::new(),
             deleted_paths: BTreeSet::new(),
             const_paths: self.const_paths.clone(),
             pending_consts: BTreeSet::new(),
+            type_constraints: child_type_constraints,
             frozen_paths: self.frozen_paths.clone(),
             frozen_changed: false,
             eof_hit: false,
@@ -1835,20 +1941,16 @@ impl<'f> ExecContext<'f> {
 
         if let Some(v) = ret_val {
             Ok(v)
-        } else if child.out_values.len() == 1 {
-            Ok(child.out_values.remove(0))
-        } else if child.out_values.len() > 1 {
-            Ok(Value::Array(child.out_values))
         } else {
             Ok(Value::Null)
         }
     }
 }
 
-fn value_matches_type(val: &Value, expected: &str) -> bool {
+pub(crate) fn value_matches_type(val: &Value, expected: &str) -> bool {
     match expected {
         "integer" => matches!(val, Value::Int(_)),
-        "float" => matches!(val, Value::Float(_) | Value::Int(_)),
+        "float" => matches!(val, Value::Float(_)),
         "string" => matches!(val, Value::String(_)),
         "bool" => matches!(val, Value::Bool(_)),
         "array" => matches!(val, Value::Array(_)),
@@ -1860,7 +1962,7 @@ fn is_stream_chain(expr: &Expr, stream_name: &str) -> bool {
     match &expr.kind {
         ExprKind::Ident(n) => n == stream_name,
         ExprKind::Binary {
-            op: BinaryOp::Shl,
+            op: BinaryOp::StreamOut,
             left,
             ..
         } => is_stream_chain(left, stream_name),
@@ -1935,14 +2037,45 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a >> b)),
             (l, r) => Err(RuntimeError::new(format!("cannot shift-right {l:?} and {r:?}"))),
         },
-        BinaryOp::Eq => Ok(Value::Bool(left == right)),
-        BinaryOp::Ne => Ok(Value::Bool(left != right)),
+        BinaryOp::Eq => Ok(Value::Bool(values_equal(&left, &right))),
+        BinaryOp::Ne => Ok(Value::Bool(!values_equal(&left, &right))),
         BinaryOp::Lt => compare_ord(left, right, |o| o.is_lt()),
         BinaryOp::Le => compare_ord(left, right, |o| o.is_le()),
         BinaryOp::Gt => compare_ord(left, right, |o| o.is_gt()),
         BinaryOp::Ge => compare_ord(left, right, |o| o.is_ge()),
-        BinaryOp::And => Ok(Value::Bool(left.is_truthy() && right.is_truthy())),
-        BinaryOp::Or => Ok(Value::Bool(left.is_truthy() || right.is_truthy())),
+        BinaryOp::And => {
+            let l = expect_bool(&left, "operator '&&'")?;
+            let r = expect_bool(&right, "operator '&&'")?;
+            Ok(Value::Bool(l && r))
+        }
+        BinaryOp::Or => {
+            let l = expect_bool(&left, "operator '||'")?;
+            let r = expect_bool(&right, "operator '||'")?;
+            Ok(Value::Bool(l || r))
+        }
+        BinaryOp::StreamOut | BinaryOp::Pipe => {
+            Err(RuntimeError::new("stream/pipeline operator must be evaluated directly"))
+        }
+    }
+}
+
+fn expect_bool(val: &Value, context: &str) -> Result<bool, RuntimeError> {
+    match val {
+        Value::Bool(b) => Ok(*b),
+        other => Err(RuntimeError::new(format!(
+            "TypeError: {context} expects bool, got {other:?} (implicit truthy conversion is forbidden)"
+        ))),
+    }
+}
+
+fn values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
+        (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(x, y))
+        }
+        _ => left == right,
     }
 }
 

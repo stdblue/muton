@@ -37,6 +37,7 @@ pub struct IrVarDecl {
     pub name: String,
     pub visibility: Visibility,
     pub is_const: bool,
+    pub explicit_type: Option<String>,
     pub inferred_type: InferredType,
     pub init_literal: Option<Literal>,
 }
@@ -362,6 +363,7 @@ impl IrBuilder {
                             name: b.name.clone(),
                             visibility: effective_vis,
                             is_const: is_const || decl.is_const,
+                            explicit_type: b.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(b),
                             init_literal,
                         });
@@ -427,6 +429,7 @@ impl IrBuilder {
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: ty,
                             init_literal: None,
                         });
@@ -819,6 +822,7 @@ impl IrBuilder {
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
                         });
@@ -849,6 +853,7 @@ impl IrBuilder {
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
                         });
@@ -936,6 +941,7 @@ impl IrBuilder {
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
                         });
@@ -1068,7 +1074,7 @@ impl IrBuilder {
             }
             ExprKind::Binary { op, left, right } => {
                 // Stream operator `<<` mutates its left-most stream target (e.g. `stdout << ...`)
-                if *op == BinaryOp::Shl {
+                if *op == BinaryOp::StreamOut {
                     if let Some(stream_target) = self.resolve_stream_root(left, local_names) {
                         writes.insert(stream_target);
                     }
@@ -1091,9 +1097,6 @@ impl IrBuilder {
                     reads.insert(path.clone());
                     writes.insert(path);
                 }
-            }
-            ExprKind::Cast { expr: inner, .. } => {
-                self.collect_expr_io(inner, local_names, reads, writes);
             }
             ExprKind::Index { target, index } => {
                 self.collect_expr_io(target, local_names, reads, writes);
@@ -1158,7 +1161,7 @@ impl IrBuilder {
     fn resolve_stream_root(&self, expr: &Expr, local_names: &BTreeSet<String>) -> Option<String> {
         match &expr.kind {
             ExprKind::Binary {
-                op: BinaryOp::Shl,
+                op: BinaryOp::StreamOut,
                 left,
                 ..
             } => self.resolve_stream_root(left, local_names),
@@ -1348,13 +1351,18 @@ fn infer_expr_type(expr: &Expr) -> InferredType {
         ExprKind::Literal(Literal::Bool(_)) => InferredType::Bool,
         ExprKind::Literal(Literal::Null) => InferredType::Null,
         ExprKind::Array(_) => InferredType::Array,
-        ExprKind::Cast { type_name, .. } => match type_name.as_str() {
+        ExprKind::Message {
+            qualifier: None,
+            selector,
+            args,
+            ..
+        } if args.is_empty() => match selector.as_str() {
             "integer" => InferredType::Integer,
             "float" => InferredType::Float,
             "string" => InferredType::String,
             "bool" => InferredType::Bool,
             "array" => InferredType::Array,
-            other => InferredType::Named(other.to_string()),
+            _ => InferredType::Dynamic,
         },
         _ => InferredType::Dynamic,
     }
@@ -1409,9 +1417,10 @@ pub fn format_expr(expr: &Expr) -> String {
             };
             format!("{sym}{}", format_expr(expr))
         }
-        ExprKind::Cast { type_name, expr } => format!("({type_name}){}", format_expr(expr)),
         ExprKind::Binary { op, left, right } => {
             let sym = match op {
+                BinaryOp::StreamOut => "<<",
+                BinaryOp::Pipe => ">>",
                 BinaryOp::Or => "||",
                 BinaryOp::And => "&&",
                 BinaryOp::Eq => "==",
@@ -1420,8 +1429,8 @@ pub fn format_expr(expr: &Expr) -> String {
                 BinaryOp::Le => "<=",
                 BinaryOp::Gt => ">",
                 BinaryOp::Ge => ">=",
-                BinaryOp::Shl => "<<",
-                BinaryOp::Shr => ">>",
+                BinaryOp::Shl => "<<<",
+                BinaryOp::Shr => ">>>",
                 BinaryOp::Add => "+",
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
@@ -1438,6 +1447,8 @@ pub fn format_expr(expr: &Expr) -> String {
                 AssignOp::MulAssign => "*=",
                 AssignOp::DivAssign => "/=",
                 AssignOp::ModAssign => "%=",
+                AssignOp::ShlAssign => "<<<=",
+                AssignOp::ShrAssign => ">>>=",
             };
             format!("{} {sym} {}", format_expr(target), format_expr(value))
         }

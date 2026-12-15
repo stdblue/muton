@@ -9,15 +9,15 @@ contract Countable {
 }
 
 func read<T : Countable> {
-    out << T.count;
+    return T.count;
 }
 
 func increment<T : Countable>(delta) {
     T.count += delta;
-    out << T.count;
+    return T.count;
 }
 
 func reset<T : Countable> {
     T.count = 0;
-    out << T.count;
+    return T.count;
 }

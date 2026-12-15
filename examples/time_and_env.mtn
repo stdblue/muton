@@ -9,8 +9,8 @@ var next_day = "2024-02-28T12:30:00Z"
     >> muton.time:parse_iso
     >> muton.time:add_days(1);
 
-stdout << "Leap day: " << (next_day >> muton.time:iso)
-       << " (" << (next_day >> muton.time:weekday_name) << ")" << endl;
+stdout << "Leap day: " << next_day >> muton.time:iso
+       << " (" << next_day >> muton.time:weekday_name << ")" << endl;
 
 // `muton.env` behaves as a read-only Dictionary boundary
 stdout << "OS=" << muton.env:os
@@ -18,5 +18,8 @@ stdout << "OS=" << muton.env:os
        << ", has(PATH)=" << muton.env:has("PATH") << endl;
 
 var api_key = muton.env["__MUTON_DEMO_API_KEY__"]
-    >> recover (err) { out << "dev_fallback_key"; };
-stdout << "API Key: " << api_key << endl;
+    >> recover (err) { return "dev_fallback_key"; };
+var port = muton.env:get("__MUTON_DEMO_PORT__")
+    >> :integer
+    >> recover (err) { return 8080; };
+stdout << "API Key: " << api_key << ", Port: " << port << endl;

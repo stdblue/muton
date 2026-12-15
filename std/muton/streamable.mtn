@@ -14,5 +14,5 @@ public contract ReadableStream {
 
 // Helper functor to write a value into any Streamable object.
 public func write_to<T : Streamable>(val) {
-    out << T:write(val);
+    return T:write(val);
 }

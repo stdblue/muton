@@ -15,11 +15,11 @@ public contract Dictionary {
 }
 
 public func size<T : Collection> {
-    out << T:count;
+    return T:count;
 }
 
 public func is_empty<T : Collection> {
-    out << (T:count == 0);
+    return (T:count == 0);
 }
 
 public func has<T : Dictionary>(key) {
@@ -30,11 +30,11 @@ public func has<T : Dictionary>(key) {
             break;
         }
     }
-    out << found;
+    return found;
 }
 
 public func get<T : Dictionary>(key) {
-    out << T[key];
+    return T[key];
 }
 
 public func get_or<T : Dictionary>(key, fallback) {
@@ -46,19 +46,19 @@ public func get_or<T : Dictionary>(key, fallback) {
         }
     }
     if (found) {
-        out << T[key];
+        return T[key];
     } else {
-        out << fallback;
+        return fallback;
     }
 }
 
 public func set<T : Dictionary>(key, value) {
     T[key] = value;
-    out << value;
+    return value;
 }
 
 public func remove<T : Dictionary>(key) {
-    out << T:delete(key);
+    return T:delete(key);
 }
 
 public func values<T : Dictionary> {
@@ -66,7 +66,7 @@ public func values<T : Dictionary> {
     foreach (var k in T:keys) {
         result:push(T[k]);
     }
-    out << result;
+    return result;
 }
 
 public func clear<T : Dictionary> {
@@ -76,5 +76,5 @@ public func clear<T : Dictionary> {
             removed = removed + 1;
         }
     }
-    out << removed;
+    return removed;
 }

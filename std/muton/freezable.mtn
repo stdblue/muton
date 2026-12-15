@@ -13,9 +13,9 @@ public contract Freezable {
 public func toggle_freeze<T : Freezable> {
     if (T:is_frozen) {
         T:unfreeze;
-        out << false;
+        return false;
     } else {
         T:freeze;
-        out << true;
+        return true;
     }
 }

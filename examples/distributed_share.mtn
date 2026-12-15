@@ -1,9 +1,9 @@
-// muton v0.1.0 Example: Unified distributed namespace (`public share`)
+// muton v0.1.0 Example: Unified distributed namespace (`public shared`)
 //
 // Try across two terminals:
 //   Terminal A:
 //     cargo run -p muton-cli -- repl --public 127.0.0.1:50051
-//     muton> public share shared_room { var count = 10; var topic = "hello"; }
+//     muton> public shared shared_room { var count = 10; var topic = "hello"; }
 //
 //   Terminal B:
 //     cargo run -p muton-cli -- repl
@@ -13,7 +13,7 @@
 
 import muton.io.console;
 
-public share shared_room {
+public shared shared_room {
     var count = 10;
     var topic = "muton-mesh";
 }

@@ -30,5 +30,5 @@ retry(3) {
 // 3. Pipeline `>> recover` returns a clean fallback value
 var host = "__MISSING_CONFIG_FILE__.json"
     >> muton.fs:read
-    >> recover (err) { out << "localhost"; };
+    >> recover (err) { return "localhost"; };
 stdout << "Fallback host: " << host << endl;

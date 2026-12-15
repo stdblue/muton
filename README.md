@@ -1,4 +1,4 @@
-# スクリプト言語 MuTON (`version 0.1.1`)
+# スクリプト言語 MuTON (`version 0.1.2`)
 
 **MuTON : The Multi-Threaded Object Notation**
 
@@ -30,7 +30,7 @@
 - **遅いけど、楽しい。**（実行前スナップショットをクローン → 成功時のみ Object Graph へアタッチ）
 - **リファレンスは存在しない。全てがメモリバウンダリー。**
 - **スクリプト実行オブジェクトは Undo / Redo を実現します。**（`commit` で確定・起動時復元＆終了時自動保存）
-- **オブジェクトをローカルマシンとインターネット上で共有。**（gRPC `public` / `public share` + HLC/ETag 同期）
+- **オブジェクトをローカルマシンとインターネット上で共有。**（gRPC `public` / `public shared` + HLC/ETag 同期）
 - **スクリプトはオブジェクト図を実現するべき。**（コードから Mermaid / PlantUML 図を自動生成）
 
 ---
@@ -54,7 +54,7 @@ user["role"] = "admin";
 
 var config_host = "__MISSING__"
     >> muton.env:get
-    >> recover (err) { out << "localhost"; };
+    >> recover (err) { return "localhost"; };
 
 stdout << user:to_json << " @ " << config_host << endl;
 ```
@@ -71,7 +71,7 @@ stdout << user:to_json << " @ " << config_host << endl;
 # 開発ビルド
 cargo build --workspace
 
-# 配布パッケージ（dist/muton-0.1.1-windows-x86_64/ および .zip）の生成
+# 配布パッケージ（dist/muton-0.1.2-windows-x86_64/ および .zip）の生成
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
@@ -169,7 +169,7 @@ muton_se --permanent --engine-id node_b --listen 127.0.0.1:50052
 ```text
 > muton_cli attach http://127.0.0.1:50051
 muton[node_a]> public service { var status = "ready"; }
-muton[node_a]> public share room { var count = 10; }
+muton[node_a]> public shared room { var count = 10; }
 ```
 
 **ターミナル 4（ノード B にアタッチして `:connect` でノード A へ接続）:**
@@ -185,7 +185,7 @@ muton[node_b]> room.count = 20;
 ```
 
 - `public` オブジェクトは接続先に `mutonse.<相手ID>.*` としてマウントされます。
-- `public share` オブジェクトはプレフィックスなしの統合名前空間として双方向同期されます（HLC + ETag CAS）。
+- `public shared` オブジェクトはプレフィックスなしの統合名前空間として双方向同期されます（HLC + ETag CAS）。
 - 接続解除は `:disconnect mutonse.node_a`、接続先一覧は `:peers` で確認できます。
 
 ---
@@ -221,11 +221,11 @@ muton[node_b]> room.count = 20;
 
 ---
 
-## 基本機能セット（v0.1.1）
+## 基本機能セット（v0.1.2）
 
 | カテゴリ | 内容 |
 | :--- | :--- |
-| **言語コア** | `var` / `const`、`warding`（境界ロック）vs `unwarded`（変数ロック）、`private` / `protected` / `public` / `public share`、`func<T : Contract>`、`loop`（`define` / 任意位置・複数 `condition`、`while`/`for`/`foreach`/`if`/`switch`）、`//! muton:*` ヘッダディレクティブ |
+| **言語コア** | `var` / `const`、`warding`（境界ロック）vs `unwarded`（変数ロック）、`private` / `protected` / `public` / `public shared`、`func<T : Contract>`、`loop`（`define` / 任意位置・複数 `condition`、`while`/`for`/`foreach`/`if`/`switch`）、`//! muton:*` ヘッダディレクティブ |
 | **動的エラー回復** | `throw` なしのトランザクショナル `try { ... } recover (err)` / `retry(N)` / `>> recover`（失敗時はブロック実行前へ完全ロールバック） |
 | **実行環境 (`mutonse`)** | `muton_se` / `muton_cli` 分離構成、Named Pipe / TCP gRPC、Object Graph（Undo/Redo/`commit`/`transact`）、Promise DAG 並列スケジューラ、起動時復元／終了時自動保存、UML 生成（Mermaid / PlantUML） |
 | **標準ライブラリ (`.mtn`)** | `muton.collection`（`Collection` / `Dictionary`）、`muton.serializable`（`Serializable`）、`muton.freezable`（`Freezable`）、`muton.json`、`muton.streamable`（`Streamable` / `ReadableStream`） |

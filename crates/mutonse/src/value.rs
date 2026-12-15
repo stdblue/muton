@@ -26,13 +26,24 @@ impl Value {
         match type_name {
             "integer" => match self {
                 Value::Int(v) => Ok(Value::Int(*v)),
-                Value::Float(v) => Ok(Value::Int(*v as i64)),
+                Value::Float(v) => {
+                    if v.is_finite()
+                        && v.fract() == 0.0
+                        && *v >= (i64::MIN as f64)
+                        && *v < (i64::MAX as f64)
+                    {
+                        Ok(Value::Int(*v as i64))
+                    } else {
+                        Err(format!(
+                            "cannot convert float {v} to integer without precision loss (use muton.math:floor/trunc/round first)"
+                        ))
+                    }
+                }
                 Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
                 Value::String(s) => s
-                    .trim()
                     .parse::<i64>()
                     .map(Value::Int)
-                    .map_err(|e| format!("cannot cast string '{s}' to integer: {e}")),
+                    .map_err(|e| format!("cannot convert string '{s}' to integer: {e}")),
                 other => Err(format!("cannot cast {other:?} to integer")),
             },
             "float" => match self {
@@ -40,14 +51,23 @@ impl Value {
                 Value::Int(v) => Ok(Value::Float(*v as f64)),
                 Value::Bool(b) => Ok(Value::Float(if *b { 1.0 } else { 0.0 })),
                 Value::String(s) => s
-                    .trim()
                     .parse::<f64>()
                     .map(Value::Float)
-                    .map_err(|e| format!("cannot cast string '{s}' to float: {e}")),
+                    .map_err(|e| format!("cannot convert string '{s}' to float: {e}")),
                 other => Err(format!("cannot cast {other:?} to float")),
             },
             "string" => Ok(Value::String(self.to_string())),
-            "bool" => Ok(Value::Bool(self.is_truthy())),
+            "bool" => match self {
+                Value::Bool(b) => Ok(Value::Bool(*b)),
+                Value::String(s) => match s.as_str() {
+                    "true" => Ok(Value::Bool(true)),
+                    "false" => Ok(Value::Bool(false)),
+                    _ => Err(format!(
+                        "cannot convert string '{s}' to bool (expected \"true\" or \"false\")"
+                    )),
+                },
+                other => Ok(Value::Bool(other.is_truthy())),
+            },
             other => Err(format!("unsupported cast target type '{other}'")),
         }
     }

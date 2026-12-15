@@ -7,9 +7,9 @@
 import muton.serializable;
 
 public func to_json<T : Serializable> {
-    out << muton.json:from_text(T:serialize);
+    return muton.json:from_text(T:serialize);
 }
 
 public func load_json<T : Serializable>(json_str) {
-    out << T:restore(muton.json:to_text(json_str));
+    return T:restore(muton.json:to_text(json_str));
 }

@@ -86,7 +86,7 @@ impl ObjectGraph {
         }
     }
 
-    /// Mark a namespace as a unified `public share` namespace synced across joined engines
+    /// Mark a namespace as a unified `public shared` namespace synced across joined engines
     /// without `mutonse.<id>.` prefix.
     pub fn mark_shared_namespace(&mut self, ns: impl Into<String>) {
         let ns = ns.into();

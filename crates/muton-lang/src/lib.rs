@@ -158,7 +158,7 @@ strict loop {
     i += 1;
 }
 unwarded while (i < 10) {
-    i = (integer)i + 1;
+    i = i:integer + 1;
 }
 strict warding {
     i += 1;
@@ -363,7 +363,7 @@ while (i < 10) {
         let src = r#"
 var n : integer = 1;
 var f : float = 1.5;
-var c = (float)n;
+var c = n:float;
 var real = 2.5;
 "#;
         let prog = parse(src).unwrap();
@@ -420,5 +420,143 @@ const Defaults { var port = 8080; }
     #[test]
     fn dash_comment_is_removed() {
         assert!(parse("/-- dash comment --/ var x = 1;").is_err());
+    }
+
+    #[test]
+    fn stream_pipe_bitshift_precedence_and_syntax() {
+        // 1. `stdout << 1 <<< 4 == 16 << endl;` parses as `(stdout << ((1 <<< 4) == 16)) << endl`
+        let prog = parse("stdout << 1 <<< 4 == 16 << endl;").unwrap();
+        let Item::Stmt(Stmt::Expr { expr, .. }) = &prog.items[0] else {
+            panic!("expected expr stmt");
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::StreamOut,
+            left,
+            right,
+        } = &expr.kind
+        else {
+            panic!("expected outer StreamOut");
+        };
+        assert!(matches!(&right.kind, ExprKind::Ident(n) if n == "endl"));
+        let ExprKind::Binary {
+            op: BinaryOp::StreamOut,
+            left: inner_left,
+            right: inner_right,
+        } = &left.kind
+        else {
+            panic!("expected inner StreamOut");
+        };
+        assert!(matches!(&inner_left.kind, ExprKind::Ident(n) if n == "stdout"));
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left: eq_left,
+            right: eq_right,
+        } = &inner_right.kind
+        else {
+            panic!("expected Eq inside StreamOut, got {:?}", inner_right.kind);
+        };
+        assert!(matches!(
+            &eq_left.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Shl,
+                ..
+            }
+        ));
+        assert!(matches!(&eq_right.kind, ExprKind::Literal(Literal::Int(16))));
+
+        // 2. Stream output containing pipeline and receiverless `:integer` message
+        let prog2 = parse(
+            r#"stdout << "port=" << muton.env:get("PORT") >> muton.str:trim >> :integer << endl;"#,
+        )
+        .unwrap();
+        assert_eq!(prog2.items.len(), 1);
+
+        // 3. Compound shift assignment `<<<=` / `>>>=` and thread-first pipeline
+        let prog3 = parse(
+            r#"
+var mask = 1 <<< 4;
+mask >>>= 1;
+mask <<<= 2;
+var x = 5 >> ns:fn(10);
+var port = muton.env:get("PORT") >> :integer >> recover (err) { return 8080; };
+"#,
+        )
+        .unwrap();
+        assert_eq!(prog3.items.len(), 5);
+    }
+
+    #[test]
+    fn c_style_prefix_cast_removed_and_type_message_inferred() {
+        // C-style prefix casts must fail to parse
+        assert!(parse("var x = (integer)y;").is_err());
+        assert!(parse("var s = (string)v;").is_err());
+
+        // Type conversion messages `:integer` / `:float` / `:string` infer result types
+        let prog = parse(
+            r#"
+var a = "123":integer;
+var b = a:float;
+user {
+    var name = "Alice";
+    func string {
+        return "User(" + name + ")";
+    }
+}
+"#,
+        )
+        .unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "cast");
+        let vars = &ir.blocks[0].init_vars;
+        assert_eq!(vars[0].inferred_type, ir::InferredType::Integer);
+        assert_eq!(vars[1].inferred_type, ir::InferredType::Float);
+    }
+
+    #[test]
+    fn binary_literals_lvalue_constraint_and_return_scope() {
+        // 1. Binary literals (valid & invalid)
+        let toks = Lexer::new("0b1010 0B_1111_0000 0b_1").tokenize().unwrap();
+        assert_eq!(toks[0].kind, TokenKind::Int(0b1010));
+        assert_eq!(toks[1].kind, TokenKind::Int(0b1111_0000));
+        assert_eq!(toks[2].kind, TokenKind::Int(1));
+        assert!(Lexer::new("0b").tokenize().is_err());
+        assert!(Lexer::new("0b_").tokenize().is_err());
+        assert!(Lexer::new("0b102").tokenize().is_err());
+
+        // 2. Assignment LHS must be an lvalue
+        assert!(parse("stdout << a = 1;").is_err());
+        assert!(parse("a >> b = 1;").is_err());
+        assert!(parse("1 = 2;").is_err());
+        assert!(parse("(a + b) = 1;").is_err());
+        assert!(parse("a = 1; obj.x += 2; arr[0] = 3;").is_ok());
+
+        // 3. `return` is rejected outside `func` / pipeline `recover`, and accepted inside them
+        assert!(parse("return 1;").is_err());
+        assert!(parse("if (true) { return 1; }").is_err());
+        assert!(parse("try { var x = 1; } recover (err) { return 0; }").is_err());
+        assert!(parse("func f { return 1; }").is_ok());
+        assert!(parse("var x = \"a\" >> :integer >> recover (err) { return 0; };").is_ok());
+
+        // 4. `pipe_expr` binds tighter than `==`, and `pipe_rhs` restricts to postfix/message/recover
+        let eq_pipe = parse(r#"var ok = x >> muton.str:trim == "ok";"#).unwrap();
+        assert_eq!(eq_pipe.items.len(), 1);
+        assert!(parse("var bad = a >> b + c;").is_err());
+
+        // 5. Trailing commas in arrays, calls, messages, and function params
+        assert!(parse(
+            r#"
+func add(a, b,) { return a + b; }
+var arr = [1, 2, 3,];
+var x = add(1, 2,);
+var y = obj:msg(1, 2,);
+"#
+        )
+        .is_ok());
+
+        // 6. `++` / `--` require an lvalue operand
+        assert!(parse("++1;").is_err());
+        assert!(parse("1++;").is_err());
+        assert!(parse("(a + b)++;").is_err());
+        assert!(parse("--(a + b);").is_err());
+        assert!(parse("++a; a--; obj.x++; arr[0]--;").is_ok());
     }
 }

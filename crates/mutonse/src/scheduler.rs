@@ -99,6 +99,16 @@ pub fn run_program(
                             Some(Literal::Bool(b)) => Value::Bool(*b),
                             Some(Literal::Null) | None => Value::Int(0),
                         };
+                        if let Some(expected) = &v.explicit_type {
+                            if v.init_literal.is_some()
+                                && !crate::executor::value_matches_type(&init_val, expected)
+                            {
+                                return Err(RuntimeError::new(format!(
+                                    "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                    v.path, expected, init_val, expected
+                                )));
+                            }
+                        }
                         init_changes.insert(v.path.clone(), init_val);
                     }
                 }

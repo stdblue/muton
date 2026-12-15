@@ -392,6 +392,8 @@ mod llvm_impl {
                                 AssignOp::MulAssign => BinaryOp::Mul,
                                 AssignOp::DivAssign => BinaryOp::Div,
                                 AssignOp::ModAssign => BinaryOp::Mod,
+                                AssignOp::ShlAssign => BinaryOp::Shl,
+                                AssignOp::ShrAssign => BinaryOp::Shr,
                                 AssignOp::Assign => unreachable!(),
                             };
                             self.emit_binop(bin, lhs, rhs)?
@@ -514,8 +516,10 @@ mod llvm_impl {
                 expr_is_jit_eligible(target) && expr_is_jit_eligible(value)
             }
             ExprKind::Binary { op, left, right } => {
-                !matches!(op, BinaryOp::And | BinaryOp::Or)
-                    && expr_is_jit_eligible(left)
+                !matches!(
+                    op,
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::StreamOut | BinaryOp::Pipe
+                ) && expr_is_jit_eligible(left)
                     && expr_is_jit_eligible(right)
             }
             ExprKind::Unary { op, expr } => {

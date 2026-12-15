@@ -49,14 +49,14 @@ var users = raw_log
 
 ### エラーは「投げない」、転んでロールバックする
 - `muton` に `throw` はありません。
-- 失敗し得る I/O や外部通信は `try { ... } recover (err) { ... }`、`retry(N)`、または `>> recover (err) { out << fallback; }` で囲み、失敗時のクリーンなロールバックに任せます。
+- 失敗し得る I/O や外部通信は `try { ... } recover (err) { ... }`、`retry(N)`、または `>> recover (err) { return fallback; }` で囲み、失敗時のクリーンなロールバックに任せます。
 
 ### `const` と `Freezable` を使い分ける
 - **一生変わらない値**: `const`（解除不可）。
 - **普段は誤変更を防ぎつつ、設定リロード時などだけ更新したいオブジェクト**: `:freeze` / `:unfreeze` / `:is_frozen`（`Freezable` 契約）。
 
 ### 名前が衝突したら `.` で明示修飾する
-複数ライブラリの同名 `func<T>` で `AmbiguousMessage` が出た場合や、`public share` 上のメッセージを呼ぶ場合は、`.` 区切りで素直に明示指定します：
+複数ライブラリの同名 `func<T>` で `AmbiguousMessage` が出た場合や、`public shared` 上のメッセージを呼ぶ場合は、`.` 区切りで素直に明示指定します：
 
 ```muton
 user:muton.serializable.to_text;

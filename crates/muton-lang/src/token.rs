@@ -84,7 +84,7 @@ pub enum TokenKind {
 
     // Boundary / declaration / modifier keywords
     KwWarding,
-    KwShare,
+    KwShared,
     KwImport,
     KwVar,
     KwConst,
@@ -103,8 +103,10 @@ pub enum TokenKind {
     StarEq,    // *=
     SlashEq,   // /=
     PercentEq, // %=
+    ShlEq,     // <<<=
+    ShrEq,     // >>>=
 
-    // Logical / comparison / shift / arithmetic operators
+    // Logical / comparison / stream / pipe / shift / arithmetic operators
     OrOr,      // ||
     AndAnd,    // &&
     EqEq,      // ==
@@ -113,8 +115,10 @@ pub enum TokenKind {
     LtEq,      // <=
     Gt,        // >
     GtEq,      // >=
-    Shl,       // <<
-    Shr,       // >>
+    StreamOut, // <<
+    Pipe,      // >>
+    BitShl,    // <<<
+    BitShr,    // >>>
     PlusPlus,  // ++
     MinusMinus,// --
     Plus,      // +
@@ -201,7 +205,7 @@ impl fmt::Display for TokenKind {
             TokenKind::KwRetry => write!(f, "retry"),
             TokenKind::KwRecover => write!(f, "recover"),
             TokenKind::KwWarding => write!(f, "warding"),
-            TokenKind::KwShare => write!(f, "share"),
+            TokenKind::KwShared => write!(f, "shared"),
             TokenKind::KwImport => write!(f, "import"),
             TokenKind::KwVar => write!(f, "var"),
             TokenKind::KwConst => write!(f, "const"),
@@ -218,6 +222,8 @@ impl fmt::Display for TokenKind {
             TokenKind::StarEq => write!(f, "*="),
             TokenKind::SlashEq => write!(f, "/="),
             TokenKind::PercentEq => write!(f, "%="),
+            TokenKind::ShlEq => write!(f, "<<<="),
+            TokenKind::ShrEq => write!(f, ">>>="),
             TokenKind::OrOr => write!(f, "||"),
             TokenKind::AndAnd => write!(f, "&&"),
             TokenKind::EqEq => write!(f, "=="),
@@ -226,8 +232,10 @@ impl fmt::Display for TokenKind {
             TokenKind::LtEq => write!(f, "<="),
             TokenKind::Gt => write!(f, ">"),
             TokenKind::GtEq => write!(f, ">="),
-            TokenKind::Shl => write!(f, "<<"),
-            TokenKind::Shr => write!(f, ">>"),
+            TokenKind::StreamOut => write!(f, "<<"),
+            TokenKind::Pipe => write!(f, ">>"),
+            TokenKind::BitShl => write!(f, "<<<"),
+            TokenKind::BitShr => write!(f, ">>>"),
             TokenKind::PlusPlus => write!(f, "++"),
             TokenKind::MinusMinus => write!(f, "--"),
             TokenKind::Plus => write!(f, "+"),

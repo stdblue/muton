@@ -10,21 +10,21 @@ public contract Serializable {
 }
 
 public func to_text<T : Serializable> {
-    out << T:serialize;
+    return T:serialize;
 }
 
 public func to_binary<T : Serializable> {
-    out << T:serialize("binary");
+    return T:serialize("binary");
 }
 
 public func save_text<T : Serializable>(path) {
-    out << T:serialize("text", path);
+    return T:serialize("text", path);
 }
 
 public func save_binary<T : Serializable>(path) {
-    out << T:serialize("binary", path);
+    return T:serialize("binary", path);
 }
 
 public func load<T : Serializable>(path_or_data) {
-    out << T:restore(path_or_data);
+    return T:restore(path_or_data);
 }

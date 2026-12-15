@@ -45,14 +45,14 @@
   - `Streamable { func write(val); }`
   - `ReadableStream { func read; }`
 - **提供 `func<T : Streamable>`**: `write_to(val)`
-- `func write(v)` を定義したオブジェクトは、`obj << a << b;` や `val >> obj >> stdout;` のようにストリーム演算子へ直接接続できます（変数宣言 `var x << ...` には適用されません）。
+- `func write(v)` を定義したオブジェクトは、`obj << a << b;`（左辺ストリーム自身を返却）や `val >> obj >> stdout;`（`val` を素通し / tee）のようにストリーム・パイプライン演算子へ直接接続できます（変数宣言 `var x << ...` には適用されません）。
 
 ---
 
 ## 2. 第 3 層：Rust ネイティブ高速ライブラリ
 
 ### `muton.stdio` / `muton.io.console`
-- ストリーム：`stdout << expr`, `stderr << expr`, `stdin >> var_or_stream`, `endl`
+- ストリーム：`stdout << expr`, `stderr << expr`, `val >> stdout`（素通し）, `stdin >> stdout`, `endl`
 - メッセージ：`stdin:read_line`（EOF 時 `null`）
 
 ### `muton.fs`
@@ -61,23 +61,24 @@
 - `muton.fs:write(path, content) -> bool`
 
 ### `muton.str`（`crates/muton-str` — SIMD・キャッシュ正規表現）
-Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)$ 正規表現＋文字列ライブラリ（`>>` スレッドラスト対応）。
+Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)$ 正規表現＋文字列ライブラリ（`>>` スレッドファースト対応）。
 
 - **単項**: `trim(s)`, `upper(s)`, `lower(s)`, `len(s)`, `lines(s)`
-- **検索・分割・結合**: `split(delim, s)`, `join(delim, arr)`, `contains(needle, s)`, `starts_with(pre, s)`, `ends_with(suf, s)`, `replace(from, to, s)`, `slice(start, end, s)`
-- **正規表現（コンパイル済みキャッシュ）**: `match(pat, s)`, `replace_re(pat, rep, s)`, `split_re(pat, s)`, `find_all(pat, s)`, `captures(pat, s)`
+- **検索・分割・結合**: `split(s, delim)`, `join(arr, delim)`, `contains(s, needle)`, `starts_with(s, pre)`, `ends_with(s, suf)`, `replace(s, from, to)`, `slice(s, start, end)`
+- **正規表現（コンパイル済みキャッシュ）**: `match(s, pat)`, `replace_re(s, pat, rep)`, `split_re(s, pat)`, `find_all(s, pat)`, `captures(s, pat)`
 
 ### `muton.math`（`crates/muton-math` — 数値・統計・ベクトル）
 - **定数（大文字）**: `PI`, `E`, `TAU`
 - **スカラー**: `abs`, `floor`, `ceil`, `round`, `trunc`, `sign`, `sqrt`, `cbrt`, `exp`, `ln`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `deg`, `rad`, `pow`, `min`, `max`, `clamp`
 - **整数**: `gcd(a, b)`, `lcm(a, b)`, `factorial(n)`
 - **配列統計・ベクトル**: `sum(xs)`, `mean(xs)`, `median(xs)`, `variance(xs)`, `stddev(xs)`, `min_all(xs)`, `max_all(xs)`, `dot(a, b)`
+- **拡張予定（`v0.6.0`）**: ビット論理演算・ビット操作（`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `bit_test`, `popcount`, `leading_zeros`, `trailing_zeros` — コア構文に `&` / `|` / `^` を増やさず `flags >> muton.math:bit_and(mask)` のように提供）、行列演算・統計拡充
 
 ### `muton.time`（UTC カレンダー・タイムスタンプ）
 - **取得**: `now`, `now_ms`
 - **変換・生成**: `iso([ts])`, `date([ts])`, `parse_iso(str)`, `make(y, m, d, [h, mi, s])`
 - **要素分解**: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `weekday_name`
-- **演算・待機**: `add_days(d, ts)`, `add_hours(h, ts)`, `add_secs(s, ts)`, `diff_secs(a, b)`, `sleep_ms(ms)`
+- **演算・待機**: `add_days(ts, d)`, `add_hours(ts, h)`, `add_secs(ts, s)`, `diff_secs(a, b)`, `sleep_ms(ms)`
 
 ### `muton.env`（読み取り専用 OS 環境バウンダリー）
 `muton.env["PATH"]` のようなブラケットアクセスや `muton.collection` の `Dictionary` 契約（`has`, `get`, `get_or`, `keys`）に対応しています（書き込み・削除は Fail-Fast で拒否）。

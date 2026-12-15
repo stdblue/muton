@@ -76,6 +76,7 @@ stdout << count;
 | 種類 | EBNF 規則 | 有効例 | エラー例 |
 | :--- | :--- | :--- | :--- |
 | 10 進数 | `'0' \| [1-9] ( [0-9] \| '_' )*` | `0`, `12321`, `12_321`, `1_2345` | — |
+| 2 進数 | `( "0b" \| "0B" ) '_'* [01] ( [01] \| '_' )*` | `0b1010`, `0B_1111_0000`, `0b_1` | `0b`, `0b_`, `0b102` |
 | 8 進数 | `'0' '_'* [0-7] ( [0-7] \| '_' )*` | `037`, `0_3`, `051_272` | `0_`, `08` |
 | 16 進数 | `( "0x" \| "0X" ) '_'* [0-9a-fA-F] ( [0-9a-fA-F] \| '_' )*` | `0x5b`, `0X5B`, `0x_3`, `0x_FF_8B` | `0x`, `0x_` |
 
@@ -89,20 +90,54 @@ stdout << count;
   - 変数宣言（`var` / `const` / `define`）の初期化演算子は **`=` のみ** とし、ストリーム演算子（`<<` / `>>`）は宣言構文には適用されない（例: `var buff = stdin;` は可、`var buff << stdin;` は構文エラー）。
 - **外部参照の自動収集**: ブロック内で `var` 宣言されていない識別子・`import` 解決済みシンボル・完全修飾パスは、外側スコープや外部名前空間の既存オブジェクトを参照するものとみなし、コンパイラが自動的に `[in]`（書き込みがあれば `[out]` も）として収集する。
 
-### 3.1 ストリーム演算子（`<<` / `>>`）の対象
+### 3.1 ストリーム（`<<`）・パイプライン（`>>`）・ビットシフト（`<<<` / `>>>`）
 
-| 演算子 | 役割 | 対象（有効な受け手） | 備考 |
+ストリーム出力（`<<`）と順方向パイプライン（`>>`）は、比較・論理演算子よりも低い優先順位に独立配置されており、整数ビットシフト演算子（`<<<` / `>>>`、`<<<=` / `>>>=`）とは完全に分離されています。これにより、動的型付けに伴う「値によって演算子の意味が切り替わる曖昧さ」や、C++ 風ストリーム出力における比較式との優先順位衝突を排除しています。
+
+| 演算子 | 結合 | 役割 | 評価結果・備考 |
 | :--- | :--- | :--- | :--- |
-| **`<<`**（出力ストリーム） | 右辺の値を左辺ストリームへ出力 | **`stdout`**、**`stderr`**、**`out`**（`func` 内戻り値ストリーム）、および **`Streamable` オブジェクト**（`func write` を持つオブジェクト空間） | 一般変数（整数）に対する `<<` はビット左シフト演算子として評価される。変数宣言（`var x << ...`）には使用不可 |
-| **`>>`**（順方向パイプライン） | 左辺の評価結果を右辺へ流し込む | **`stdout`**、**`stderr`**、**`out`**、**`Streamable` オブジェクト**（`target:write(val)` へ転送）、**メッセージ呼び出し**（`target:msg(args...)`）、**独立 `func`**、**`recover` ブロック** | それ以外の右辺に対する `>>` は整数のビット右シフト演算子として評価される |
+| **`<<`**（ストリーム出力） | 左 | 右辺の値を左辺ストリームへ出力（`stdout`、`stderr`、`Streamable` オブジェクト） | `stream:write(val)` を実行し、**左辺ストリーム自身を返す**（`logger << "a" << "b"` の連鎖に対応）。変数宣言（`var x << ...`）には使用不可 |
+| **`>>`**（順方向パイプライン） | 左 | 左辺の評価結果 `val` を右辺へ流し込む | 右辺の形式に応じた変換・転送結果を返す。`Streamable` オブジェクトの場合は `target:write(val)` を実行した上で **入力値 `val` をそのまま素通し（tee/tap）** する |
+| **`<<<` / `>>>`**（ビットシフト） | 左 | 整数ビット左・右シフト（複合代入 `<<<=` / `>>>=` 対応） | 比較演算子より高く、四則演算子より低い優先順位 |
+
+#### 演算子優先順位（低い順 → 高い順）
+
+| 優先順位 | 構文規則（EBNF） | 演算子 | 結合 | 役割 |
+| :--- | :--- | :--- | :--- | :--- |
+| 最低 | `assign_expr` | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<<=`, `>>>=` | 右 | 代入・複合代入 |
+| ↓ | `stream_expr` | `<<` | 左 | ストリーム出力（左辺ストリーム自身を返す） |
+| ↓ | `or_expr` / `and_expr` | `\|\|`, `&&` | 左 | 論理演算 |
+| ↓ | `equality_expr` / `relational_expr` | `==`, `!=`, `<`, `<=`, `>`, `>=` | 左 | 比較演算 |
+| ↓ | `pipe_expr` | `>>` | 左 | 順方向パイプライン（右辺の変換・転送結果を返す） |
+| ↓ | `shift_expr` | `<<<`, `>>>` | 左 | 整数ビット左・右シフト |
+| ↓ | `add_expr` / `mul_expr` | `+`, `-`, `*`, `/`, `%` | 左 | 四則演算 |
+| 最高 | `unary_expr` / `postfix_expr` | `!`, `~`, `.`, `:`, `[]`, `()` | — | 単項・アクセス・メッセージ送信（`:integer` 等） |
+
+#### パイプライン `>>` の右辺バインド規則
+
+| 右辺の形式 | 展開される意味 | 具体例 |
+| :--- | :--- | :--- |
+| **レシーバなしメッセージ**（`:msg` / `:integer` 等） | `val` をレシーバとしてメッセージ送信 | `"123" >> :integer` → `"123":integer` |
+| **モジュール関数・独立 `func`**（`ns:fn(args...)` / `fn(args...)`） | `val` を常に第 1 引数へ自動挿入（プレースホルダ `_` は設けない） | `s >> muton.str:replace("a", "b")` |
+| **`Streamable` オブジェクト**（`stdout`, `stderr`, `logger` 等） | `target:write(val)` を実行し、`val` を素通し（tee） | `"!" >> logger >> stdout` |
+| **`recover [(err)] { ... }`** | 直前までのチェーンで失敗したらロールバックし、ブロック内の `return` 値を採用 | `... >> :integer >> recover (err) { return 8080; }` |
 
 ```mutons
 import muton.streamable;
 
+// 1. ビットシフトとストリーム出力の併用（比較式に括弧が不要）
+var mask = 1 <<< 4;
+stdout << "mask=" << (mask >>> 1) << endl;
+stdout << 1 <<< 4 == 16 << endl;          // (stdout << ((1 <<< 4) == 16)) << endl と解釈
+
+// 2. ストリーム出力の中でパイプラインと型変換メッセージを連鎖
+stdout << "port=" << muton.env:get("PORT") >> muton.str:trim >> :integer << endl;
+
+// 3. Streamable への出力とパイプライン素通し (tee)
 logger {
     var buf = "";
     func write(v) {
-        buf = buf + (string)v;
+        buf = buf + v:string;
     }
 }
 
@@ -112,12 +147,43 @@ logger << "hello" << " " << "world";
 
 ---
 
-## 4. 型システム
+## 4. 型システムと明示的型変換メッセージ（`:type`）
 
-- **Julia 方式の動的型付け**:
+- **Julia 方式の動的型付け ＋ 暗黙の型変換の完全禁止（Fail-Fast）**:
   - プリミティブ型キーワード: `integer`（整数）, `float`（浮動小数点数）, `string`（文字列）, `bool`（真偽値）, `array`（配列）, `accessor`
   - 通常は `var i = 0;` のように型を省略し、コンパイラが型推論を行って IR に `: integer` / `: float` 等を付与する。
-  - コード中に `var i : integer = 0;` / `var ratio : float = 1.5;` のようにオプショナルな型サジェスチョンとして明示記載することも可能。
+  - **C 風前置キャスト（`(integer)x` / `(string)v` 等）は廃止**し、型変換はすべて明示的なメッセージ送信（`target:integer`, `target:string`, `val >> :integer` 等）に統一する。
+  - **暗黙の型変換の禁止と数値昇格の例外**:
+  - 変数宣言・引数・契約の `:T` では暗黙の型変換を一切禁止する（`var f:float = 1;` は Fail-Fast）。
+  - **四則演算と比較演算**では `integer` と `float` 間の数値昇格を許容する（例: `1 + 1.5 == 2.5`, `1 == 1.0` は `true`, `1 < 1.5` は `true`）。
+  - **条件式・論理演算（`if` / `while` / `for` / `condition` / `!` / `&&` / `||`）は `bool` 型のみ厳格受理**とし、非 `bool` 値の暗黙 truthy 変換は Fail-Fast とする。`&&` / `||` は短絡評価（左辺で結果が確定した場合は右辺を評価しない）を行う。
+
+### 4.1 `:T` の役割の分離（宣言位置 vs 式位置）
+
+| 出現位置 | 記述例 | 役割・振る舞い |
+| :--- | :--- | :--- |
+| **宣言位置**（変数・引数・契約） | `var a:integer = expr;` | 厳格な型制約 ＋ 型ヒント。右辺の型が一致しなければ暗黙変換せず Fail-Fast。LLVM JIT の型特化ヒントとしても機能する |
+| **式位置**（メッセージ送信） | `var a = "123":integer;` | 明示的な型変換メッセージ。値を対象型へ変換して返す。右辺の変換結果から左辺の型が推論されるため、冗長な型注釈を省ける |
+
+```mutons
+// NG: 暗黙の型変換は行わないため Fail-Fast
+var a:integer = "123";
+
+// OK: 明示的に型変換メッセージを送る（左辺の型は integer と推論）
+var a = "123":integer;
+
+// OK: パイプラインおよび recover との自然な連携
+var port = muton.env:get("PORT")
+    >> :integer
+    >> recover (err) { return 8080; };
+```
+
+### 4.2 メッセージ解決と Fail-Fast 基準
+- **L1 オーバーライド → L5 プリミティブ**: `:integer`, `:float`, `:string`, `:bool` は全オブジェクト共通プリミティブ（L5）として提供される一方、オブジェクト内に `func string { ... }` などを定義することで、カスタム表現への変換を L1 として自然にオーバーライドできる。
+- **変換不能な値は Fail-Fast**: `"abc":integer` のように変換できない値は Fail-Fast とし、`try` / `recover` で捕捉可能。
+- **暗黙の整形を行わない**: `" 123 ":integer` のように前後空白を含む文字列を勝手にトリムせずエラーとする（必要な場合は `muton.str:trim >> :integer` と明示する）。
+- **文字列から `:bool` への厳密パース**: `"true"` / `"false"` のみ受理し、それ以外の文字列（`"True"`, `" true "`, `"0"`, `""` 等）は Fail-Fast とする。
+- **情報欠落を伴う変換は Fail-Fast**: `3.9:integer` のように小数部を含む浮動小数点数から整数への変換は情報欠落を防ぐため Fail-Fast とする（小数部が 0 の `3.0:integer` のみ許容。切り捨て・丸めを行いたい場合は `3.9 >> muton.math:floor >> :integer` / `trunc` / `round` を明示する）。
 
 ---
 
@@ -160,34 +226,35 @@ logger << "hello" << " " << "world";
 - **`private`**（デフォルト）: ローカル限定。他の `mutonse`（gRPC 経由）からは不可視・アクセス不可。
 - **`protected`**: 既存データへのリモートアクセス（Read / Write）を公開するが、**リモートからのオブジェクト拡張（新規 `var` 追加）は禁止**する。
 - **`public`**: 既存データへのリモートアクセスに加え、**リモートからのオブジェクト拡張（`var mutonse.<id>.<ns>.<name> = ...;`）も許可**する（他ノードからは所有者プレフィックス `mutonse.<owner_id>.*` 付きでマウント）。
-- **`public share`**: 複数 `mutonse` ノード間で**統合共有名前空間**を宣言する（例：`public share SharedRoom { var count = 0; }`）。接続ノード間で `mutonse.<id>.` プレフィックスを付けず直接 `SharedRoom.*` として双方向同期される。
+- **`public shared`**: 複数 `mutonse` ノード間で**統合共有名前空間**を宣言する（例：`public shared SharedRoom { var count = 0; }`）。接続ノード間で `mutonse.<id>.` プレフィックスを付けず直接 `SharedRoom.*` として双方向同期される。
 - **不変性（`const` と `contract Freezable`）**:
   - `const X = 10;` / `const Defaults { ... }` は**解除不可の永続定数**（書き換え・削除・`:unfreeze` はすべて Fail-Fast）。
   - 可変オブジェクトは標準ライブラリ `std/muton/freezable.mtn`（`public contract Freezable { func freeze; func unfreeze; func is_frozen; }`）および組み込み `:freeze` / `:unfreeze` / `:is_frozen` により動的に書き込み保護・解除でき、凍結状態も Object Graph（Undo / `try / recover`）で管理される。
 ### 5.4 メッセージングと `func`（ファンクタ）
 - 任意のメモリ空間（オブジェクト）に対し `<target>:<func_name>` / `<target>:<func_name>(args...)` でメッセージ送信できる。
 - **`func` 定義の 2 形態と名前解決（内→外の 2 段階解決）**:
-  1. **バウンダリー内定義（固有メソッド）**: `SampleA { var num = 0; func Count { out << num; } }` — `SampleA` 内の `private` 変数にもアクセス可能。
-  2. **独立定義（汎用・ライブラリ拡張の主軸）**: `func Count<T> { out << T.count; }` — 元のオブジェクトを拡張せずに適用でき、`protected` なリモートオブジェクト（`mutonse.<id>.SampleB:Count`）にもそのまま使える。
-- **出力ストリーム `out << expr;`**: `func` 内で `out << ...;` に流した値がメッセージ式の評価結果となる（`stdout << SampleA:Count;` のようにストリーム連携可能）。
+  1. **バウンダリー内定義（固有メソッド）**: `SampleA { var num = 0; func Count { return num; } }` — `SampleA` 内の `private` 変数にもアクセス可能。
+  2. **独立定義（汎用・ライブラリ拡張の主軸）**: `func Count<T> { return T.count; }` — 元のオブジェクトを拡張せずに適用でき、`protected` なリモートオブジェクト（`mutonse.<id>.SampleB:Count`）にもそのまま使える。
+- **戻り値 `return expr;`**: `func` やパイプライン `recover` ブロックから単一値を返す記法はすべて `return expr;` に統一されています（`stdout << SampleA:Count;` のようにストリーム連携可能）。関数およびパイプライン `recover` ブロックの外で `return` を記述すると構文エラー（Fail-Fast）になります。
 - **推奨コーディングスタイル（must ではなく推奨。詳細は [coding-style.md](coding-style.md)）**:
   - **オブジェクト空間・変数・メッセージ / `func` 名**: 小文字スネークケース（`snake_case`、例: `user`, `shared_room`, `to_json`, `is_frozen`）。
   - **`contract` 名**: パスカルケース（`PascalCase`、例: `Serializable`, `Dictionary`, `Freezable`）。
   - **定数（`const` / 数学定数）**: 大文字スネークケース（`SCREAMING_SNAKE_CASE`、例: `const MAX_RETRY = 3;`, `muton.math:PI`）。
 - **メッセージ名前解決ルール（包含階層 L1 → L5 と明示修飾）**:
-  - 短縮呼び出し `target:selector(args...)` はローカルの包含階層を内から外へ探索する（**`public share` や結合メッシュへの暗黙ネットワーク探索は行わない**）：
+  - 短縮呼び出し `target:selector(args...)` はローカルの包含階層を内から外へ探索する（**`public shared` や結合メッシュへの暗黙ネットワーク探索は行わない**）：
     1. **L1（対象オブジェクト固有）**: `target` 自身のモジュール内 `func` / 固有 Rust ネイティブ / 固有 Wasm / 固有 gRPC プラグイン
     2. **L2 / L3（現在ブロック・現在スクリプト）**: 現在のスクリプトファイル／REPL 内で定義された独立 `func<T>`
     3. **L4（`import` ライブラリ）**: `import` された独立 `func<T>`（`.mtn` / ネイティブ / Wasm / gRPC は対等）。**複数の兄弟ライブラリに同名定義がある場合は後勝ちせず `AmbiguousMessage` で即停止（Fail-Fast）**
     4. **L5（全オブジェクト共通プリミティブ）**: `:ls`, `:count`, `:keys`, `:delete`, `:serialize`, `:restore`, `:freeze`, `:unfreeze`, `:is_frozen` 等
-  - **明示修飾呼び出し `target:namespace.selector(args...)`**（例：`User:muton.serializable.to_text`, `Item:pkg.alpha.tag`）: 階層探索をバイパスして指定バウンダリーの関数を直接呼び出す（兄弟衝突の解消・L1 バイパス・`public share` の明示コールに使用）。
+  - **明示修飾呼び出し `target:namespace.selector(args...)`**（例：`User:muton.serializable.to_text`, `Item:pkg.alpha.tag`）: 階層探索をバイパスして指定バウンダリーの関数を直接呼び出す（兄弟衝突の解消・L1 バイパス・`public shared` の明示コールに使用）。
+    - **`:` 直後の `.` の解釈規則**: `:` の直後に続く `.` は常に明示修飾名前空間（ADR-002）として解釈される。メッセージ送信の戻り値に対して `.` アクセスを行いたい場合は、`obj:msg().field` のように `()` を明示する（または `(obj:msg).field` と記述する）。
 - **構造的契約（`contract`）**: `contract Countable { var count : integer; }` のように必須フィールド（＋型）や必須 `func` を宣言し、`func read<T : Countable> { ... }` と制約を付けられる。対象オブジェクトが契約を満たさない場合は本体実行前に即座に停止する。
 
 ### 5.5 トランザクショナル動的エラー回復（`try` / `retry` / `recover`）
 - `muton` は `throw exception` による大域ジャンプを持たない。通常スクリプト実行（非 REPL）において**唯一発生する自動ロールバック機構**であり、エラー発生時は必ず**ブロック実行前のクリーンな状態へロールバック**した上で、回復修飾子が付与されている場合のみ `recover` ブロックを実行する：
   1. `try { ... } recover (err) { ... }` — 失敗時に途中変更をすべてロールバックし、`err`（`err.message`, `err.attempts`）を受け取って回復処理を実行。
   2. `retry(N) { ... } [recover (err) { ... }]` — 各失敗ごとに実行前状態へロールバックして最大 `N` 回まで再試行。全試行失敗時は `recover`（省略時は Fail-Fast 停止）。
-  3. `expr >> ... >> recover (err) { ... }` — パイプライン途中での失敗をロールバックし、`out << ...;` でフォールバック値を返す。
+  3. `expr >> ... >> recover (err) { return fallback; }` — パイプライン途中での失敗をロールバックし、`return` 文でフォールバック値を返す。
 
 ---
 

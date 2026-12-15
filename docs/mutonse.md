@@ -65,7 +65,7 @@
 - 同一マシン内（およびネットワーク上）で公開起動した `mutonse` 同士は **gRPC**（Rust 実装: `tonic` + `prost`）で相互通信する。
 - 公開レベルが `public` のオブジェクトは、他の `mutonse` からも gRPC 経由で取得・変更できる。
 - **オブジェクトメッシュ（Object Mesh）と同期モデル**:
-  - `public` オブジェクトは他ノードから `mutonse.<owner_id>.*` としてマウント（所有者明示型）、`public share` 宣言された名前空間はプレフィックスなしの統合名前空間として複数 `mutonse` 間で双方向ジョイン同期される（更新・`:delete` 削除・`:freeze`/`:unfreeze` 凍結状態のすべてを伝搬）。
+  - `public` オブジェクトは他ノードから `mutonse.<owner_id>.*` としてマウント（所有者明示型）、`public shared` 宣言された名前空間はプレフィックスなしの統合名前空間として複数 `mutonse` 間で双方向ジョイン同期される（更新・`:delete` 削除・`:freeze`/`:unfreeze` 凍結状態のすべてを伝搬）。
   - **プロトコル分離とクリーンアップ**: プラグイン呼び出しは最小の単一 RPC サービス `MutonPlugin`（`CallMessage`）に分離し、エンジン終了時のローカルレジストリ自動削除・`:unregister` サービス離脱ゴシップ・ピア切断時（`:disconnect` 含む）の自動クリーンアップを備える。
   - **新旧判定（HLC `u64`）**: 上位 48bit（Unix ms）＋下位 16bit（論理カウンタ）の Hybrid Logical Clock と `origin_engine_id` による全順序 LWW で、バージョン番号の爆発や再起動時の逆行なしに古い更新を自動無視する。
   - **競合検知（ETag 64bit コンテンツハッシュ）**: 値と凍結状態から決定的に算出する ETag を `PutObjectRequest.expected_etag` に添えることで、楽観的ロック（CAS）による競合検知→Fail-Fast（`retry / recover` での再試行）を実現する。
@@ -109,6 +109,6 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 
 - **ユーザー別ランタイム領域**: Windows は `%LOCALAPPDATA%\muton\`、Unix は `$HOME/.muton/`（`0700`/`0600`）配下に `profiles/<name>.conf`、`state/<engine_id>.bin`、`run/<engine_id>.token`、`logs/<engine_id>.log` を分離配置する。
 - **Bearer トークン認証（Phase 1）**: `Engine` 起動時に 256-bit ランダム管理トークンを生成し `run/<engine_id>.token` へ書き出す。`ExecCommand` / `ExecSnippet` の gRPC 呼び出しでは `authorization: Bearer <token>` の検証を必須とする（`muton_cli` はローカルのトークンファイルを自動読み込み、`--token` / `MUTON_ADMIN_TOKEN` 指定も可）。
-- **グレースフル終了（`Engine::graceful_shutdown`）**: `Ctrl+C` または認証済み `:shutdown`（`muton_cli stop`）を受け取ると、進行中 gRPC をドレインしたうえで **① `public share` 最新状態のピアフラッシュ → ② オーナーサービスの `unregister` ＆ `LeavePeer` RPC 送信（相手側の `mutonse.<peer_id>.*` マウント削除）→ ③ `save_state` → ④ エンドポイント・トークン削除** を順に実行する。
+- **グレースフル終了（`Engine::graceful_shutdown`）**: `Ctrl+C` または認証済み `:shutdown`（`muton_cli stop`）を受け取ると、進行中 gRPC をドレインしたうえで **① `public shared` 最新状態のピアフラッシュ → ② オーナーサービスの `unregister` ＆ `LeavePeer` RPC 送信（相手側の `mutonse.<peer_id>.*` マウント削除）→ ③ `save_state` → ④ エンドポイント・トークン削除** を順に実行する。
 - **起動プロファイル（`--profile <name>`）**: 標準プロファイル `default` を中心とし、`muton_cli` が非 `permanent` で起動した `muton_se` は `:quit` / EOF 時に自動でグレースフル終了する。
 - **構造化イベントログ**: `EventLogger` によりライフサイクル・認証・メッシュ・管理コマンドをリングバッファ（512 件）および `logs/<engine_id>.log` に記録し、`-v`/`--verbose`/`--log-level` で制御、`:logs [N]` および `muton_cli logs` で参照できる。

@@ -228,10 +228,14 @@ pub enum AssignOp {
     MulAssign,
     DivAssign,
     ModAssign,
+    ShlAssign,
+    ShrAssign,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
+    StreamOut,
+    Pipe,
     Or,
     And,
     Eq,
@@ -272,10 +276,6 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     Unary {
         op: UnaryOp,
-        expr: Box<Expr>,
-    },
-    Cast {
-        type_name: String,
         expr: Box<Expr>,
     },
     Binary {

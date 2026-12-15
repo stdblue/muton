@@ -1,0 +1,44 @@
+// muton Example: Stream (`<<`), Pipeline (`>>`), Bit-shift (`<<<` / `>>>`), and `return`
+import muton.io.console;
+import muton.str;
+import muton.streamable;
+
+func sub(a, b) {
+    return a - b;
+}
+
+logger {
+    var buf = "";
+    func write(v) {
+        buf = buf + v:string;
+    }
+    func string {
+        return "Logger(" + buf + ")";
+    }
+}
+
+// 1. 3-character bit shifts & compound assignments; no parentheses needed around `==` inside `<<`
+var mask = 1 <<< 4;
+mask >>>= 1;
+mask <<<= 1;
+stdout << "mask=" << mask << ", check=" << 1 <<< 4 == 16 << endl;
+
+// 2. Pipeline (`>>`) inside `<<` with receiverless `:integer` conversion message
+stdout << "port=" << "  8080  " >> muton.str:trim >> :integer << endl;
+
+// 3. Thread-first auto-insertion into 1st argument
+var replaced = "foo-bar-foo" >> muton.str:replace("foo", "baz");
+var sub_first = 10 >> sub(3);
+stdout << "replaced=" << replaced << ", sub=" << sub_first << endl;
+
+// 4. Streamable `<<` chaining and `>>` tee/tap passthrough
+logger << "[log] ";
+"hello" >> logger >> stdout;
+stdout << endl;
+stdout << "logger.buf=" << logger.buf << ", custom=" << logger:string << endl;
+
+// 5. Inline pipeline recovery with `return`
+var fallback_port = "invalid"
+    >> :integer
+    >> recover (err) { return 8080; };
+stdout << "fallback_port=" << fallback_port << endl;

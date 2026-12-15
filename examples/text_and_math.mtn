@@ -15,6 +15,6 @@ var formatted = raw_log
 stdout << "Users: " << formatted << endl;
 
 var scores = [72, 85, 90, 95, 88];
-stdout << "Mean: " << (scores >> muton.math:mean)
-       << ", StdDev: " << (scores >> muton.math:stddev)
+stdout << "Mean: " << scores >> muton.math:mean
+       << ", StdDev: " << scores >> muton.math:stddev
        << ", GCD(48,18): " << muton.math:gcd(48, 18) << endl;

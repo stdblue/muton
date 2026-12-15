@@ -277,7 +277,7 @@ impl Engine {
     }
 
     /// Execute the full graceful shutdown sequence (Issue #2):
-    /// 1. Flush latest `public share` object states (value + HLC + freeze state) to connected peers.
+    /// 1. Flush latest `public shared` object states (value + HLC + freeze state) to connected peers.
     /// 2. Unregister all mesh services owned by this engine and notify connected peers of departure.
     /// 3. Persist local root state snapshot (if a state file is configured).
     /// 4. Clean up local endpoint discovery entry and admin token file.
@@ -289,7 +289,7 @@ impl Engine {
 
         let peers_snapshot = self.peers.read().expect("peers lock poisoned").clone();
         if !peers_snapshot.is_empty() {
-            // 1. Collect all local `public share` objects to flush to peers
+            // 1. Collect all local `public shared` objects to flush to peers
             let shared_items: Vec<(String, Value, u64, bool)> = {
                 let g = self.graph.read().expect("object graph poisoned");
                 g.snapshot()
@@ -1332,7 +1332,7 @@ impl Engine {
         self.hlc.tick()
     }
 
-    /// Return whether an object path belongs to a unified `public share` namespace.
+    /// Return whether an object path belongs to a unified `public shared` namespace.
     pub fn is_shared(&self, path: &str) -> bool {
         self.graph
             .read()
@@ -2198,18 +2198,18 @@ mod tests {
                 SampleA {
                     var num = 42;
                     func Count {
-                        out << num;
+                        return num;
                     }
                 }
                 public SampleB {
                     var count = 7;
                 }
                 func Count<T> {
-                    out << T.count;
+                    return T.count;
                 }
                 func Add<T>(n) {
                     T.count += n;
-                    out << T.count;
+                    return T.count;
                 }
                 stdout << SampleA:Count << "," << SampleB:Count << "," << SampleB:Add(5);
                 "#,
@@ -2239,7 +2239,7 @@ mod tests {
                     var num = 1;
                 }
                 func ReadCount<T : Countable> {
-                    out << T.count;
+                    return T.count;
                 }
                 "#,
             )
@@ -2272,7 +2272,7 @@ mod tests {
             contract HasVal { var val : integer; }
             func Double<T : HasVal> {
                 T.val = T.val * 2;
-                out << T.val;
+                return T.val;
             }
             "#,
         )
@@ -2359,11 +2359,11 @@ mod tests {
                 public greeter {
                     var prefix = "Hello, ";
                     func Greet(name) {
-                        out << prefix + name + "!";
+                        return prefix + name + "!";
                     }
                 }
                 func Multiply(a, b) {
-                    out << a * b;
+                    return a * b;
                 }
                 "#,
             )
@@ -2400,13 +2400,13 @@ mod tests {
             .unwrap();
         assert_eq!(out2.stdout, "Hello, mesh!");
 
-        // 3. Forward pipeline `>>`: `"Hello, mutons!" >> ext.curl:Post("https://example.com") >> stdout;`
+        // 3. Forward pipeline `>>` (thread-first: `"Hello, mutons!"` is inserted as 1st arg `body`)
         plugin_engine
             .run_source(
                 r#"
                 public curl {
-                    func Post(url, body) {
-                        out << "POST " + url + " [" + body + "]";
+                    func Post(body, url) {
+                        return "POST " + url + " [" + body + "]";
                     }
                 }
                 "#,
@@ -2451,8 +2451,8 @@ mod tests {
                 "#,
             )
             .unwrap();
-        // `100 >> wasm.math:div(4)` passes (4, 100) -> 4/100=0; let's test direct call & pipeline
-        assert_eq!(out.stdout, "42 / 0");
+        // `100 >> wasm.math:div(4)` inserts 100 as 1st arg -> 100/4=25
+        assert_eq!(out.stdout, "42 / 25");
 
         let out2 = engine
             .run_source(r#"stdout << wasm.math:div(100, 4);"#)
@@ -2526,7 +2526,7 @@ mod tests {
             .run_source(
                 r#"
                 func Ping {
-                    out << "pong from service mesh";
+                    return "pong from service mesh";
                 }
                 "#,
             )
@@ -2562,7 +2562,7 @@ mod tests {
             .run_source(
                 r#"
                 func Ping {
-                    out << "pong over network";
+                    return "pong over network";
                 }
                 "#,
             )
@@ -2842,7 +2842,7 @@ mod tests {
                     var name = "Alice";
                     var secret = "top_secret";
                     func serialize {{
-                        out << "MUTON_TEXT_V1\nname=s:\"Alice\"\n";
+                        return "MUTON_TEXT_V1\nname=s:\"Alice\"\n";
                     }}
                 }}
 
@@ -3013,7 +3013,7 @@ mod tests {
                     >> Config:load_json
                     >> recover (err) {
                         Config:set("host", "localhost");
-                        out << "fallback_used";
+                        return "fallback_used";
                     };
 
                 stdout << res << "|" << Config.host;
@@ -3037,7 +3037,7 @@ mod tests {
                 var p = muton.math:pow(2, 10);
                 var g = muton.math:gcd(48, 18);
                 var d = muton.math:dot([1, 2, 3], [4, 5, 6]);
-                var safe_sq = -9 >> muton.math:sqrt >> recover (err) { out << 0; };
+                var safe_sq = -9 >> muton.math:sqrt >> recover (err) { return 0; };
                 var pi_ok = muton.math:PI > 3.14;
 
                 stdout << avg << "|" << sd << "|" << p << "|" << g << "|" << d << "|" << safe_sq << "|" << pi_ok;
@@ -3140,10 +3140,10 @@ mod tests {
                 // env:get and bracket indexing `muton.env[key]` both integrate with `>> recover`
                 var missing = "__MUTON_DEFINITELY_UNSET_VAR__"
                     >> muton.env:get
-                    >> recover (err) { out << "fallback_env"; };
+                    >> recover (err) { return "fallback_env"; };
                 var key_var = "__MUTON_DEFINITELY_UNSET_VAR__";
                 var missing_idx = muton.env[key_var]
-                    >> recover (err) { out << "fallback_idx"; };
+                    >> recover (err) { return "fallback_idx"; };
                 var path_val = muton.env["PATH"];
                 // `muton.env` also satisfies `contract Dictionary` from `muton.collection`!
                 var has_path = muton.env:has("PATH");
@@ -3171,7 +3171,7 @@ mod tests {
         node_a
             .run_interactive(
                 r#"
-                public share SharedRoom {
+                public shared SharedRoom {
                     var count = 10;
                     var topic = "init";
                 }
@@ -3218,7 +3218,7 @@ mod tests {
         node_a
             .run_interactive(
                 r#"
-                public share SharedState {
+                public shared SharedState {
                     var versioned = "v1";
                     var temp = "ephemeral";
                 }
@@ -3291,7 +3291,7 @@ mod tests {
             Some(Value::String("v2".to_string()))
         );
 
-        // 3. Delete propagation across `public share`
+        // 3. Delete propagation across `public shared`
         node_a
             .run_interactive(r#"SharedState:delete("temp");"#)
             .unwrap();
@@ -3306,7 +3306,7 @@ mod tests {
         node_a
             .run_interactive(
                 r#"
-                public share SharedCfg {
+                public shared SharedCfg {
                     var host = "localhost";
                 }
                 "#,
@@ -3327,7 +3327,7 @@ mod tests {
         // Node B initially discovered `ext.temp_svc`
         assert!(node_b.resolve_service("ext.temp_svc").is_some());
 
-        // 1. Freeze / Unfreeze propagates across `public share`
+        // 1. Freeze / Unfreeze propagates across `public shared`
         node_a.run_interactive("SharedCfg:freeze;").unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let frozen_on_b = node_b
@@ -3371,7 +3371,7 @@ mod tests {
             pkg.join("alpha.mtn"),
             r#"
             public func tag<T> {
-                out << "alpha:" + (string)T.val;
+                return "alpha:" + T.val:string;
             }
             "#,
         )
@@ -3380,7 +3380,7 @@ mod tests {
             pkg.join("beta.mtn"),
             r#"
             public func tag<T> {
-                out << "beta:" + (string)T.val;
+                return "beta:" + T.val:string;
             }
             "#,
         )
@@ -3401,7 +3401,7 @@ mod tests {
                 OwnedItem {
                     var val = 7;
                     func tag {
-                        out << "owned:" + (string)val;
+                        return "owned:" + val:string;
                     }
                 }
                 "#,
@@ -3431,7 +3431,7 @@ mod tests {
             .run_interactive(
                 r#"
                 func tag<T> {
-                    out << "local:" + (string)T.val;
+                    return "local:" + T.val:string;
                 }
                 stdout << Item:tag << "|" << Item:pkg.alpha.tag;
                 "#,
@@ -3636,7 +3636,7 @@ mod tests {
                     i += 1;
                     condition i != 4;
                     var step = i * 10;
-                    log = log + (string)step + ",";
+                    log = log + step:string + ",";
                     define var i = 0;
                 }
                 stdout << log;
@@ -3677,7 +3677,7 @@ mod tests {
                 logger {
                     var buf = "";
                     func write(v) {
-                        buf = buf + (string)v;
+                        buf = buf + v:string;
                     }
                 }
 
@@ -3694,8 +3694,8 @@ mod tests {
                 // 3. Contract-constrained generic functor using `T << ...`
                 logger:emit_twice("*");
 
-                // 4. Regular integer bit-shifts remain unaffected
-                var shifted = 1 << 4;
+                // 4. Integer bit-shifts use dedicated 3-char operators `<<<` / `>>>`
+                var shifted = 1 <<< 4;
 
                 stdout << logger.buf << "|" << relayed << "|" << shifted;
                 "#,
@@ -3852,7 +3852,7 @@ mod tests {
             node_a
                 .run_source(
                     r#"
-                    public share cluster { var val = 10; }
+                    public shared cluster { var val = 10; }
                     public solo { var x = 1; }
                     "#,
                 )
@@ -3860,7 +3860,7 @@ mod tests {
             node_a.register_mesh_service("svc_a", "http://127.0.0.1:59999");
 
             node_b
-                .run_source("public share cluster { var val = 0; }")
+                .run_source("public shared cluster { var val = 0; }")
                 .unwrap();
 
             let (addr_a, handle_a) = node_a
@@ -3967,14 +3967,14 @@ mod tests {
                     var score : float;
                 }
                 func show<T : Metric> {
-                    out << (string)T.rank + ":" + (string)T.score;
+                    return T.rank:string + ":" + T.score:string;
                 }
                 item {
                     var rank : integer = 0;
                     var score : float = 0.0;
                 }
-                item.rank = (integer)"7";
-                item.score = (float)"3.5";
+                item.rank = "7":integer;
+                item.score = "3.5":float;
                 stdout << item:show;
                 "#,
             )
@@ -3993,9 +3993,179 @@ mod tests {
         );
         assert!(bad.is_err());
 
-        // Legacy `real` cast is no longer supported
+        // Legacy `real` cast is no longer supported; lossy float->integer conversion fails fast
         assert!(Value::Int(1).cast_to("real").is_err());
         assert_eq!(Value::Int(1).cast_to("float").unwrap(), Value::Float(1.0));
-        assert_eq!(Value::Float(2.9).cast_to("integer").unwrap(), Value::Int(2));
+        assert_eq!(Value::Float(3.0).cast_to("integer").unwrap(), Value::Int(3));
+        assert!(Value::Float(2.9).cast_to("integer").is_err());
+    }
+
+    #[test]
+    fn stream_pipe_bitshift_return_and_placeholder_semantics() {
+        let engine = Engine::new("local");
+        let std_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        engine.add_search_path(std_dir);
+
+        let out = engine
+            .run_source(
+                r#"
+                import muton.str;
+                import muton.streamable;
+
+                func sub(a, b) {
+                    return a - b;
+                }
+
+                logger {
+                    var buf = "";
+                    func write(v) {
+                        buf = buf + v:string;
+                        return "ignored_return_value";
+                    }
+                }
+
+                // 1. 3-char bit shifts & compound assignments + precedence with `<<` and `==`
+                var mask = 1 <<< 4;
+                mask >>>= 1;
+                mask <<<= 1;
+                stdout << "mask=" << mask << "|eq=" << (1 <<< 4 == 16) << "|noparen=" << 1 <<< 4 == 16;
+
+                // 2. Receiverless `:integer` message & thread-first pipeline inside `<<`
+                stdout << "|port=" << "  8080  " >> muton.str:trim >> :integer;
+
+                // 3. Thread-first `muton.str:replace` and standalone `func`
+                var replaced = "a-b-a" >> muton.str:replace("a", "x");
+                var sub_first = 10 >> sub(3);
+                stdout << "|" << replaced << "|" << sub_first;
+
+                // 4. Streamable tee/tap: `val >> logger >> stdout` passes `val` through even if `write` returns non-null
+                stdout << "|tee=";
+                "hello" >> logger >> stdout;
+                stdout << "|log=" << logger.buf;
+
+                // 5. `recover (err) { return ...; }` and `a >> b == c` without parentheses
+                var fallback = "not_a_number" >> :integer >> recover (err) { return 9090; };
+                stdout << "|fb=" << fallback << "|cmp=" << "  ok  " >> muton.str:trim == "ok";
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "mask=16|eq=true|noparen=true|port=8080|x-b-x|7|tee=hello|log=hello|fb=9090|cmp=true"
+        );
+
+        // 6. Integer `<<` and `>>` must fail fast (must use `<<<` / `>>>`)
+        assert!(engine.run_source("var x = 1 << 4;").is_err());
+        assert!(engine.run_source("var x = 16 >> 2;").is_err());
+
+        // 7. `out <<` is removed and must fail fast
+        assert!(engine
+            .run_source(
+                r#"
+                func legacy {
+                    out << 42;
+                }
+                legacy();
+                "#
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn explicit_type_messages_no_implicit_conversion_and_l1_override() {
+        let engine = Engine::new("local");
+
+        // 1. Implicit conversion at declaration / parameter / reassignment must Fail-Fast
+        assert!(engine.run_source(r#"var a:integer = "123";"#).is_err());
+        assert!(engine.run_source(r#"var f:float = 1;"#).is_err());
+        assert!(engine
+            .run_source(r#"var a:integer = 10; a = "20";"#)
+            .is_err());
+        assert!(engine
+            .run_source(
+                r#"
+                func take_int(x:integer) { return x; }
+                take_int("42");
+                "#
+            )
+            .is_err());
+        assert!(engine
+            .run_source(r#"box { var count:integer = "nope"; }"#)
+            .is_err());
+
+        // 2. C-style prefix cast is removed
+        assert!(engine.run_source(r#"var x = (integer)"123";"#).is_err());
+
+        // 3. No implicit trimming, strict string->bool parsing, and no lossy float->integer conversion
+        assert!(engine.run_source(r#"var x = " 123 ":integer;"#).is_err());
+        assert!(engine.run_source(r#"var x = " 1.5 ":float;"#).is_err());
+        assert!(engine.run_source(r#"var x = "abc":integer;"#).is_err());
+        assert!(engine.run_source(r#"var x = 3.9:integer;"#).is_err());
+        assert!(engine.run_source(r#"var x = " true ":bool;"#).is_err());
+        assert!(engine.run_source(r#"var x = "True":bool;"#).is_err());
+        assert!(engine.run_source(r#"var x = "0":bool;"#).is_err());
+        assert!(engine.run_source(r#"var x = "":bool;"#).is_err());
+
+        // 4. Explicit `:type` messages, `muton.str:trim >> :integer`, `muton.math:floor >> :integer`, `recover`, and L1 `func string` override
+        let out = engine
+            .run_source(
+                r#"
+                import muton.str;
+                import muton.math;
+
+                user {
+                    var name = "Alice";
+                    func string {
+                        return "User(" + name + ")";
+                    }
+                }
+
+                var a = "123":integer;
+                var b = "  456  " >> muton.str:trim >> :integer;
+                var c = "abc":integer >> recover (err) { return -1; };
+                var d = 3.9 >> muton.math:floor >> :integer;
+                var e = 3.0:integer;
+                var bt = "true":bool;
+                var bf = "false":bool;
+                stdout << a << "|" << b << "|" << c << "|" << d << "|" << e << "|" << bt << "|" << bf << "|" << user:string << "|" << user >> :string;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "123|456|-1|3|3|true|false|User(Alice)|User(Alice)");
+
+        // 5. Numeric promotion in arithmetic & comparison (`1 == 1.0` and `1 < 1.5` are true)
+        let num_out = engine
+            .run_source(
+                r#"
+                stdout << (1 + 1.5 == 2.5) << "|" << (1 == 1.0) << "|" << (1 != 1.0)
+                       << "|" << (1 < 1.5) << "|" << ([1] == [1.0]);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(num_out.stdout, "true|true|false|true|true");
+
+        // 6. Strict `bool`-only conditions & logical operators (no implicit truthy conversion)
+        assert!(engine.run_source("if (1) {}").is_err());
+        assert!(engine.run_source(r#"if ("abc") {}"#).is_err());
+        assert!(engine.run_source("while (1) { break; }").is_err());
+        assert!(engine.run_source("loop { condition 1; break; }").is_err());
+        assert!(engine.run_source("var x = !1;").is_err());
+        assert!(engine.run_source("var x = 1 && true;").is_err());
+        assert!(engine.run_source("var x = false || 0;").is_err());
+
+        // 7. Short-circuit evaluation for `&&` / `||`
+        let sc_out = engine
+            .run_source(
+                r#"
+                var a = false && (1 / 0 == 0);
+                var b = true || (1 / 0 == 0);
+                stdout << a << "|" << b;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(sc_out.stdout, "false|true");
     }
 }
