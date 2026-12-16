@@ -57,7 +57,8 @@ pub fn value_to_proto(v: &Value) -> pb::ValueProto {
         Value::Float(f) => pb::value_proto::Kind::FloatVal(*f),
         Value::String(s) => pb::value_proto::Kind::StringVal(s.clone()),
         Value::Bool(b) => pb::value_proto::Kind::BoolVal(*b),
-        Value::Null => pb::value_proto::Kind::NullVal(true),
+        // ADR-011: ValueProto.null_val is reserved exclusively for internal Void representation
+        Value::Void => pb::value_proto::Kind::NullVal(true),
         Value::Array(items) => pb::value_proto::Kind::ArrayVal(pb::ValueList {
             items: items.iter().map(value_to_proto).collect(),
         }),
@@ -71,7 +72,7 @@ pub fn proto_to_value(p: &pb::ValueProto) -> Value {
         Some(pb::value_proto::Kind::FloatVal(f)) => Value::Float(*f),
         Some(pb::value_proto::Kind::StringVal(s)) => Value::String(s.clone()),
         Some(pb::value_proto::Kind::BoolVal(b)) => Value::Bool(*b),
-        Some(pb::value_proto::Kind::NullVal(_)) | None => Value::Null,
+        Some(pb::value_proto::Kind::NullVal(_)) | None => Value::Void,
         Some(pb::value_proto::Kind::ArrayVal(list)) => {
             Value::Array(list.items.iter().map(proto_to_value).collect())
         }
@@ -1133,7 +1134,7 @@ pub async fn call_remote_message(
             .result
             .as_ref()
             .map(proto_to_value)
-            .unwrap_or(Value::Null))
+            .unwrap_or(Value::Void))
     } else {
         Err(resp.error)
     }

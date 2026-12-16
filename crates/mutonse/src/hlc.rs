@@ -115,7 +115,7 @@ pub fn compute_etag(value: Option<&Value>, is_frozen: bool) -> u64 {
     }
     fn feed_val(h: &mut u64, v: &Value) {
         match v {
-            Value::Null => feed(h, &[0]),
+            Value::Void => feed(h, &[0]),
             Value::Bool(b) => feed(h, &[1, u8::from(*b)]),
             Value::Int(n) => {
                 feed(h, &[2]);

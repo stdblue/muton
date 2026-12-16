@@ -97,7 +97,7 @@ pub fn run_program(
                             Some(Literal::Float(f)) => Value::Float(*f),
                             Some(Literal::String(s)) => Value::String(s.clone()),
                             Some(Literal::Bool(b)) => Value::Bool(*b),
-                            Some(Literal::Null) | None => Value::Int(0),
+                            None => Value::Int(0),
                         };
                         if let Some(expected) = &v.explicit_type {
                             if v.init_literal.is_some()

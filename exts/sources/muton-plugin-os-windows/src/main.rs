@@ -194,7 +194,7 @@ fn expect_str<'a>(fn_name: &str, args: &'a [Value], idx: usize) -> Result<&'a st
 
 fn opt_str<'a>(fn_name: &str, args: &'a [Value], idx: usize) -> Result<Option<&'a str>, String> {
     match args.get(idx) {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(Value::Void) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(other) => Err(format!(
             "{fn_name}: argument {} must be string or null, got {other:?}",
@@ -216,7 +216,7 @@ fn expect_u32(fn_name: &str, args: &[Value], idx: usize) -> Result<u32, String> 
 
 fn extract_exec_args(args: &[Value]) -> Result<Vec<String>, String> {
     match args.get(1) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+        None | Some(Value::Void) => Ok(Vec::new()),
         Some(Value::Array(items)) if args.len() == 2 => {
             Ok(items.iter().map(|v| v.to_string()).collect())
         }

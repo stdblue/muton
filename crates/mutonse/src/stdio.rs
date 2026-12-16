@@ -50,4 +50,31 @@ impl StdioContext {
             Ok(Some(buf))
         }
     }
+
+    /// Check whether `stdin` has reached EOF without consuming buffered bytes (ADR-011).
+    pub fn is_eof(&self) -> Result<bool, RuntimeError> {
+        let mut guard = self.custom_stdin.lock().expect("stdin mutex poisoned");
+        if let Some(reader) = guard.as_mut() {
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| RuntimeError::new(format!("stdin eof check failed: {e}")))?;
+            Ok(buf.is_empty())
+        } else {
+            let stdin = io::stdin();
+            let mut lock = stdin.lock();
+            let buf = lock
+                .fill_buf()
+                .map_err(|e| RuntimeError::new(format!("stdin eof check failed: {e}")))?;
+            Ok(buf.is_empty())
+        }
+    }
+
+    /// Read all remaining lines from `stdin` into a `Vec<String>` (preserving trailing newlines, ADR-011).
+    pub fn read_all_lines(&self) -> Result<Vec<String>, RuntimeError> {
+        let mut lines = Vec::new();
+        while let Some(line) = self.read_line()? {
+            lines.push(line);
+        }
+        Ok(lines)
+    }
 }

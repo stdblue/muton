@@ -194,7 +194,7 @@ mod imp {
     fn value_to_variant(val: &Value, table: &BTreeMap<u64, ComEntry>) -> Result<VariantGuard, String> {
         let mut vg = VariantGuard::empty();
         match val {
-            Value::Null => {
+            Value::Void => {
                 vg.0.Anonymous.Anonymous.vt = VT_NULL;
             }
             Value::Bool(b) => {
@@ -316,7 +316,7 @@ mod imp {
         }
 
         match vt {
-            VT_EMPTY | VT_NULL => Ok(Value::Null),
+            VT_EMPTY | VT_NULL => Ok(Value::Void),
             VT_BOOL => Ok(Value::Bool(
                 unsafe { var.Anonymous.Anonymous.Anonymous.boolVal } != VARIANT_FALSE,
             )),
@@ -353,7 +353,7 @@ mod imp {
             VT_DISPATCH => {
                 let raw = unsafe { var.Anonymous.Anonymous.Anonymous.pdispVal };
                 if raw.is_null() {
-                    return Ok(Value::Null);
+                    return Ok(Value::Void);
                 }
                 let ptr = ComPtr(raw);
                 unsafe { ptr.add_ref() };
@@ -371,7 +371,7 @@ mod imp {
             VT_UNKNOWN => {
                 let raw = unsafe { var.Anonymous.Anonymous.Anonymous.punkVal };
                 if raw.is_null() {
-                    return Ok(Value::Null);
+                    return Ok(Value::Void);
                 }
                 // Try QI to IDispatch without stealing ownership of var's ref
                 let vtbl = unsafe { *(raw as *const *const IUnknownVtbl) };
@@ -512,7 +512,7 @@ mod imp {
 
     fn value_to_json(val: &Value) -> String {
         match val {
-            Value::Null => "null".to_string(),
+            Value::Void => "null".to_string(),
             Value::Bool(b) => b.to_string(),
             Value::Int(n) => n.to_string(),
             Value::Float(f) => {

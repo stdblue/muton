@@ -77,7 +77,7 @@
 
 - **ステータス**: 確定（不採用）
 - **決定内容**:
-  - 言語コアのプリミティブ型（`integer`, `float`, `string`, `bool`, `array`, `null`）に **`id` 型は追加しない**。
+  - 言語コアのプリミティブ型（`integer`, `float`, `string`, `bool`, `array`。ADR-011 により `null` は廃止）に **`id` 型は追加しない**。
   - 識別子やキー経由で対象バウンダリーを直接読み書きする**透過的デリファレンス構文（`id.field = ...` / `id->field` 等）も一切導入しない**。
   - グラフ構造の多対多リレーションや外部リソースのハンドル管理が必要な場合は、**通常の文字列／数値キー（または標準ライブラリ／契約上の型付きキー）** を値として保持し、対象を所有する親バウンダリーに対する**明示的ルックアップ（例：`users[uid]`）** でアクセスする方針とする。
 - **理由**:
@@ -156,7 +156,7 @@
 
 ## ADR-009: `public shared` における責任グループ（Steward）モデルと Rendezvous Hashing による分散調停
 
-- **ステータス**: Draft（提案）
+- **ステータス**: 確定（`v0.2.0` 向けコア構文・内部 `Void` 分離・`stdin` EOF/`is_eof`/`lines`・`muton.json.NULL` を適用／`muton.db.NULL` は `v0.8.0` 向け）
 - **対象マイルストーン**: v0.8.0（オブジェクトメッシュの耐障害性・永続性・サービスメッシュ形成）
 - **関連ドキュメント**: [mutonse.md](mutonse.md), [roadmap.md](roadmap.md), ADR-006
 
@@ -327,6 +327,115 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   - `err.code` のシステムコード体系（名前空間一覧）および `err.facts` のスキーマ定義は、`v0.2.0`〜`v1.0.0` の LSP 実装に向けて段階的に標準化し、`v1.0.0` で凍結する必要がある。
   - `switch` の `case` で `const` バウンダリーの定数パスを受理するための静的定数チェック規則を [muton-script.md](muton-script.md) および [grammar.ebnf](grammar.ebnf) に反映する必要がある。
   - `const` バウンダリー内のメンバー宣言を `const` 必須とすべきか（`var` 許容の可否）については、別途検討課題（[#15](https://github.com/stdblue/muton/issues/15)）として整理する。
+
+---
+
+## ADR-011: コア `null` の完全廃止・非 `null` 保証と `muton.db.NULL` による境界隔離
+
+- **ステータス**: 確定（`v0.2.0` 向けコア構文・内部 `Void` 分離・`stdin` EOF/`is_eof`/`lines`・`muton.json.NULL` を適用／`muton.db.NULL` は `v0.8.0` 向け）
+- **対象マイルストーン**: `v0.2.0`（言語コア構文・型規則確定）〜 `v0.8.0`（`muton.db` 外部ストア連携）
+- **関連 Issue**: [#16](https://github.com/stdblue/muton/issues/16)
+- **関連ドキュメント**: [muton-script.md](muton-script.md), [grammar.ebnf](grammar.ebnf), [stdlib.md](stdlib.md), ADR-005, ADR-008, ADR-010
+
+### 1. 背景・課題（Context）
+
+`muton` は「リファレンスは存在しない。全てがメモリバウンダリー」という公理と、暗黙の型変換の全面禁止（ADR-008）を核としている。言語コアに `null` リテラルや Nullable 型注釈（`T?`）・オプショナルチェイニング（`?.`）を持たせると、以下の問題が構造的に発生しやすい。
+
+- **擬似リファレンス化による公理汚染**: `var user = null;` のように「空の参照スロット」を作って後からオブジェクトや別値を差し込む書き方が広がると、リファレンス不在の公理とメンタルモデルが崩れる。
+- **未初期化の逃げ道化**: 初期値設計を省くために `var name: string?;` や未初期化宣言（`var x: T;`）が乱用される。
+- **エラー表現の退化と「すぐ止まる」の崩壊**: `bail` と `try / recover`（ADR-010）があるにもかかわらず「失敗時に `null` を返す」関数が量産され、`?.` によって異常が静かに伝播して発生源から離れた箇所で破綻する。
+
+全標準ライブラリを精査した結果、コアの `null` を返していた箇所は `stdin:read_line` の EOF 判定のみであった。なお、EOF 時に `-1`（`integer`）のような異種型のセンチネルを返すと、正常な終端到達で型不一致エラー（ロールバック）を誘発して既読データを喪失するリスクがあるため、戻り値の型を常に `string` に統一しつつ `is_eof` とストリーム反復（`lines`）を併用することで、言語コアから `null` の概念そのものを完全に排除できると結論づけた。
+
+### 2. 決定（Decision）
+
+#### 2.1. 言語コアにおける `null` の完全廃止と非 `null` 保証
+- **`null` リテラル・`null` 型の削除**: [grammar.ebnf](grammar.ebnf) から `null_literal` および `lit_keyword` の `"null"` を削除する。言語コアのプリミティブ型は `integer`, `float`, `string`, `bool`, `array` の 5 種類に純化する（ADR-005 のプリミティブ一覧も同期更新する）。
+- **Nullable 構文（`T?`）および伝播演算子（`?.`）の不採用**: すべての値・型注釈 `:T` は定義上常に有効な実値を持ち、`null` 状態が存在しない。
+- **未初期化宣言（`var x: T;`）の廃止**: 変数宣言時の初期値省略を禁止し、宣言時に必ず具体的な初期値を与える規則とする（`var count: integer = 0;`）。
+- **値を返さない関数の内部 `Void` 分離と代入禁止**: 値を返さない `func` や `return;` の内部結果はユーザー可視の `null` ではなく内部 `Void` として分離する。戻り値を持たない関数の結果を変数へ代入・式評価へ使用した場合は即座に Fail-Fast とする（将来の関数 `contract` 定義とも整合させる）。また、Protobuf / Wasm / gRPC 共通 ABI の `ValueProto.null_val` は内部 `Void` 専用の表現として維持する。
+
+#### 2.2. `null` を使わないストリーム終端（EOF）仕様への統一
+正常な終端到達で型不一致ロールバックを起こさないよう、入力ストリームの終端表現を以下の 3 本柱で統一する（すべて型安全に併用可能）。
+
+1. **`read_line` の戻り値を常に `string` に固定（Python / `fgets` 方式）**:
+   - 通常行は末尾の改行文字（`"\n"` 等）を含んだ `string` を返し、EOF 到達時のみ空文字列 `""`（定数 `muton.str.EOF = ""`）を返す。
+   - 空行（`"\n"`）と EOF（`""`）が厳密に区別でき、かつ戻り値が常に `string` であるため `var line: string = stdin:read_line;` と書いても EOF で型不一致ロールバックが発生しない。改行除去は `>> muton.str:trim` で自然に連結できる。
+2. **`ReadableStream` 契約への `is_eof` 追加**:
+   - `muton.streamable` の `ReadableStream` 契約に `func is_eof() : bool;` を標準化し、事前判定（`while (!stdin:is_eof)`）による明示的な読み取りループを記述可能とする。
+3. **`foreach` による行イテレーション（`lines`）の標準化**:
+   - `foreach (var line in stdin:lines)` のようにストリームから直接行単位で反復できるようにし、終端判定の書き間違い自体を防ぐ。`stdin:lines` は全行を改行付き `string` の `array` として取り込む（巨大入力によるメモリ不足等は `try / recover` で処理する方針）。
+
+#### 2.3. 外部仕様の NULL は該当外部ライブラリ（`muton.db.NULL` / `muton.json.NULL` 等）へ完全隔離
+- **コアプリミティブ・プラグイン ABI を増やさない**: `dbnull` のような新しい組み込みプリミティブ型は追加せず（ADR-005 準拠）、RDB や JSON のように NULL 概念を必要とする外部ライブラリごとに、それぞれの不変 `const` 定数／バウンダリー（例: `muton.db.NULL`, `muton.json.NULL`）として境界内に隔離定義する。
+- **命名による不変性の明示**: 推奨コーディングスタイル（`SCREAMING_SNAKE_CASE`）に従い、ユーザー側から書き換え不可な定数シンボルとして提供する。
+- **DB 境界での明示的な変換と書き込み**:
+  - 読み出し時は `muton.db:or_else(fallback)` 等で非 NULL のプリミティブ型へ確定させてから型付き変数へ格納する。
+  - 書き込み時は `[muton.db.NULL, uid]` のように明示的に `muton.db.NULL` を指定したときのみ SQL の NULL としてバインドする。
+
+- **記述例**:
+  ```muton
+  import muton.stdio;
+  import muton.str;
+
+  // 1-A. read_line（常に string・改行付き、EOF は ""）による安全ループ
+  loop {
+      var line: string = stdin:read_line;
+      condition line != "";
+      stdout << (line >> muton.str:trim) << endl;
+  }
+
+  // 1-B. is_eof による事前判定ループ
+  while (!stdin:is_eof) {
+      var line: string = stdin:read_line >> muton.str:trim;
+      stdout << line << endl;
+  }
+
+  // 1-C. foreach による行イテレーション
+  foreach (var line in stdin:lines) {
+      stdout << (line >> muton.str:trim) << endl;
+  }
+  ```
+
+  ```muton
+  import muton.db;
+
+  // 2. DB 境界での NULL 隔離
+  var row = db:query_one("SELECT name, nick_name FROM users WHERE id = ?", [uid]);
+
+  // NG: nick_name が muton.db.NULL の場合、厳格な :string 制約により即 Fail-Fast
+  // var nick: string = row["nick_name"];
+
+  // OK: DB 境界で明示的に非 NULL の string へ確定させる
+  var nick: string = row["nick_name"] >> muton.db:or_else("ゲスト");
+
+  // SQL の NULL を書き込むときも意図が明確
+  db:exec("UPDATE users SET nick_name = ? WHERE id = ?", [muton.db.NULL, uid]);
+  ```
+
+#### 2.4. `docs/grammar.ebnf` への反映ポイント
+- 字句規則から `null_literal := "null" ;` を削除し、`literal` および `lit_keyword` から `"null"` を除外する。
+- `var_binding` の初期化式を必須化する：
+  ```ebnf
+  var_binding := qualified_ident type_annotation? '=' expr ;
+  ```
+
+### 3. 検討した代替案（Alternatives Considered）
+
+| 代替案 | 不採用の理由 |
+| :--- | :--- |
+| **案 A: `T?` 型注釈と `?.` 演算子の導入** | 未初期化逃げ・`null` 返却の乱用・エラー発生源の隠蔽を招き、「すぐ止まる」哲学および JIT 型特化と相反する。 |
+| **案 B: `stdin:read_line` の EOF に `-1`（`integer`）を返す** | 正常な終端到達で型不一致エラー（ロールバック）を誘発し、トランザクション内の既読データまで巻き戻して喪失させる危険がある。 |
+| **案 C: `dbnull` をコアの組み込みプリミティブ型として追加** | コアプリミティブ最小化（ADR-005）および Wasm / gRPC 共通 ValueProto ABI のシンプルさを損なう。 |
+
+### 4. 影響とトレードオフ（Consequences）
+
+- **ポジティブな影響**:
+  - 言語コアから `null` と擬似リファレンス的イディオム（`var x = null;`）が完全に消滅し、プリミティブ型が 5 種類に純化される。
+  - ストリーム終端（EOF）処理で意図しない型不一致ロールバックが起きなくなり、トランザクション安全性と型厳格性が両立する。
+  - RDB の 3 値論理・NULL 文化が `muton.db` 境界の内側に完全に封じ込められる。
+- **注意点・今後の設計課題**:
+  - [muton-script.md](muton-script.md)、[grammar.ebnf](grammar.ebnf)、[stdlib.md](stdlib.md)（`stdin:read_line` / `is_eof` / `lines` および `ReadableStream` 契約）、および [design-decisions.md](design-decisions.md)（ADR-005 のプリミティブ一覧）の同期更新が必要となる。
 
 ---
 

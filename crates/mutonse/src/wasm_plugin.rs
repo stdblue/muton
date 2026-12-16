@@ -137,7 +137,7 @@ fn try_call_protobuf_abi(
             resp.result
                 .as_ref()
                 .map(proto_to_value)
-                .unwrap_or(Value::Null),
+                .unwrap_or(Value::Void),
         ))
     } else {
         Err(RuntimeError::new(resp.error))
@@ -181,7 +181,7 @@ fn call_direct_export(
         .map_err(|e| RuntimeError::new(format!("Wasm trap in '{func_name}': {e}")))?;
 
     match wasm_results.len() {
-        0 => Ok(Value::Null),
+        0 => Ok(Value::Void),
         1 => wasm_to_value(&wasm_results[0]),
         _ => {
             let mut out = Vec::with_capacity(wasm_results.len());

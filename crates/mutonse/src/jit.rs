@@ -154,7 +154,7 @@ mod llvm_impl {
             match working_copy.get(p) {
                 Some(Value::Int(n)) => slots.push(*n),
                 Some(Value::Bool(b)) => slots.push(if *b { 1 } else { 0 }),
-                Some(Value::Null) | None => slots.push(0),
+                Some(Value::Void) | None => slots.push(0),
                 // Any non-integer value -> gracefully fall back to interpreter
                 Some(_) => return Ok(None),
             }

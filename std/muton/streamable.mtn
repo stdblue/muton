@@ -10,6 +10,7 @@ public contract Streamable {
 
 public contract ReadableStream {
     func read;
+    func is_eof;
 }
 
 // Helper functor to write a value into any Streamable object.

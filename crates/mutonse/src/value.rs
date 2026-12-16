@@ -7,7 +7,9 @@ pub enum Value {
     String(String),
     Bool(bool),
     Array(Vec<Value>),
-    Null,
+    /// Internal-only unit/void result for statements and functions with no return value.
+    /// Not a user-visible core type or literal (ADR-011).
+    Void,
 }
 
 impl Value {
@@ -18,7 +20,7 @@ impl Value {
             Value::Float(f) => *f != 0.0,
             Value::String(s) => !s.is_empty(),
             Value::Array(a) => !a.is_empty(),
-            Value::Null => false,
+            Value::Void => false,
         }
     }
 
@@ -56,7 +58,10 @@ impl Value {
                     .map_err(|e| format!("cannot convert string '{s}' to float: {e}")),
                 other => Err(format!("cannot cast {other:?} to float")),
             },
-            "string" => Ok(Value::String(self.to_string())),
+            "string" => match self {
+                Value::Void => Err("cannot convert void to string".to_string()),
+                other => Ok(Value::String(other.to_string())),
+            },
             "bool" => match self {
                 Value::Bool(b) => Ok(Value::Bool(*b)),
                 Value::String(s) => match s.as_str() {
@@ -66,6 +71,7 @@ impl Value {
                         "cannot convert string '{s}' to bool (expected \"true\" or \"false\")"
                     )),
                 },
+                Value::Void => Err("cannot convert void to bool".to_string()),
                 other => Ok(Value::Bool(other.is_truthy())),
             },
             other => Err(format!("unsupported cast target type '{other}'")),
@@ -90,7 +96,7 @@ impl fmt::Display for Value {
                 }
                 write!(f, "]")
             }
-            Value::Null => write!(f, "null"),
+            Value::Void => write!(f, ""),
         }
     }
 }

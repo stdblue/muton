@@ -223,7 +223,6 @@ pub enum Literal {
     Float(f64),
     String(String),
     Bool(bool),
-    Null,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

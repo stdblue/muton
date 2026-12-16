@@ -711,13 +711,11 @@ impl Parser {
         } else {
             None
         };
-        let init = if self.eat(&TokenKind::Eq).is_some() {
-            let expr = self.parse_expr()?;
-            span = span.merge(expr.span);
-            Some(expr)
-        } else {
-            None
-        };
+        // ADR-011: variable declarations require an explicit initializer (`= expr`)
+        self.expect(&TokenKind::Eq)?;
+        let expr = self.parse_expr()?;
+        span = span.merge(expr.span);
+        let init = Some(expr);
         Ok(VarBinding {
             name,
             type_hint,
@@ -1003,7 +1001,6 @@ impl Parser {
             TokenKind::Float(v) => Literal::Float(v),
             TokenKind::String(s) => Literal::String(s),
             TokenKind::Bool(b) => Literal::Bool(b),
-            TokenKind::Null => Literal::Null,
             _ => {
                 return Err(ParseError {
                     message: format!("expected literal, found '{}'", tok.kind),
@@ -1526,13 +1523,6 @@ impl Parser {
                 self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::Bool(b)),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Null => {
-                self.bump();
-                Ok(Expr {
-                    kind: ExprKind::Literal(Literal::Null),
                     span: tok.span,
                 })
             }

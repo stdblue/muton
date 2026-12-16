@@ -11,7 +11,6 @@ pub enum InferredType {
     String,
     Bool,
     Array,
-    Null,
     Named(String),
     Dynamic,
 }
@@ -24,7 +23,6 @@ impl fmt::Display for InferredType {
             InferredType::String => write!(f, "string"),
             InferredType::Bool => write!(f, "bool"),
             InferredType::Array => write!(f, "array"),
-            InferredType::Null => write!(f, "null"),
             InferredType::Named(n) => write!(f, "{n}"),
             InferredType::Dynamic => write!(f, "dynamic"),
         }
@@ -576,29 +574,35 @@ impl IrBuilder {
                 ident,
                 iterable,
                 body,
-                span,
                 ..
             } => {
-                let mut combined_body = vec![Stmt::Define(VarDecl {
-                    visibility: Visibility::Private,
-                    is_const: false,
-                    bindings: vec![VarBinding {
-                        name: ident.clone(),
-                        type_hint: None,
-                        init: None,
-                        span: *span,
-                    }],
-                    span: *span,
-                })];
-                combined_body.extend(body.iter().cloned());
-                self.lower_loop_block(
+                let mut local_names = BTreeSet::new();
+                let mut init_vars = Vec::new();
+                let mut reads = BTreeSet::new();
+                let mut writes = BTreeSet::new();
+
+                self.collect_expr_io(iterable, &local_names, &mut reads, &mut writes);
+                local_names.insert(ident.clone());
+                self.collect_block_stmts(
+                    body,
+                    &block_prefix,
+                    &mut local_names,
+                    &mut init_vars,
+                    &mut reads,
+                    &mut writes,
+                );
+
+                self.push_block(
                     id,
                     format!("foreach_{id}"),
                     *modifiers,
-                    &block_prefix,
-                    Some(iterable.clone()),
-                    &combined_body,
-                    Some(bool_true_expr(*span)),
+                    false,
+                    init_vars,
+                    reads,
+                    writes,
+                    None,
+                    vec![stmt.clone()],
+                    None,
                 );
             }
             Stmt::If {
@@ -1354,7 +1358,6 @@ fn infer_expr_type(expr: &Expr) -> InferredType {
         ExprKind::Literal(Literal::Float(_)) => InferredType::Float,
         ExprKind::Literal(Literal::String(_)) => InferredType::String,
         ExprKind::Literal(Literal::Bool(_)) => InferredType::Bool,
-        ExprKind::Literal(Literal::Null) => InferredType::Null,
         ExprKind::Array(_) => InferredType::Array,
         ExprKind::Message {
             qualifier: None,
@@ -1405,7 +1408,6 @@ pub fn format_expr(expr: &Expr) -> String {
         ExprKind::Literal(Literal::Float(v)) => v.to_string(),
         ExprKind::Literal(Literal::String(s)) => format!("\"{s}\""),
         ExprKind::Literal(Literal::Bool(b)) => b.to_string(),
-        ExprKind::Literal(Literal::Null) => "null".to_string(),
         ExprKind::Ident(s) => s.clone(),
         ExprKind::Array(elems) => {
             let inner: Vec<String> = elems.iter().map(format_expr).collect();

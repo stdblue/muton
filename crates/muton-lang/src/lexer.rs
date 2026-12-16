@@ -620,7 +620,6 @@ impl<'a> Lexer<'a> {
         match text {
             "true" => TokenKind::Bool(true),
             "false" => TokenKind::Bool(false),
-            "null" => TokenKind::Null,
             "integer" => TokenKind::KwInteger,
             "float" => TokenKind::KwFloat,
             "string" => TokenKind::KwString,

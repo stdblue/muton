@@ -248,7 +248,7 @@ impl McpServer {
             .result
             .as_ref()
             .map(proto_to_value)
-            .unwrap_or(Value::Null))
+            .unwrap_or(Value::Void))
     }
 
     async fn rpc_get_object(&self, path: &str) -> Result<String, String> {
@@ -269,7 +269,7 @@ impl McpServer {
             .value
             .as_ref()
             .map(proto_to_value)
-            .unwrap_or(Value::Null);
+            .unwrap_or(Value::Void);
         Ok(val.to_string())
     }
 
@@ -308,7 +308,7 @@ impl McpServer {
                 .value
                 .as_ref()
                 .map(proto_to_value)
-                .unwrap_or(Value::Null);
+                .unwrap_or(Value::Void);
             (entry.path, value_to_json(&val))
         });
         Ok(Json::obj([
@@ -391,7 +391,7 @@ fn tool_error(message: &str) -> Json {
 
 fn value_to_json(v: &Value) -> Json {
     match v {
-        Value::Null => Json::Null,
+        Value::Void => Json::Null,
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(n) => Json::Int(*n),
         Value::Float(f) => Json::Float(*f),
@@ -402,7 +402,7 @@ fn value_to_json(v: &Value) -> Json {
 
 fn json_to_value(j: &Json) -> Value {
     match j {
-        Json::Null => Value::Null,
+        Json::Null => Value::Void,
         Json::Bool(b) => Value::Bool(*b),
         Json::Int(n) => Value::Int(*n),
         Json::Float(f) => Value::Float(*f),

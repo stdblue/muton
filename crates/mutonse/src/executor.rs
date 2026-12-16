@@ -296,7 +296,7 @@ pub fn execute_block(
     let mut type_constraints: HashMap<String, String> = HashMap::new();
     for var in &block.init_vars {
         name_map.insert(var.name.clone(), var.path.clone());
-        working_copy.entry(var.path.clone()).or_insert(Value::Null);
+        working_copy.entry(var.path.clone()).or_insert(Value::Void);
         if var.is_const {
             pending_consts.insert(var.path.clone());
         }
@@ -502,8 +502,22 @@ impl<'f> ExecContext<'f> {
                 for b in &decl.bindings {
                     let val = match &b.init {
                         Some(e) => self.eval_expr(e)?,
-                        None => Value::Null,
+                        None => {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!("variable '{}' must be initialized (ADR-011)", b.name),
+                            ));
+                        }
                     };
+                    if matches!(val, Value::Void) {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!(
+                                "cannot initialize variable '{}' with void result of a function with no return value (ADR-011)",
+                                b.name
+                            ),
+                        ));
+                    }
                     let path = match self.name_map.get(&b.name) {
                         Some(p) => p.clone(),
                         None => {
@@ -639,7 +653,7 @@ impl<'f> ExecContext<'f> {
             Stmt::Return { value, .. } => {
                 let v = match value {
                     Some(e) => self.eval_expr(e)?,
-                    None => Value::Null,
+                    None => Value::Void,
                 };
                 Ok(ControlFlow::Return(v))
             }
@@ -961,7 +975,7 @@ impl<'f> ExecContext<'f> {
                         Some(line) => Ok(Value::String(line)),
                         None => {
                             self.eof_hit = true;
-                            Ok(Value::Null)
+                            Ok(Value::Void)
                         }
                     };
                 }
@@ -975,6 +989,12 @@ impl<'f> ExecContext<'f> {
                 let path = self.resolve_path(expr)?;
                 if path == "mutonse.id" {
                     return Ok(Value::String(self.engine_id.clone()));
+                }
+                if path == "muton.str.EOF" {
+                    return Ok(Value::String(String::new()));
+                }
+                if path == "muton.json.NULL" {
+                    return Ok(Value::String(crate::native::JSON_NULL_SENTINEL.to_string()));
                 }
                 self.memory
                     .get(&path)
@@ -1014,6 +1034,15 @@ impl<'f> ExecContext<'f> {
                 };
                 self.check_writable(&path)?;
                 let rhs = self.eval_expr(value)?;
+                if matches!(rhs, Value::Void) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "cannot assign void result of a function with no return value to '{}' (ADR-011)",
+                            path
+                        ),
+                    ));
+                }
                 let new_val = match op {
                     AssignOp::Assign => rhs,
                     _ => {
@@ -1121,7 +1150,7 @@ impl<'f> ExecContext<'f> {
                         } => {
                             let piped = self.eval_expr(left)?;
                             if self.eof_hit {
-                                return Ok(Value::Null);
+                                return Ok(Value::Void);
                             }
                             let target_path =
                                 self.resolve_message_target(target, qualifier.as_deref(), selector)?;
@@ -1142,7 +1171,7 @@ impl<'f> ExecContext<'f> {
                                 {
                                     let piped = self.eval_expr(left)?;
                                     if self.eof_hit {
-                                        return Ok(Value::Null);
+                                        return Ok(Value::Void);
                                     }
                                     let eval_args = self.eval_pipe_args(args, piped)?;
                                     return self.invoke_func(&func, None, &eval_args);
@@ -1154,7 +1183,7 @@ impl<'f> ExecContext<'f> {
                         {
                             let piped = self.eval_expr(left)?;
                             if self.eof_hit {
-                                return Ok(Value::Null);
+                                return Ok(Value::Void);
                             }
                             let func = self
                                 .funcs
@@ -1170,7 +1199,7 @@ impl<'f> ExecContext<'f> {
                             if let Some(target_path) = self.resolve_streamable_target(right) {
                                 let piped = self.eval_expr(left)?;
                                 if self.eof_hit {
-                                    return Ok(Value::Null);
+                                    return Ok(Value::Void);
                                 }
                                 let _ = self.dispatch_message(
                                     &target_path,
@@ -1383,7 +1412,7 @@ impl<'f> ExecContext<'f> {
                         let result = if let ControlFlow::Return(v) = cf {
                             v
                         } else {
-                            self.last_expr_value.take().unwrap_or(Value::Null)
+                            self.last_expr_value.take().unwrap_or(Value::Void)
                         };
                         self.last_expr_value = prev_last;
                         Ok(result)
@@ -1521,6 +1550,9 @@ impl<'f> ExecContext<'f> {
                     return Ok(format!("{bound_target}.{rest}"));
                 }
             }
+            if matches!(raw.as_str(), "stdin" | "stdout" | "stderr") {
+                return Ok(raw);
+            }
             let raw_dot = format!("{raw}.");
             if self
                 .memory
@@ -1556,6 +1588,9 @@ impl<'f> ExecContext<'f> {
                 if let Some(rest) = raw.strip_prefix(&alias_dot) {
                     return Ok(format!("{bound_target}.{rest}"));
                 }
+            }
+            if matches!(raw.as_str(), "stdin" | "stdout" | "stderr") {
+                return Ok(raw);
             }
             let raw_dot = format!("{raw}.");
             if raw == self.engine_id && !self.memory.contains_key(&resolved_path) {
@@ -1674,8 +1709,15 @@ impl<'f> ExecContext<'f> {
             "read_line" if target_path == "stdin" || target_path == "muton.stdio" => {
                 match self.stdio.read_line()? {
                     Some(line) => Ok(Value::String(line)),
-                    None => Ok(Value::Null),
+                    None => Ok(Value::String(String::new())),
                 }
+            }
+            "is_eof" if target_path == "stdin" || target_path == "muton.stdio" => {
+                Ok(Value::Bool(self.stdio.is_eof()?))
+            }
+            "lines" if target_path == "stdin" || target_path == "muton.stdio" => {
+                let lines = self.stdio.read_all_lines()?;
+                Ok(Value::Array(lines.into_iter().map(Value::String).collect()))
             }
             "ls" | "objects" => {
                 let keys: Vec<Value> = self
@@ -2049,16 +2091,19 @@ impl<'f> ExecContext<'f> {
         if let Some(v) = ret_val {
             Ok(v)
         } else {
-            Ok(Value::Null)
+            Ok(Value::Void)
         }
     }
 }
 
 pub(crate) fn value_matches_type(val: &Value, expected: &str) -> bool {
+    if matches!(val, Value::Void) {
+        return false;
+    }
     match expected {
         "integer" => matches!(val, Value::Int(_)),
         "float" => matches!(val, Value::Float(_)),
-        "string" => matches!(val, Value::String(_)),
+        "string" => matches!(val, Value::String(s) if s != crate::native::JSON_NULL_SENTINEL),
         "bool" => matches!(val, Value::Bool(_)),
         "array" => matches!(val, Value::Array(_)),
         _ => true,
@@ -2083,7 +2128,6 @@ fn literal_to_value(lit: &Literal) -> Value {
         Literal::Float(v) => Value::Float(*v),
         Literal::String(s) => Value::String(s.clone()),
         Literal::Bool(b) => Value::Bool(*b),
-        Literal::Null => Value::Null,
     }
 }
 
@@ -2296,7 +2340,7 @@ fn value_type_name(val: &Value) -> &'static str {
         Value::String(_) => "String",
         Value::Bool(_) => "Bool",
         Value::Array(_) => "Array",
-        Value::Null => "Null",
+        Value::Void => "Void",
     }
 }
 

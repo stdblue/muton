@@ -1217,7 +1217,7 @@ impl Engine {
                             out.push('\n');
                         }
                     }
-                    Value::Null => {}
+                    Value::Void => {}
                     other_val => out.push_str(&format!("{other_val}\n")),
                 }
             }
@@ -1246,7 +1246,7 @@ impl Engine {
                     if let Some((_, val)) = out.anonymous_result {
                         return Ok(val);
                     }
-                    return Ok(Value::Null);
+                    return Ok(Value::Void);
                 }
                 "undo" => return Ok(Value::Bool(self.undo())),
                 "redo" => return Ok(Value::Bool(self.redo())),
@@ -1835,7 +1835,7 @@ impl Engine {
                 .value
                 .as_ref()
                 .map(mesh::proto_to_value)
-                .unwrap_or(Value::Null);
+                .unwrap_or(Value::Void);
             let vis = match entry.visibility {
                 1 => muton_lang::ast::Visibility::Protected,
                 2 => muton_lang::ast::Visibility::Public,
@@ -3124,6 +3124,121 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out_bad_type.stdout, "type.mismatch|-1;type.mismatch|-1");
+    }
+
+    #[test]
+    fn core_null_removed_stdin_eof_void_and_json_null_adr011() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        // 1-A. `stdin:read_line` returns trailing-newline string, distinguishes blank line "\n" from EOF "" (`muton.str.EOF`)
+        engine.set_stdin("hello\n\nworld\n");
+        let out_readline = engine
+            .run_interactive(
+                r##"
+                import muton.str;
+                var count = 0;
+                loop {
+                    var line: string = stdin:read_line;
+                    condition line != muton.str.EOF;
+                    count = count + 1;
+                    stdout << "[" << (line >> muton.str:trim) << "]";
+                }
+                stdout << "#" << count;
+                "##,
+            )
+            .unwrap();
+        assert_eq!(out_readline.stdout, "[hello][][world]#3");
+
+        // 1-B. `stdin:is_eof` pre-check loop
+        engine.set_stdin("a\nb\n");
+        let out_eof = engine
+            .run_interactive(
+                r#"
+                import muton.str;
+                while (!stdin:is_eof) {
+                    var line: string = stdin:read_line >> muton.str:trim;
+                    stdout << line << ",";
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_eof.stdout, "a,b,");
+
+        // 1-C. `stdin:lines` eager full-read array with `foreach`
+        engine.set_stdin("x\ny\nz\n");
+        let out_lines = engine
+            .run_interactive(
+                r#"
+                import muton.str;
+                foreach (var line in stdin:lines) {
+                    stdout << (line >> muton.str:trim) << ";";
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_lines.stdout, "x;y;z;");
+
+        // 2. Assigning result of a void (no-return) function fails fast (ADR-011)
+        let out_void = engine
+            .run_interactive(
+                r#"
+                Worker {
+                    var ran = 0;
+                    func do_nothing() {
+                        ran = ran + 1;
+                    }
+                }
+                Worker:do_nothing();
+                try {
+                    var bad = Worker:do_nothing();
+                } recover (err) {
+                    stdout << err.code << "|";
+                }
+                var target = 1;
+                try {
+                    target = Worker:do_nothing();
+                } recover (err) {
+                    stdout << err.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_void.stdout, "type.mismatch|type.mismatch");
+
+        // 3. `muton.json.NULL` isolation: strict `:string` rejects JSON null, `or_else` converts, `to_json` round-trips
+        let out_json = engine
+            .run_interactive(
+                r#"
+                import muton.json;
+                User {
+                    var name = "";
+                    var nick_name = "";
+                }
+                "{\"name\":\"Alice\",\"nick_name\":null}" >> User:load_json;
+
+                var strict_rejected = false;
+                try {
+                    var bad_nick: string = User.nick_name;
+                } recover (err) {
+                    strict_rejected = true;
+                }
+
+                var is_null = User.nick_name >> muton.json:is_null;
+                var nick: string = User.nick_name >> muton.json:or_else("guest");
+                var keep: string = User.name >> muton.json:or_else("fallback");
+
+                User.nick_name = muton.json.NULL;
+                var serialized = User:to_json;
+                stdout << strict_rejected << "|" << is_null << "|" << nick << "|" << keep << "|" << serialized;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out_json.stdout,
+            "true|true|guest|Alice|{\"name\":\"Alice\",\"nick_name\":null}"
+        );
     }
 
     #[test]

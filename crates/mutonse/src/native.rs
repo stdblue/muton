@@ -96,7 +96,36 @@ fn expect_str_arg<'a>(
 // Built-in `muton.json` native codec (bridged by `std/muton/json.mtn`)
 // ----------------------------------------------------------------------------
 
+/// Isolated sentinel representing JSON `null` within `muton.json` (ADR-011).
+pub const JSON_NULL_SENTINEL: &str = "\u{0000}muton.json.NULL";
+
 fn register_json_builtins(reg: &mut NativeRegistry) {
+    // muton.json:NULL -> isolated JSON null sentinel
+    reg.register("muton.json", "NULL", |_args| {
+        Ok(Value::String(JSON_NULL_SENTINEL.to_string()))
+    });
+
+    // muton.json:is_null(val) -> bool
+    reg.register("muton.json", "is_null", |args| {
+        let is_null = matches!(args.first(), Some(Value::String(s)) if s == JSON_NULL_SENTINEL);
+        Ok(Value::Bool(is_null))
+    });
+
+    // muton.json:or_else(val, fallback) -> val (or fallback if val is muton.json.NULL)
+    reg.register("muton.json", "or_else", |args| {
+        let val = args
+            .first()
+            .ok_or_else(|| RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)"))?;
+        let fallback = args
+            .get(1)
+            .ok_or_else(|| RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)"))?;
+        if matches!(val, Value::String(s) if s == JSON_NULL_SENTINEL) {
+            Ok(fallback.clone())
+        } else {
+            Ok(val.clone())
+        }
+    });
+
     // muton.json:from_text(serialized_text) -> json_string
     reg.register("muton.json", "from_text", |args| {
         let text = expect_str_arg("muton.json:from_text", args, 0)?;
@@ -135,7 +164,8 @@ impl JsonNode {
 
     fn write_to(&self, out: &mut String) {
         match self {
-            JsonNode::Scalar(Value::Null) => out.push_str("null"),
+            JsonNode::Scalar(Value::Void) => out.push_str("null"),
+            JsonNode::Scalar(Value::String(s)) if s == JSON_NULL_SENTINEL => out.push_str("null"),
             JsonNode::Scalar(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
             JsonNode::Scalar(Value::Int(n)) => out.push_str(&n.to_string()),
             JsonNode::Scalar(Value::Float(f)) => {
@@ -300,7 +330,10 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self) -> Result<JsonNode, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'n') => self.expect_lit(b"null", JsonNode::Scalar(Value::Null)),
+            Some(b'n') => self.expect_lit(
+                b"null",
+                JsonNode::Scalar(Value::String(JSON_NULL_SENTINEL.to_string())),
+            ),
             Some(b't') => self.expect_lit(b"true", JsonNode::Scalar(Value::Bool(true))),
             Some(b'f') => self.expect_lit(b"false", JsonNode::Scalar(Value::Bool(false))),
             Some(b'"') => self.parse_string().map(|s| JsonNode::Scalar(Value::String(s))),
@@ -473,6 +506,9 @@ impl<'a> JsonParser<'a> {
 // ----------------------------------------------------------------------------
 
 fn register_str_builtins(reg: &mut NativeRegistry) {
+    // Constant: muton.str:EOF -> "" (ADR-011 stream EOF sentinel)
+    reg.register("muton.str", "EOF", |_args| Ok(Value::String(String::new())));
+
     // 1-arg (text):
     reg.register("muton.str", "trim", |args| {
         let s = expect_str_arg("muton.str:trim", args, 0)?;

@@ -32,18 +32,20 @@
 - **提供 `func<T : Freezable>`**: `toggle_freeze`
 
 ### `muton.json`（[json.mtn](../std/muton/json.mtn)）
-`muton` の `{ ... }` を JSON リテラルと混同させないため、JSON 変換は独立ライブラリとして提供されます。
+`muton` の `{ ... }` を JSON リテラルと混同させないため、JSON 変換は独立ライブラリとして提供されます。また、外部 JSON の `null` 値はコア `null` を使わず `muton.json.NULL` に隔離されます（[ADR-011](design-decisions.md)）。
 
-- **提供 `func<T : Serializable>`**:
+- **定数**: `muton.json.NULL`（JSON の `null` 値を表す不変センチネル）
+- **提供 `func<T : Serializable>` / 補助関数**:
   - `to_json`: ネストしたオブジェクト空間を JSON 文字列へ変換
   - `load_json(json_str)`: 外部 JSON 文字列をオブジェクト空間へ展開（`>>` パイプライン対応）
+  - `muton.json:or_else(val, fallback)` / `muton.json:is_null(val)`: JSON `null` を非 NULL のプリミティブ値へ明示変換・判定
 
 ### `muton.streamable`（[streamable.mtn](../std/muton/streamable.mtn)）
 任意のオブジェクト空間をストリーム演算子（`<<` / `>>`）の受け手として扱うための標準契約を提供します。
 
 - **契約**:
   - `Streamable { func write(val); }`
-  - `ReadableStream { func read; }`
+  - `ReadableStream { func read; func is_eof; }`
 - **提供 `func<T : Streamable>`**: `write_to(val)`
 - `func write(v)` を定義したオブジェクトは、`obj << a << b;`（左辺ストリーム自身を返却）や `val >> obj >> stdout;`（`val` を素通し / tee）のようにストリーム・パイプライン演算子へ直接接続できます（変数宣言 `var x << ...` には適用されません）。
 
@@ -56,7 +58,10 @@
 
 ### `muton.stdio` / `muton.io.console`
 - ストリーム：`stdout << expr`, `stderr << expr`, `val >> stdout`（素通し）, `stdin >> stdout`, `endl`
-- メッセージ：`stdin:read_line`（EOF 時 `null`）
+- メッセージ（[ADR-011](design-decisions.md)）：
+  - `stdin:read_line` — 改行文字を含む 1 行 `string` を返す。EOF 到達時は空文字列 `""`（`muton.str.EOF`）を返す。
+  - `stdin:is_eof` — 入力終端に到達しているかを `bool` で返す。
+  - `stdin:lines` — 入力の残り全行を改行付き `string` の `array` として返す（`foreach (var line in stdin:lines)` 対応）。
 
 ### `muton.fs`
 - `muton.fs:exists(path) -> bool`
@@ -66,6 +71,7 @@
 ### `muton.str`（`crates/muton-str` — SIMD・キャッシュ正規表現）
 Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)$ 正規表現＋文字列ライブラリ（`>>` スレッドファースト対応）。
 
+- **定数**: `EOF`（`""` — ストリーム終端判定用）
 - **単項**: `trim(s)`, `upper(s)`, `lower(s)`, `len(s)`, `lines(s)`
 - **検索・分割・結合**: `split(s, delim)`, `join(arr, delim)`, `contains(s, needle)`, `starts_with(s, pre)`, `ends_with(s, suf)`, `replace(s, from, to)`, `slice(s, start, end)`
 - **正規表現（コンパイル済みキャッシュ）**: `match(s, pat)`, `replace_re(s, pat, rep)`, `split_re(s, pat)`, `find_all(s, pat)`, `captures(s, pat)`

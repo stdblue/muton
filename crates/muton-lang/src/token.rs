@@ -48,7 +48,6 @@ pub enum TokenKind {
     Float(f64),
     String(String),
     Bool(bool),
-    Null,
 
     // Identifier
     Ident(String),
@@ -178,7 +177,6 @@ impl fmt::Display for TokenKind {
             TokenKind::Float(v) => write!(f, "{v}"),
             TokenKind::String(s) => write!(f, "\"{s}\""),
             TokenKind::Bool(b) => write!(f, "{b}"),
-            TokenKind::Null => write!(f, "null"),
             TokenKind::Ident(s) => write!(f, "{s}"),
             TokenKind::KwInteger => write!(f, "integer"),
             TokenKind::KwFloat => write!(f, "float"),

@@ -565,5 +565,12 @@ var y = obj:msg(1, 2,);
         assert!(parse("bail 1;").is_ok());
         assert!(parse("bail 1, \"reason\";").is_ok());
         assert!(parse("bail 1, \"reason\", 3;").is_err());
+
+        // 8. Core `null` removed & variable initializer required (ADR-011)
+        assert!(parse("var x;").is_err());
+        assert!(parse("var x: integer;").is_err());
+        assert!(parse("var x: integer = 0;").is_ok());
+        // `null` is no longer a keyword/literal
+        assert!(parse("var null = 1;").is_ok());
     }
 }

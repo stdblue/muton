@@ -126,7 +126,7 @@ pub fn decode_binary(bytes: &[u8]) -> Result<Vec<(String, Value)>, String> {
             .value
             .as_ref()
             .map(proto_to_value)
-            .unwrap_or(Value::Null);
+            .unwrap_or(Value::Void);
         entries.push((item.path, val));
     }
     Ok(entries)
@@ -313,7 +313,7 @@ fn write_file_checked(path: &str, bytes: &[u8]) -> Result<(), String> {
 
 fn encode_value_text(val: &Value, out: &mut String) {
     match val {
-        Value::Null => out.push_str("null"),
+        Value::Void => out.push_str("null"),
         Value::Bool(b) => {
             out.push_str("b:");
             out.push_str(if *b { "true" } else { "false" });
@@ -386,7 +386,7 @@ impl<'a> TextCursor<'a> {
         let rest = self.rest();
         if let Some(_) = rest.strip_prefix("null") {
             self.pos += 4;
-            return Ok(Value::Null);
+            return Ok(Value::Void);
         }
         if rest.starts_with("b:") {
             self.pos += 2;
