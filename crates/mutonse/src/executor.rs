@@ -626,23 +626,88 @@ impl<'f> ExecContext<'f> {
                 ..
             } => {
                 let target = self.eval_expr(expr)?;
-                for case in cases {
-                    let case_val = literal_to_value(&case.value);
-                    if values_equal(&target, &case_val) {
-                        for s in &case.body {
-                            let cf = self.exec_stmt(s)?;
-                            if !matches!(cf, ControlFlow::Normal) {
-                                return Ok(cf);
+                let mut seen_labels: Vec<Value> = Vec::new();
+                let mut matched_case_idx: Option<usize> = None;
+
+                // ADR-013: Validate all case labels upfront (const-only, strict type match, no duplicates)
+                for (idx, case) in cases.iter().enumerate() {
+                    for label in &case.labels {
+                        let case_val = match label {
+                            muton_lang::ast::CaseLabel::Literal(lit) => literal_to_value(lit),
+                            muton_lang::ast::CaseLabel::ConstPath(parts) => {
+                                let raw = parts.join(".");
+                                let path = if parts.len() == 1 {
+                                    self.name_map
+                                        .get(&parts[0])
+                                        .cloned()
+                                        .unwrap_or_else(|| raw.clone())
+                                } else if let Some(first_mapped) = self.name_map.get(&parts[0]) {
+                                    let rest = parts[1..].join(".");
+                                    format!("{first_mapped}.{rest}")
+                                } else {
+                                    raw.clone()
+                                };
+                                if !crate::object_graph::path_or_ancestor_in(
+                                    &self.const_paths,
+                                    &path,
+                                ) {
+                                    return Err(RuntimeError::with_code(
+                                        "type.mismatch",
+                                        format!(
+                                            "switch case label '{raw}' must be a const value (ADR-013)"
+                                        ),
+                                    ));
+                                }
+                                self.memory.get(&path).cloned().ok_or_else(|| {
+                                    RuntimeError::new(format!(
+                                        "undefined const switch case label '{raw}' ({path})"
+                                    ))
+                                })?
                             }
+                        };
+
+                        if std::mem::discriminant(&target) != std::mem::discriminant(&case_val) {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "switch case label type mismatch: target is {:?}, case label is {:?} (implicit conversion is forbidden, ADR-013)",
+                                    target, case_val
+                                ),
+                            ));
                         }
-                        return Ok(ControlFlow::Normal);
+
+                        if seen_labels.iter().any(|prev| prev == &case_val) {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "duplicate switch case label {:?} (ADR-013)",
+                                    case_val
+                                ),
+                            ));
+                        }
+                        if matched_case_idx.is_none() && target == case_val {
+                            matched_case_idx = Some(idx);
+                        }
+                        seen_labels.push(case_val);
                     }
+                }
+
+                if let Some(idx) = matched_case_idx {
+                    for s in &cases[idx].body {
+                        match self.exec_stmt(s)? {
+                            ControlFlow::Normal => {}
+                            ControlFlow::Break => return Ok(ControlFlow::Normal),
+                            cf => return Ok(cf),
+                        }
+                    }
+                    return Ok(ControlFlow::Normal);
                 }
                 if let Some(def) = default {
                     for s in def {
-                        let cf = self.exec_stmt(s)?;
-                        if !matches!(cf, ControlFlow::Normal) {
-                            return Ok(cf);
+                        match self.exec_stmt(s)? {
+                            ControlFlow::Normal => {}
+                            ControlFlow::Break => return Ok(ControlFlow::Normal),
+                            cf => return Ok(cf),
                         }
                     }
                 }
@@ -1238,26 +1303,6 @@ impl<'f> ExecContext<'f> {
                 eval_binary(*op, l, r)
             }
             ExprKind::Unary { op, expr: inner } => match op {
-                UnaryOp::PreInc | UnaryOp::PreDec => {
-                    let path = self.resolve_path(inner)?;
-                    let cur = self
-                        .memory
-                        .get(&path)
-                        .cloned()
-                        .ok_or_else(|| RuntimeError::new(format!("undefined variable '{path}'")))?;
-                    let delta = if *op == UnaryOp::PreInc { 1 } else { -1 };
-                    let next = match cur {
-                        Value::Int(n) => Value::Int(n + delta),
-                        Value::Float(f) => Value::Float(f + delta as f64),
-                        other => {
-                            return Err(RuntimeError::new(format!(
-                                "cannot increment/decrement {other:?}"
-                            )))
-                        }
-                    };
-                    self.memory.insert(path, next.clone());
-                    Ok(next)
-                }
                 UnaryOp::Plus => self.eval_expr(inner),
                 UnaryOp::Minus => match self.eval_expr(inner)? {
                     Value::Int(n) => Ok(Value::Int(-n)),
@@ -1268,32 +1313,7 @@ impl<'f> ExecContext<'f> {
                     let val = self.eval_expr(inner)?;
                     Ok(Value::Bool(!expect_bool(&val, "unary '!'")?))
                 }
-                UnaryOp::BitNot => match self.eval_expr(inner)? {
-                    Value::Int(n) => Ok(Value::Int(!n)),
-                    other => Err(RuntimeError::new(format!("cannot bitwise-not {other:?}"))),
-                },
             },
-            ExprKind::Postfix { op, expr: inner } => {
-                let path = self.resolve_path(inner)?;
-                self.check_writable(&path)?;
-                let cur = self
-                    .memory
-                    .get(&path)
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::new(format!("undefined variable '{path}'")))?;
-                let delta = if *op == PostfixOp::PostInc { 1 } else { -1 };
-                let next = match &cur {
-                    Value::Int(n) => Value::Int(n + delta),
-                    Value::Float(f) => Value::Float(f + delta as f64),
-                    other => {
-                        return Err(RuntimeError::new(format!(
-                            "cannot increment/decrement {other:?}"
-                        )))
-                    }
-                };
-                self.memory.insert(path, next);
-                Ok(cur)
-            }
             ExprKind::Index { target, index } => {
                 let idx = self.eval_expr(index)?;
                 if let Value::String(key) = idx {

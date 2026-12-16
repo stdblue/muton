@@ -102,14 +102,20 @@ impl<'a> Lexer<'a> {
                 }
                 '~' => {
                     self.bump();
-                    TokenKind::Tilde
+                    return Err(LexError {
+                        message: "unary '~' operator is removed (ADR-013); use 'muton.math:bit_not' instead".to_string(),
+                        span: Span::new(start, self.pos, line, col),
+                    });
                 }
                 '+' => {
                     self.bump();
                     match self.peek() {
                         Some('+') => {
                             self.bump();
-                            TokenKind::PlusPlus
+                            return Err(LexError {
+                                message: "'++' operator is removed (ADR-013); use '+= 1' instead".to_string(),
+                                span: Span::new(start, self.pos, line, col),
+                            });
                         }
                         Some('=') => {
                             self.bump();
@@ -123,7 +129,10 @@ impl<'a> Lexer<'a> {
                     match self.peek() {
                         Some('-') => {
                             self.bump();
-                            TokenKind::MinusMinus
+                            return Err(LexError {
+                                message: "'--' operator is removed (ADR-013); use '-= 1' instead".to_string(),
+                                span: Span::new(start, self.pos, line, col),
+                            });
                         }
                         Some('=') => {
                             self.bump();

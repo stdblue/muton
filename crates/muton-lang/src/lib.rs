@@ -202,11 +202,11 @@ strict warding {
     fn parse_control_flow_and_operators() {
         let src = r#"
 if (a == 1) {
-    x = ~y;
+    x = y >> muton.math:bit_not;
 } else if (a == 2) {
     x = !z;
 } else {
-    x++;
+    x += 1;
 }
 switch (a) {
     case 1 { y = 10; }
@@ -552,12 +552,13 @@ var y = obj:msg(1, 2,);
         )
         .is_ok());
 
-        // 6. `++` / `--` require an lvalue operand
-        assert!(parse("++1;").is_err());
-        assert!(parse("1++;").is_err());
-        assert!(parse("(a + b)++;").is_err());
-        assert!(parse("--(a + b);").is_err());
-        assert!(parse("++a; a--; obj.x++; arr[0]--;").is_ok());
+        // 6. `++`, `--`, and unary `~` are removed (ADR-013)
+        assert!(parse("++a;").is_err());
+        assert!(parse("a++;").is_err());
+        assert!(parse("--a;").is_err());
+        assert!(parse("a--;").is_err());
+        assert!(parse("var x = ~1;").is_err());
+        assert!(parse("a += 1; a -= 1;").is_ok());
 
         // 7. `bail` accepts 0, 1, or 2 arguments and rejects 3+ (ADR-010)
         assert!(parse("bail;").is_ok());
@@ -572,5 +573,17 @@ var y = obj:msg(1, 2,);
         assert!(parse("var x: integer = 0;").is_ok());
         // `null` is no longer a keyword/literal
         assert!(parse("var null = 1;").is_ok());
+
+        // 9. `switch` accepts const qualified_ident and comma-separated multiple case labels (ADR-013)
+        assert!(parse(
+            r#"
+switch (status_code) {
+    case STATUS.OK, STATUS.CREATED: { stdout << "ok"; }
+    case STATUS.BAD_REQUEST, 422: { stdout << "err"; }
+    default: { stdout << "other"; }
+}
+"#
+        )
+        .is_ok());
     }
 }

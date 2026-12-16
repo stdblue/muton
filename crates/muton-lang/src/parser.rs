@@ -913,11 +913,14 @@ impl Parser {
 
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
             if let Some(case_kw) = self.eat(&TokenKind::KwCase) {
-                let (lit, _) = self.parse_literal()?;
+                let mut labels = vec![self.parse_case_label()?];
+                while self.eat(&TokenKind::Comma).is_some() {
+                    labels.push(self.parse_case_label()?);
+                }
                 self.eat(&TokenKind::Colon);
                 let (body, body_span) = self.parse_brace_stmts()?;
                 cases.push(SwitchCase {
-                    value: lit,
+                    labels,
                     body,
                     span: case_kw.span.merge(body_span),
                 });
@@ -942,6 +945,16 @@ impl Parser {
             default,
             span: start.merge(close.span),
         })
+    }
+
+    fn parse_case_label(&mut self) -> Result<CaseLabel, ParseError> {
+        if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            let (parts, _) = self.parse_qualified_ident()?;
+            Ok(CaseLabel::ConstPath(parts))
+        } else {
+            let (lit, _) = self.parse_literal()?;
+            Ok(CaseLabel::Literal(lit))
+        }
     }
 
     fn parse_try_recover(
@@ -1281,51 +1294,12 @@ impl Parser {
 
     fn parse_unary_expr(&mut self) -> Result<Expr, ParseError> {
         match self.peek().kind {
-            TokenKind::PlusPlus => {
-                let tok = self.bump();
-                let expr = self.parse_unary_expr()?;
-                if !is_lvalue(&expr) {
-                    return Err(ParseError {
-                        message: "operand of '++' must be a variable, field, or index expression"
-                            .to_string(),
-                        span: expr.span,
-                    });
-                }
-                let span = tok.span.merge(expr.span);
-                Ok(Expr {
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::PreInc,
-                        expr: Box::new(expr),
-                    },
-                    span,
-                })
-            }
-            TokenKind::MinusMinus => {
-                let tok = self.bump();
-                let expr = self.parse_unary_expr()?;
-                if !is_lvalue(&expr) {
-                    return Err(ParseError {
-                        message: "operand of '--' must be a variable, field, or index expression"
-                            .to_string(),
-                        span: expr.span,
-                    });
-                }
-                let span = tok.span.merge(expr.span);
-                Ok(Expr {
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::PreDec,
-                        expr: Box::new(expr),
-                    },
-                    span,
-                })
-            }
-            TokenKind::Plus | TokenKind::Minus | TokenKind::Bang | TokenKind::Tilde => {
+            TokenKind::Plus | TokenKind::Minus | TokenKind::Bang => {
                 let tok = self.bump();
                 let op = match tok.kind {
                     TokenKind::Plus => UnaryOp::Plus,
                     TokenKind::Minus => UnaryOp::Minus,
                     TokenKind::Bang => UnaryOp::Not,
-                    TokenKind::Tilde => UnaryOp::BitNot,
                     _ => unreachable!(),
                 };
                 let expr = self.parse_unary_expr()?;
@@ -1403,42 +1377,6 @@ impl Parser {
                             qualifier,
                             selector,
                             args,
-                        },
-                        span,
-                    };
-                }
-                TokenKind::PlusPlus => {
-                    if !is_lvalue(&expr) {
-                        return Err(ParseError {
-                            message: "operand of '++' must be a variable, field, or index expression"
-                                .to_string(),
-                            span: expr.span,
-                        });
-                    }
-                    let tok = self.bump();
-                    let span = expr.span.merge(tok.span);
-                    expr = Expr {
-                        kind: ExprKind::Postfix {
-                            op: PostfixOp::PostInc,
-                            expr: Box::new(expr),
-                        },
-                        span,
-                    };
-                }
-                TokenKind::MinusMinus => {
-                    if !is_lvalue(&expr) {
-                        return Err(ParseError {
-                            message: "operand of '--' must be a variable, field, or index expression"
-                                .to_string(),
-                            span: expr.span,
-                        });
-                    }
-                    let tok = self.bump();
-                    let span = expr.span.merge(tok.span);
-                    expr = Expr {
-                        kind: ExprKind::Postfix {
-                            op: PostfixOp::PostDec,
-                            expr: Box::new(expr),
                         },
                         span,
                     };

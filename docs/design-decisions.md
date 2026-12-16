@@ -524,6 +524,98 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 ---
 
+## ADR-013: 式中副作用演算子（`++` / `--`）・単項 `~` の廃止と `switch` 文の `case` 拡張
+
+- **ステータス**: 確定（`v0.2.0` 向け適用済み）
+- **対象マイルストーン**: `v0.2.0`（言語コア構文・EBNF 確定）
+- **関連 Issue**: [#18](https://github.com/stdblue/muton/issues/18)
+- **関連ドキュメント**: [muton-script.md](muton-script.md), [grammar.ebnf](grammar.ebnf), ADR-007, ADR-008, ADR-010
+
+### 1. 背景・課題（Context）
+
+`v0.1.2` 時点の [grammar.ebnf](grammar.ebnf) には、C++ 由来の演算子と制御構文の名残として以下の不整合・設計上の罠が残存していた。
+
+- **単項ビット反転演算子 `~` の二重化**: ADR-007 においてビット論理演算子（`&`, `|`, `^`）を `muton.math` ライブラリ関数へ集約したにもかかわらず、単項の `~` だけが `unary_expr` に残っており、`muton.math:bit_not` と役割が重複していた。
+- **インクリメント／デクリメント（`++` / `--`）による式中副作用と隠れた書き込みロック**:
+  - `++` / `--` が式（`unary_expr` / `postfix_op`）として許可されていると、`if (shared_counter.count++ < 10)` のように一見すると読み取り判定に見える式が対象メモリバウンダリーに書き込みロック（`[out]`）を発生させ、意図しないロック競合や並列度低下を招く。
+  - `arr[i++] = i;` や `stdout << i++ << i;` のような評価順序依存のバグの温床となり、さらに後置 `++` / `--` のための値退避命令が Block IR・LLVM JIT の単純さを損なう。
+- **`switch` 文の `case` ラベルの表現力不足**:
+  - 現行の `switch_stmt` は単一のリテラル（`case literal:`）しか受理しないため、ADR-010 で導入したユーザー定義 `const` バウンダリー定数（`case ERROR_CODE.INVALID_PORT:`）による分岐ができず、またフォールスルーがないブロック構文でありながら複数値のまとめ指定（`case 1, 2:`）も記述できなかった。
+
+### 2. 決定（Decision）
+
+#### 2.1. 単項 `~` の廃止（`muton.math` への完全統一）
+- [grammar.ebnf](grammar.ebnf) の `unary_expr` から `'~'` を削除し、ビット論理反転は `muton.math:bit_not`（または `val >> muton.math:bit_not`）へ一本化する。
+
+#### 2.2. インクリメント／デクリメント（`++` / `--`）の廃止と `+= 1` / `-= 1` への統一
+- **構文からの完全削除**: `unary_expr` および `postfix_op` から前置・後置の `"++"` / `"--"` を削除する。
+- **複合代入への統一**: カウンタの増減はすべて `i += 1;` / `i -= 1;`（`assign_expr`）に統一する。これにより「式＝値の評価、文＝状態の更新」という境界が明確になり、特別な `step` キーワードを追加することなく `for` 文や `loop` ブロックでも一貫して記述できる。
+
+#### 2.3. `switch` 文の `case` ラベル拡張（`const` 定数パス・複数値指定）
+- **`const` 定数パスの受理**: `case` ラベルにリテラルだけでなく修飾識別子（`qualified_ident`）を許可し、`const` バウンダリーで定義した定数シンボルでの分岐を可能にする。
+- **カンマ区切りによる複数指定**: `case 1, 2:` のように 1 つの `case` ブロックに対して複数のラベルをカンマ区切りで指定可能とする（フォールスルーなし・ブロック末尾で自動脱出の仕様は維持）。
+- **静的検証規則（Fail-Fast）**:
+  - `qualified_ident` はコンパイル／IR 検証フェーズで変更不可な `const` 値であることを必須とし、可変な `var` が指定された場合は実行前にエラー停止する。
+  - `switch` 対象式と `case` ラベルの型不一致（暗黙変換禁止）および同一 `switch` 内での重複ラベルも実行前に Fail-Fast とする。
+
+- **記述例**（※`const` バウンダリー内のメンバー宣言規則は [#15](https://github.com/stdblue/muton/issues/15) で別途検討中）:
+  ```muton
+  // 1. for 文および loop 内カウンタの統一表記
+  for (var i = 0; i < 10; i += 1) {
+      stdout << i << endl;
+  }
+
+  // 2. switch 文での const バウンダリー定数および複数値指定
+  const STATUS {
+      const OK = 200;
+      const CREATED = 201;
+      const BAD_REQUEST = 400;
+  }
+
+  switch (status_code) {
+      case STATUS.OK, STATUS.CREATED: {
+          stdout << "success" << endl;
+      }
+      case STATUS.BAD_REQUEST, 422: {
+          stdout << "client error" << endl;
+      }
+      default: {
+          stdout << "other" << endl;
+      }
+  }
+  ```
+
+#### 2.4. `docs/grammar.ebnf` への反映ポイント
+- `unary_expr` および `postfix_op` から `'~'`, `"++"`, `"--"` を削除する：
+  ```ebnf
+  unary_expr := ( '+' | '-' | '!' ) unary_expr | postfix_expr ;
+  postfix_op := '[' expr ']' | '(' arg_list? ')' | '.' identifier | ':' selector_path ( '(' arg_list? ')' )? ;
+  ```
+- `case_label` を導入し、`switch_stmt` を拡張する：
+  ```ebnf
+  case_label  := literal | qualified_ident ;
+  switch_stmt := block_modifier* "switch" '(' expr ')' '{'
+                 ( "case" case_label ( ',' case_label )* ':'? '{' statement* '}' )*
+                 ( "default" ':'? '{' statement* '}' )? '}' ;
+  ```
+
+### 3. 検討した代替案（Alternatives Considered）
+
+| 代替案 | 不採用の理由 |
+| :--- | :--- |
+| **案 A: `++` / `--` を文（`expr_stmt` および `for` 更新部）限定で残す** | `i += 1;` で代替可能であり、「式として書けるが文位置でしか使えない」という文法上の例外規則を増やすメリットが薄い。 |
+| **案 B: `switch` の `case` に任意の式や範囲パターン（`1..10`）を導入** | 定数テーブルへのコンパイルや重複チェックが複雑化し、範囲・条件分岐は `if` / `else if` で明快に書けるため軽量路線を優先。 |
+
+### 4. 影響とトレードオフ（Consequences）
+
+- **ポジティブな影響**:
+  - 式（`unary_expr` / `postfix_op`）から状態変更を伴う副作用演算子がすべて排除され、コンパイラの `[in]` / `[out]` 依存解析と LLVM JIT 最適化が単純化される。
+  - `switch` 文が ADR-010 の `const` エラーコード体系や複数ステータス分岐と自然に連携できるようになる。
+- **注意点・今後の設計課題**:
+  - [muton-script.md](muton-script.md) の演算子優先順位表および `switch` 解説節、[grammar.ebnf](grammar.ebnf) の該当規則を同期更新する必要がある。
+
+---
+
 ## ADR-015: ファイルパス指定 `import`（`import "<path>" [as <alias>];`）への統合と、`include` / 動的外部実行の整理
 
 - **ステータス**: 確定（`import` 統合方針は v0.2.0 向け実装予定／動的外部スクリプト実行ライブラリは将来検討）

@@ -112,7 +112,7 @@ stdout << count;
 | ↓ | `pipe_expr` | `>>` | 左 | 順方向パイプライン（右辺の変換・転送結果を返す） |
 | ↓ | `shift_expr` | `<<<`, `>>>` | 左 | 整数ビット左・右シフト |
 | ↓ | `add_expr` / `mul_expr` | `+`, `-`, `*`, `/`, `%` | 左 | 四則演算 |
-| 最高 | `unary_expr` / `postfix_expr` | `!`, `~`, `.`, `:`, `[]`, `()` | — | 単項・アクセス・メッセージ送信（`:integer` 等） |
+| 最高 | `unary_expr` / `postfix_expr` | `+`, `-`, `!`, `.`, `:`, `[]`, `()` | — | 単項・アクセス・メッセージ送信（`:integer` 等）。`~` および `++` / `--` は廃止（[ADR-013](design-decisions.md)） |
 
 #### パイプライン `>>` の右辺バインド規則
 
@@ -215,7 +215,8 @@ var port = muton.env:get("PORT")
         stdout << i << ",";
     }
     ```
-- 親しみやすさのため `while` / `for` / `foreach` / `do-while` を糖衣構文として提供し、パーサ／脱糖フェーズで実体である `loop` ブロックへ展開します。
+- 親しみやすさのため `while` / `for` / `foreach` / `do-while` を糖衣構文として提供し、パーサ／脱糖フェーズで実体である `loop` ブロックへ展開します。なお、式中の副作用演算子（`++` / `--`）は廃止されており、カウンタ増減は `i += 1;` / `i -= 1;` に統一しています（[ADR-013](design-decisions.md)）。
+- **`switch` 文の `case` 拡張（[ADR-013](design-decisions.md)）**: `case` ラベルにはリテラルおよび変更不可な `const` 定数パス（`qualified_ident`）をカンマ区切りで複数指定できます（例: `case STATUS.OK, STATUS.CREATED: { ... }`）。可変 `var` の指定、対象式と `case` ラベルの型不一致（`integer` / `float` 混在を含む厳格一致）、および同一 `switch` 内の重複ラベルは Fail-Fast となります。
 
 ### 5.2 並行・隔離修飾子
 - **`strict`**: ブロック処理完了まで、対象バウンダリーの Read / Write / 参照すべてを排他ロックする。

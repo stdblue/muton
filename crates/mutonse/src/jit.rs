@@ -417,10 +417,6 @@ mod llvm_impl {
                             .builder
                             .build_int_neg(v, "neg")
                             .map_err(|e| RuntimeError::new(format!("LLVM neg failed: {e}"))),
-                        UnaryOp::BitNot => self
-                            .builder
-                            .build_not(v, "bnot")
-                            .map_err(|e| RuntimeError::new(format!("LLVM not failed: {e}"))),
                         UnaryOp::Not => {
                             let cmp = self
                                 .builder
@@ -522,9 +518,7 @@ mod llvm_impl {
                 ) && expr_is_jit_eligible(left)
                     && expr_is_jit_eligible(right)
             }
-            ExprKind::Unary { op, expr } => {
-                !matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) && expr_is_jit_eligible(expr)
-            }
+            ExprKind::Unary { expr, .. } => expr_is_jit_eligible(expr),
             _ => false,
         }
     }

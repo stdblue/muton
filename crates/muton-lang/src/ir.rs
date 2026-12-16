@@ -676,6 +676,13 @@ impl IrBuilder {
 
                 self.collect_expr_io(expr, &local_names, &mut reads, &mut writes);
                 for case in cases {
+                    for label in &case.labels {
+                        if let CaseLabel::ConstPath(parts) = label {
+                            if let Some(path) = self.resolve_ident_chain(parts, &local_names) {
+                                reads.insert(path);
+                            }
+                        }
+                    }
                     self.collect_block_stmts(
                         &case.body,
                         &block_prefix,
@@ -985,6 +992,31 @@ impl IrBuilder {
                     self.collect_expr_io(expr, local_names, reads, writes);
                 }
             }
+            Stmt::Switch {
+                expr,
+                cases,
+                default,
+                ..
+            } => {
+                self.collect_expr_io(expr, local_names, reads, writes);
+                for case in cases {
+                    for label in &case.labels {
+                        if let CaseLabel::ConstPath(parts) = label {
+                            if let Some(path) = self.resolve_ident_chain(parts, local_names) {
+                                reads.insert(path);
+                            }
+                        }
+                    }
+                    for s in &case.body {
+                        self.collect_stmt_io(s, local_names, reads, writes);
+                    }
+                }
+                if let Some(def) = default {
+                    for s in def {
+                        self.collect_stmt_io(s, local_names, reads, writes);
+                    }
+                }
+            }
             Stmt::Block { stmts, .. } | Stmt::Loop { body: stmts, .. } => {
                 for s in stmts {
                     self.collect_stmt_io(s, local_names, reads, writes);
@@ -1091,21 +1123,8 @@ impl IrBuilder {
                 self.collect_expr_io(left, local_names, reads, writes);
                 self.collect_expr_io(right, local_names, reads, writes);
             }
-            ExprKind::Unary { op, expr: inner } => {
-                if matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) {
-                    if let Some(path) = self.resolve_lvalue(inner, local_names) {
-                        reads.insert(path.clone());
-                        writes.insert(path);
-                    }
-                } else {
-                    self.collect_expr_io(inner, local_names, reads, writes);
-                }
-            }
-            ExprKind::Postfix { expr: inner, .. } => {
-                if let Some(path) = self.resolve_lvalue(inner, local_names) {
-                    reads.insert(path.clone());
-                    writes.insert(path);
-                }
+            ExprKind::Unary { expr: inner, .. } => {
+                self.collect_expr_io(inner, local_names, reads, writes);
             }
             ExprKind::Index { target, index } => {
                 self.collect_expr_io(target, local_names, reads, writes);
@@ -1141,6 +1160,27 @@ impl IrBuilder {
                 for s in recover_body {
                     self.collect_stmt_io(s, &r_locals, reads, writes);
                 }
+            }
+        }
+    }
+
+    fn resolve_ident_chain(
+        &self,
+        parts: &[String],
+        local_names: &BTreeSet<String>,
+    ) -> Option<String> {
+        let first = parts.first()?;
+        if local_names.contains(first) {
+            return None;
+        }
+        if parts.len() == 1 {
+            Some(self.resolve_symbol(first))
+        } else {
+            let full = parts.join(".");
+            if let Some(p) = self.script_vars.get(&full) {
+                Some(p.clone())
+            } else {
+                Some(full)
             }
         }
     }
@@ -1415,12 +1455,9 @@ pub fn format_expr(expr: &Expr) -> String {
         }
         ExprKind::Unary { op, expr } => {
             let sym = match op {
-                UnaryOp::PreInc => "++",
-                UnaryOp::PreDec => "--",
                 UnaryOp::Plus => "+",
                 UnaryOp::Minus => "-",
                 UnaryOp::Not => "!",
-                UnaryOp::BitNot => "~",
             };
             format!("{sym}{}", format_expr(expr))
         }
@@ -1483,13 +1520,6 @@ pub fn format_expr(expr: &Expr) -> String {
                 let a: Vec<String> = args.iter().map(format_expr).collect();
                 format!("{}:{full_sel}({})", format_expr(target), a.join(", "))
             }
-        }
-        ExprKind::Postfix { op, expr } => {
-            let sym = match op {
-                PostfixOp::PostInc => "++",
-                PostfixOp::PostDec => "--",
-            };
-            format!("{}{sym}", format_expr(expr))
         }
         ExprKind::PipeRecover { expr, err_var, .. } => match err_var {
             Some(ev) => format!("{} >> recover ({ev}) {{ ... }}", format_expr(expr)),

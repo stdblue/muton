@@ -114,9 +114,16 @@ pub enum ForInit {
     Empty,
 }
 
+/// Case label in a `switch` statement (ADR-013): literal or `const` qualified path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaseLabel {
+    Literal(Literal),
+    ConstPath(Vec<String>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchCase {
-    pub value: Literal,
+    pub labels: Vec<CaseLabel>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -260,18 +267,9 @@ pub enum BinaryOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
-    PreInc,
-    PreDec,
     Plus,
     Minus,
     Not,
-    BitNot,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PostfixOp {
-    PostInc,
-    PostDec,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -312,10 +310,6 @@ pub enum ExprKind {
         qualifier: Option<Vec<String>>,
         selector: String,
         args: Vec<Expr>,
-    },
-    Postfix {
-        op: PostfixOp,
-        expr: Box<Expr>,
     },
     /// Pipeline inline recovery: `expr >> recover [(err)] { ... }`
     PipeRecover {

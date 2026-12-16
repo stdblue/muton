@@ -906,6 +906,50 @@ fn register_math_builtins(reg: &mut NativeRegistry) {
             .map(Value::Int)
             .map_err(RuntimeError::new)
     });
+    // Bitwise logic operations (ADR-007 / ADR-013: replaces core `~`, `&`, `|`, `^`)
+    reg.register("muton.math", "bit_not", |args| {
+        if args.len() != 1 {
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("muton.math:bit_not expects 1 integer argument, got {}", args.len()),
+            ));
+        }
+        let a = expect_int_arg("muton.math:bit_not", args, 0)?;
+        Ok(Value::Int(!a))
+    });
+    reg.register("muton.math", "bit_and", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("muton.math:bit_and expects 2 integer arguments, got {}", args.len()),
+            ));
+        }
+        let a = expect_int_arg("muton.math:bit_and", args, 0)?;
+        let b = expect_int_arg("muton.math:bit_and", args, 1)?;
+        Ok(Value::Int(a & b))
+    });
+    reg.register("muton.math", "bit_or", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("muton.math:bit_or expects 2 integer arguments, got {}", args.len()),
+            ));
+        }
+        let a = expect_int_arg("muton.math:bit_or", args, 0)?;
+        let b = expect_int_arg("muton.math:bit_or", args, 1)?;
+        Ok(Value::Int(a | b))
+    });
+    reg.register("muton.math", "bit_xor", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("muton.math:bit_xor expects 2 integer arguments, got {}", args.len()),
+            ));
+        }
+        let a = expect_int_arg("muton.math:bit_xor", args, 0)?;
+        let b = expect_int_arg("muton.math:bit_xor", args, 1)?;
+        Ok(Value::Int(a ^ b))
+    });
 
     // Vector & statistical operations (pipeline-friendly: `arr >> muton.math:mean`)
     reg.register("muton.math", "sum", |args| {

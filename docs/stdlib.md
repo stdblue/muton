@@ -79,9 +79,9 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 ### `muton.math`（`crates/muton-math` — 数値・統計・ベクトル）
 - **定数（大文字）**: `PI`, `E`, `TAU`
 - **スカラー**: `abs`, `floor`, `ceil`, `round`, `trunc`, `sign`, `sqrt`, `cbrt`, `exp`, `ln`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `deg`, `rad`, `pow`, `min`, `max`, `clamp`
-- **整数**: `gcd(a, b)`, `lcm(a, b)`, `factorial(n)`
+- **整数・ビット演算**: `gcd(a, b)`, `lcm(a, b)`, `factorial(n)`, `bit_not(a)`, `bit_and(a, b)`, `bit_or(a, b)`, `bit_xor(a, b)`（[ADR-007](design-decisions.md)・[ADR-013](design-decisions.md)）
 - **配列統計・ベクトル**: `sum(xs)`, `mean(xs)`, `median(xs)`, `variance(xs)`, `stddev(xs)`, `min_all(xs)`, `max_all(xs)`, `dot(a, b)`
-- **拡張予定（`v0.6.0`）**: ビット論理演算・ビット操作（`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `bit_test`, `popcount`, `leading_zeros`, `trailing_zeros` — コア構文に `&` / `|` / `^` を増やさず `flags >> muton.math:bit_and(mask)` のように提供）、行列演算・統計拡充
+- **拡張予定（`v0.6.0`）**: 追加ビット操作（`bit_test`, `popcount`, `leading_zeros`, `trailing_zeros`）、行列演算・統計拡充
 
 ### `muton.time`（UTC カレンダー・タイムスタンプ — 固定長引数統一・[ADR-012](design-decisions.md)）
 - **取得**: `now`, `now_ms`

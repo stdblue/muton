@@ -119,15 +119,12 @@ pub enum TokenKind {
     Pipe,      // >>
     BitShl,    // <<<
     BitShr,    // >>>
-    PlusPlus,  // ++
-    MinusMinus,// --
     Plus,      // +
     Minus,     // -
     Star,      // *
     Slash,     // /
     Percent,   // %
     Bang,      // !
-    Tilde,     // ~
 
     // Delimiters & punctuation
     LParen,    // (
@@ -236,15 +233,12 @@ impl fmt::Display for TokenKind {
             TokenKind::Pipe => write!(f, ">>"),
             TokenKind::BitShl => write!(f, "<<<"),
             TokenKind::BitShr => write!(f, ">>>"),
-            TokenKind::PlusPlus => write!(f, "++"),
-            TokenKind::MinusMinus => write!(f, "--"),
             TokenKind::Plus => write!(f, "+"),
             TokenKind::Minus => write!(f, "-"),
             TokenKind::Star => write!(f, "*"),
             TokenKind::Slash => write!(f, "/"),
             TokenKind::Percent => write!(f, "%"),
             TokenKind::Bang => write!(f, "!"),
-            TokenKind::Tilde => write!(f, "~"),
             TokenKind::LParen => write!(f, "("),
             TokenKind::RParen => write!(f, ")"),
             TokenKind::LBrace => write!(f, "{{"),

@@ -3242,6 +3242,96 @@ mod tests {
     }
 
     #[test]
+    fn switch_const_multi_case_and_bitwise_math_adr013() {
+        let engine = Engine::new("local");
+
+        // 1. `muton.math:bit_not`, `bit_and`, `bit_or`, `bit_xor` replace core `~`
+        let out_bit = engine
+            .run_interactive(
+                r#"
+                import muton.math;
+                var a = 0b1010 >> muton.math:bit_and(0b1100);
+                var o = 0b1010 >> muton.math:bit_or(0b0101);
+                var x = 0b1010 >> muton.math:bit_xor(0b1100);
+                var n = 0 >> muton.math:bit_not;
+                stdout << a << "|" << o << "|" << x << "|" << n;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_bit.stdout, "8|15|6|-1");
+
+        // 2. `switch` with `const` boundary paths and comma-separated multiple labels
+        let out_sw = engine
+            .run_interactive(
+                r#"
+                const STATUS {
+                    const OK = 200;
+                    const CREATED = 201;
+                    const BAD_REQUEST = 400;
+                }
+                const EXTRA = 422;
+
+                var res = "";
+                for (var idx = 0; idx < 4; idx += 1) {
+                    var code = 200;
+                    if (idx == 1) { code = 201; }
+                    else if (idx == 2) { code = 422; }
+                    else if (idx == 3) { code = 500; }
+
+                    switch (code) {
+                        case STATUS.OK, STATUS.CREATED: {
+                            res = res + "ok;";
+                        }
+                        case STATUS.BAD_REQUEST, EXTRA: {
+                            res = res + "client;";
+                        }
+                        default: {
+                            res = res + "other;";
+                        }
+                    }
+                }
+                stdout << res;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_sw.stdout, "ok;ok;client;other;");
+
+        // 3. Mutable `var` as switch case label fails fast
+        let err_var = engine.run_interactive(
+            r#"
+            var MUT_VAL = 1;
+            switch (1) {
+                case MUT_VAL: { stdout << "no"; }
+            }
+            "#,
+        );
+        assert!(err_var.is_err());
+
+        // 4. Type mismatch in switch case label (even integer vs float) fails fast
+        let err_ty = engine.run_interactive(
+            r#"
+            switch (1) {
+                case 1: { stdout << "ok"; }
+                case 2.0: { stdout << "bad"; }
+            }
+            "#,
+        );
+        assert!(err_ty.is_err());
+
+        // 5. Duplicate switch case labels fail fast (including const alias collision)
+        let err_dup = engine.run_interactive(
+            r#"
+            const TWO = 2;
+            switch (1) {
+                case 1, 2: { stdout << "a"; }
+                case TWO: { stdout << "b"; }
+            }
+            "#,
+        );
+        assert!(err_dup.is_err());
+    }
+
+    #[test]
     fn muton_math_native_library_scalar_stats_and_pipeline_recover() {
         let engine = Engine::new("local");
         let out = engine
@@ -3950,7 +4040,7 @@ mod tests {
         engine
             .run_interactive("public app { var count = 1; func inc() { count = count + 1; } }")
             .unwrap();
-        engine.run_interactive("app.count ++;").unwrap();
+        engine.run_interactive("app.count += 1;").unwrap();
 
         // 1. Boundary-scoped `:uml` (default object/mermaid)
         let out = engine.run_interactive("app:uml;").unwrap();
