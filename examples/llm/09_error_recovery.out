@@ -1,0 +1,6 @@
+invalid: id must be >= 0
+balance=100
+item=item-7
+attempts=1, retryable=false
+counter=0
+port=8080, timeout=30

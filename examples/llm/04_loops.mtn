@@ -1,0 +1,58 @@
+// サンプル 04: ループ
+// 要点:
+//   - 実体は `loop { define ...; condition ...; ... }`。while / for / foreach / do-while は糖衣構文。
+//   - `++` / `--` は廃止。カウンタは `i += 1;` / `i -= 1;`。
+//   - `define` は loop 先頭にだけ書ける（ループ開始前に 1 回だけ初期化）。
+//   - `condition expr;` は loop 直下ならどこにでも何回でも書け、false で 1 階層だけ抜ける。
+//   - foreach は配列（と stdin:lines）を回す。オブジェクトは `obj:keys` を明示して回す。
+//   - break は最内の loop / switch を、continue は最内の loop の次反復へ。
+//   - ループ全体が 1 トランザクション。途中で失敗するとループ前の状態へ戻る。
+// v0.1.3: 期待どおり動作（ただしこのファイルのループはすべてトップレベルに置いている。
+//         `{ }` ブロックの中に置いたループは外側変数を読めない既知不具合がある → pending/ 参照）
+import muton.io.console;
+
+// for: continue でも更新式 i += 1 は必ず実行される
+var evens = 0;
+for (var i = 0; i < 10; i += 1) {
+    if (i % 2 == 1) { continue; }
+    evens += 1;
+}
+stdout << "evens=" << evens << endl;
+
+// while
+var n = 3;
+while (n > 0) {
+    stdout << n << " ";
+    n -= 1;
+}
+stdout << endl;
+
+// do-while（本体を最低 1 回実行）
+var tries = 0;
+do { tries += 1; } while (tries < 0);
+stdout << "tries=" << tries << endl;
+
+// loop の本来の形。condition を途中に置くと loop-and-a-half になる
+loop {
+    define var j = 0;
+    condition j < 10;     // 先頭ガード
+    j += 1;
+    condition j != 4;     // 4 に達したら抜ける
+    stdout << j << ",";
+}
+stdout << endl;
+
+// foreach（変数には var を付ける）
+var total = 0;
+foreach (var x in [10, 20, 30]) {
+    if (x == 30) { break; }
+    total += x;
+}
+stdout << "total=" << total << endl;
+
+// オブジェクトのキーを回すときは :keys を明示する
+scores { var alice = 80; var bob = 95; }
+foreach (var key in scores:keys) {
+    stdout << key << "=" << scores[key] << " ";
+}
+stdout << endl;

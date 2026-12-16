@@ -1,0 +1,217 @@
+# muton script
+
+> muton（The Multi-Threaded Object Notation）は、`{ }` で囲んだブロックをメモリバウンダリー（境界）として自動で並列実行する、動的型付けのスクリプト言語です。実行環境は `mutonse`、拡張子は `.mtn`、文末は `;`。スレッドもロックも書かずに、結果は「スクリプトに書いた順に逐次実行した場合」と同じになることを保証します。失敗はロールバックで扱い、例外は投げません。
+
+このファイルは LLM がまとんのコードを正しく書くための要点を 1 か所にまとめたものです。正は docs/muton-script.md（言語）、docs/mutonse.md（実行環境）、docs/design-decisions.md の ADR-010〜016 です。ここに書かれた内容と食い違う場合は仕様書を優先してください。対象は v0.1.3 です。
+
+## 最初に押さえること（他言語の癖で間違えやすい点）
+
+- `{ }` はスコープではなく **メモリバウンダリー**。名前の無い `{ ... }` は並列実行される処理単位、`名前 { ... }` は名前付きのメモリ空間（辞書・名前空間・ロック単位を兼ねる）。JSON リテラルでもない。
+- `class` / `object` / `module` / `let` / `null` / `throw` / `assert` / ラムダ / 三項演算子 / 文字列補間 / `++` `--` / 単項 `~` / C 風キャスト `(int)x` / デフォルト引数 / `elif` は **存在しない**。
+- 暗黙の型変換は一切しない（Fail-Fast）。`"a" + 1` も `if (1)` も停止する。変換は `x:string` / `s:integer` のメッセージで明示する。
+- 変数宣言は初期値が必須（`var x;` は構文エラー）。初期化は `=` だけ（`var x << stdin;` は不可）。
+- ロック粒度の語は `warding`（既定・バウンダリー単位）と `unwarded`（変数単位）の 2 つだけ。
+- 推奨命名: 変数・関数・バウンダリーは `snake_case`、`contract` は `PascalCase`、定数は `SCREAMING_SNAKE_CASE`。インデントはスペース 4。
+
+## 字句
+
+- コメント: `//`、`/* */`、`/** */`。ファイル先頭だけ `//! muton:version 0.1.3` / `//! muton:encoding utf-8` / `//! muton:boundary my.app` のディレクティブを書ける。
+- 整数: `0`、`12_321`、`0b_1010`、`0x_FF`、`037`（8 進）。`_` は区切りで値に影響しない。有効な数字が 1 桁以上必要（`0x_` はエラー）。
+- 浮動小数: `1.5`、`.5`、`1e3`。真偽値: `true` / `false`。文字列: `"..."`（`\n` `\"` などのエスケープ）。配列: `[1, 2, 3]`。
+- 識別子にキーワードは使えない。キーワード: `integer float string bool array loop define condition if else switch case default for foreach in while do continue break return bail try retry recover warding unwarded strict import use as var const func contract public shared protected private true false`。
+
+## 型と変換
+
+- プリミティブは `integer` / `float` / `string` / `bool` / `array` の 5 つ。`null` は無い。
+- 宣言位置の `: T` は制約: `var n : integer = 0;`。型が違えば停止する（`var f : float = 1;` は停止）。
+- 式位置の `:T` は変換メッセージ: `"123":integer`、`n:string`、`"true":bool`、`x:float`。
+- 変換は厳密: `" 123 ":integer` は停止（先に `>> muton.str:trim`）。`3.9:integer` は停止（`3.9 >> muton.math:floor >> :integer`）。`"True":bool` は停止。
+- 数値昇格は四則演算と比較だけ: `1 + 1.5 == 2.5`、`1 == 1.0` は `true`。`7 / 2` は `3`（整数除算）。
+- 条件と論理演算（`if` `while` `for` `condition` `!` `&&` `||`）は `bool` だけ。`&&` `||` は短絡評価。
+- 値を返さない `func` の結果を代入すると停止する。
+
+## 演算子（優先順位の低い順）
+
+| 演算子 | 意味 |
+| :--- | :--- |
+| `=` `+=` `-=` `*=` `/=` `%=` `<<<=` `>>>=` | 代入（右結合）。左辺は変数・フィールド・添字だけ |
+| `<<` | ストリーム出力。左辺のストリームを返すので連鎖できる |
+| `\|\|` `&&` | 論理 |
+| `==` `!=` `<` `<=` `>` `>=` | 比較 |
+| `>>` | パイプライン。左の値を右へ流す |
+| `<<<` `>>>` | 整数ビットシフト |
+| `+` `-` `*` `/` `%` | 四則 |
+| 単項 `+` `-` `!`、`.` `:` `[]` `()` | 単項・アクセス・メッセージ送信・呼び出し |
+
+- `<<` が比較より低いので `stdout << a == b << endl;` は `a == b` の結果を出力する。
+- `>>` は四則より低い: `a + b >> f` は `(a + b) >> f`。
+- ビット AND / OR / XOR / NOT は演算子ではなく `muton.math:bit_and(a, b)` などの関数。
+
+## 出力と入力
+
+```muton
+import muton.io.console;
+stdout << "x=" << x << endl;
+stderr << "warn" << endl;
+foreach (var line in stdin:lines) { var t = line >> muton.str:trim; }   // 行には改行が付く
+var l = stdin:read_line;      // 改行付き string。EOF なら ""（muton.str.EOF）
+while (!stdin:is_eof) { stdout << stdin:read_line; }
+```
+
+## パイプライン `>>`
+
+- `val >> :integer` → `val:integer`（レシーバなしメッセージ）。
+- `val >> ns:fn(a)` / `val >> fn(a)` → `fn(val, a)`（第 1 引数に差し込む。`_` プレースホルダは無い）。
+- `val >> logger` → `logger:write(val)` を実行して `val` を素通し（tee）。
+- `val >> ... >> recover (err) { return 代替; }` → 途中で失敗したら代替値。
+- 変換が 2 段以上続くときは入れ子呼び出しより `>>` を使う。
+
+```muton
+var port = muton.env:get_or("PORT", "8080") >> muton.str:trim >> :integer >> recover (err) { return 8080; };
+```
+
+## 制御構文
+
+- `if (cond) { } else if (cond) { } else { }`。括弧と波括弧は必須。
+- `switch (x) { case 1, 2: { } case STATUS.OK: { } default: { } }`。fall-through なし。ラベルはリテラルか `const` パスのみ（`var` は停止）。型は厳密一致。重複ラベルは停止。
+- ループの実体は `loop`。`define` は loop 先頭だけ（1 回だけ初期化）、`condition expr;` は loop 直下ならどこでも何回でも書け、`false` で 1 階層抜ける。
+  ```muton
+  loop { define var i = 0; condition i < 10; i += 1; condition i != 5; stdout << i; }
+  ```
+- 糖衣構文: `while (c) { }`、`do { } while (c);`、`for (var i = 0; i < n; i += 1) { }`、`foreach (var x in array) { }`。
+- `for` の `continue` でも更新式は実行される。`do-while` の中の `continue` は末尾の条件を飛ばすので警告が出る。
+- `foreach` は配列と `stdin:lines` だけ。バウンダリーは `obj:keys` / `obj:values` を明示する。対象は開始時に 1 回だけスナップショットされる。
+- `break` は最内の loop か switch、`continue` は最内の loop。
+- ループ全体で 1 トランザクション。途中で失敗するとループ前の状態へ戻る。1 反復ごとに戻したいときはループ内に `try` を置く。
+
+## 関数（func）とメッセージ
+
+```muton
+func add(a : integer, b : integer) : integer { return a + b; }   // 型注釈は任意
+func hello { return "hi"; }                                       // 引数なしは定義の () を省略可。呼ぶときは hello()
+func twice<T> { return T.v * 2; }                                 // 独立関数。p:twice で呼ぶ
+func shout<T : Named> { return muton.str:upper(T.name); }         // 契約で受け手を制約
+```
+
+- 引数は固定長。個数が違えば停止。デフォルト引数・可変長・名前付き引数は無い。選択肢が多いときはオプション用バウンダリー（`contract` で検証）を渡すか、`connect` / `connect_port` のように関数名を分ける。
+- `return` は `func` と `>> recover` の中だけ。
+- 呼び出し: `add(1, 2)`、メッセージ送信: `obj:name` / `obj:name(args)`。
+- メッセージの解決順: L1 対象バウンダリー自身の func → L2/L3 現在のブロック・スクリプトの独立 func → L4 import したライブラリ（同名が複数あれば `AmbiguousMessage` で停止）→ L5 共通プリミティブ（`:count` `:keys` `:delete` `:serialize` `:restore` `:freeze` `:unfreeze` `:is_frozen` `:len` `:push`）。
+- 明示修飾: `user:muton.serializable.to_text`。`:` の直後の `.` は常に名前空間と解釈されるので、戻り値のフィールドは `obj:msg().field` と書く。
+- `bail` は func の境界を越えて伝わる。`return` は越えない。
+
+## バウンダリー（メモリ空間）
+
+```muton
+warding inventory {            // warding は省略可（既定）
+    var apples = 3;
+    const MAX = 10;
+    func add(n : integer) { apples += n; }   // 自分の変数は名前だけで読み書きできる
+    nested { var x = 0; }
+}
+inventory:add(2);
+stdout << inventory.apples << inventory.nested.x << endl;
+```
+
+- バウンダリーはそのまま辞書: `obj["key"]`、`obj["key"] = v`、`obj:keys`、`obj:delete("key")`。`import muton.collection;` で `size` `is_empty` `has` `get` `get_or` `set` `remove` `values` `clear`。
+- 参照・ポインタは無い。代入は常に値のコピー（`var b = a; b:push(1);` で `a` は変わらない）。
+- 配列: `xs[0]`、`xs:len`、`xs:push(v)`。配列同士の `+` は無い。
+- 公開レベル: `private`（既定）、`protected`（リモートから読み書き可・拡張不可）、`public`（拡張も可）、`public shared`（複数 mutonse 間の共有名前空間）。
+- 不変: `const X = 1;`、`const DEFAULTS { const PORT = 80; }` は解除不可。一時的な保護は `obj:freeze` / `obj:unfreeze` / `obj:is_frozen`（`muton.freezable`）。
+
+## 契約（contract）
+
+```muton
+contract Named { var name : string; const id : string; func greet : string; }
+user : Named, Serializable { var name = "A"; const id = "u1"; func greet : string { return name; } }
+```
+
+- 構造だけを検査する（継承・事前条件は無い）。バウンダリー宣言の `}` で即時検証。
+- `var` 要求に `const`、`const` 要求に `var` は不適合。func は引数の個数と、契約側が書いた型だけを照合（引数名は無視）。
+- 契約違反（型の違う代入、必須フィールドの `:delete`）は `err.code == "contract.violation"`。
+- 標準契約: `Streamable { func write(v); }`（`<<` と `>>` の受け手になれる）、`ReadableStream`、`Serializable`、`Freezable`、`Collection`、`Dictionary`。
+
+## 並行実行（ブロック・warding / unwarded / strict）
+
+- 名前の無い `{ ... }` は 1 つのブロック（処理機）。外側の変数への読み書きはコンパイラが `[in]` / `[out]` として自動収集し、依存のあるブロックは順に、無いブロックは並列に実行される。書き込みはブロック終了時に反映される。
+- 保証: 結果はスクリプト順の逐次実行と同じ。warding された変数に触れるブロックはスクリプト順に逐次化される。
+- `warding`（既定）: 親バウンダリー全体を 1 つのロックで守る。まずはこれで書く。
+- `unwarded 名前 { }`: 変数ごとのロック。同じバウンダリー内の別の変数を書くブロックが並行できる。`warding` と同時指定は構文エラー。
+- `strict { }`: ブロック終了まで読み書きすべてを排他。必要な所にだけ付ける。
+- ブロック内の `var` はそのブロック専用。
+
+```muton
+var a = 0;  var b = 0;
+{ a += 1; }            // 並列に実行されてよい
+{ b += 1; }
+unwarded stats { var hits = 0; var misses = 0; }
+{ stats.hits += 1; }
+{ stats.misses += 1; }
+strict { stats.hits += 1; }
+```
+
+## エラー処理（try / retry / recover / bail）
+
+- 失敗するとそのブロックの変更をすべて捨てて実行前に戻り、`recover` があればそこへ、無ければ停止する（Fail-Fast）。通常の実行で起きるロールバックはこれだけ。
+- `try { } recover (err) { }`、`retry(N) { } recover (err) { }`、`値 >> ... >> recover (err) { return 代替; }`。`(err)` は省略可。
+- `retry(N)` は `err.retryable == true`（通信の一時断・CAS 競合など）だけ再試行。`bail` や型・算術・契約エラーは 1 回で打ち切る。
+- `bail;` / `bail "理由";` / `bail 1;` / `bail 1, "理由";`。引数は integer と string だけ。
+- `err`（読み取り専用）: `code`（string。`"user.bailed"`、`"contract.violation"`、`"type.mismatch"` など）、`user_code`（integer。既定 -1）、`message`、`retryable`、`attempts`、診断用の `span` `boundary` `hint` `facts`（未設定時は空）。
+- ユーザーコードは `const ERROR_CODE { const INVALID = 1; }` を作り `switch (err.user_code)` で分ける。
+- 検証用の `assert` は無い。`if (...) { bail ...; }` と書く（テスト用は将来の `muton.test`）。
+
+## import
+
+```muton
+import muton.str;                       // 検索パス（リポジトリ直下の std/ など）
+import muton.str as s;                  // 別名
+import "./libs/my_util.mtn" as util;    // ファイルパス（記述元ファイル基準）
+use very.long.path as short;            // 静的別名
+```
+
+- v0.1.3 のパーサーは `import 名前;` だけを受け付ける（`as`・ファイルパス・`use` は未実装）。
+- import は全体で 1 回だけロードされる静的ロード。`muton_cli run` はリポジトリ直下で実行する（std/ の検索パスが相対）。
+
+## 標準ライブラリ早見
+
+- `muton.str`: `trim upper lower len lines split(s, d) join(arr, d) contains starts_with ends_with replace(s, from, to) slice(s, start, end) match replace_re split_re find_all captures`、定数 `EOF`。文字単位で扱う。
+- `muton.math`: `abs floor ceil round trunc sign sqrt pow min max clamp exp ln log10 sin cos ... gcd lcm factorial bit_not bit_and bit_or bit_xor sum mean median variance stddev min_all max_all dot`、定数 `PI E TAU`。
+- `muton.time`（UTC、固定長引数）: `now now_ms iso(ts) date(ts) parse_iso(s) make_date(y, m, d) make(y, m, d, h, mi, s) year month day hour minute second weekday weekday_name add_days add_hours add_secs diff_secs sleep_ms`。現在時刻は `muton.time:now >> muton.time:iso`。
+- `muton.fs`: `exists(path) read(path) write(path, content)`。
+- `muton.env`（読み取り専用）: `get get_or has keys cwd os arch args pid`、`muton.env["PATH"]`。
+- `muton.json`: `obj:to_json`、`json >> obj:load_json`、`muton.json.NULL`、`muton.json:or_else(v, 代替)`、`muton.json:is_null(v)`。
+- `muton.serializable`: `obj:serialize` / `obj:serialize("binary")` / `obj:serialize("text", path)`、`obj:restore(data_or_path)`、`to_text to_binary save_text save_binary load`。
+- `muton.collection`、`muton.freezable`、`muton.streamable`: 上記の契約と補助関数。
+
+## v0.1.3 の既知不具合と回避策
+
+仕様どおりのコードでも v0.1.3 では期待どおり動かないものがあります。サンプルは仕様どおりに書き、動かないものは examples/llm/pending/ に分けています。
+
+| 症状 | 回避策（v0.1.3） |
+| :--- | :--- |
+| `{ }` ブロックの中の for / foreach / while、if 内の `var` 初期化、func 本体から外側の変数を参照すると `undefined variable`。修飾パス（`a.v`）だと書き込みが黙って消える | ループはトップレベルに置く |
+| for / while の中の `:push` がほとんどの実行で消える | 配列への追加は `foreach` の中で行う |
+| 並列ブロックから状態を書き換える func を呼ぶと更新が失われる | 並列ブロックの中から書き換え用の func を呼ばない |
+| 先に読むブロックと後で書くブロック（WAR）の順序が保証されない | 同じ変数を読むブロックと書くブロックを並べない |
+| バウンダリーを値として使う（関数の引数に渡す等）と `undefined variable` | 必要なフィールドを個別の引数で渡す |
+| バウンダリーの中の配列に `obj.xs:push(v)` できない（`is not an array`） | 配列はトップレベルの `var` に置く |
+| `:freeze` 後の書き込みが通ることがある（実行ごとに変わる） | `const` を使う |
+| システムエラーの `err.code` がすべて `"runtime.error"` | `err.code` は `"user.bailed"` と `"contract.violation"` の判定にだけ使う |
+| stdout がブロック終了まで溜められ、停止すると消える。失敗した try の中の stdout も消える | 確実に残す出力は try の外か recover に書く。進捗は stderr |
+| bail のコードが終了コードにならない（常に 1） | 終了コードで状態を返さない |
+| 再帰 500 段前後でプロセスが落ちる。ループ上限 100 万回 | 深い再帰を避ける |
+| 整数オーバーフローが停止せずラップする | 大きな値の範囲を自分で確認する |
+| `import ... as`、`import "パス"`、`use ... as` が構文エラー | `import muton.str;` の形だけ使い、完全修飾名で呼ぶ |
+| try の中の `muton.fs:write` は失敗しても取り消されない（扱いは仕様検討中） | 取り消せない I/O は try の外で行う |
+
+## 関連ファイル
+
+- [examples/llm/](examples/llm/README.md): 慣用的なサンプル集（各 `.mtn` に期待出力 `.out` 付き。v0.1.3 で全件通過）
+- [examples/llm/pending/](examples/llm/pending/): 仕様どおりだが v0.1.3 では動かない書き方
+- [docs/llm/good-vs-bad.md](docs/llm/good-vs-bad.md): 良い例 / 悪い例の対比集
+- [docs/muton-script.md](docs/muton-script.md): 言語仕様
+- [docs/grammar.ebnf](docs/grammar.ebnf): 構文（EBNF）
+- [docs/mutonse.md](docs/mutonse.md): 実行環境仕様
+- [docs/design-decisions.md](docs/design-decisions.md): ADR-001〜016
+- [docs/stdlib.md](docs/stdlib.md): 標準ライブラリ
+- [docs/coding-style.md](docs/coding-style.md): 推奨スタイル

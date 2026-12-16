@@ -1,0 +1,44 @@
+// サンプル 07: 契約（contract）による構造チェック
+// 要点:
+//   - contract は「必要なフィールドと func の形」だけを宣言する軽量な構造的型付け。継承はない。
+//   - `名前 : 契約1, 契約2 { ... }` でバウンダリー宣言に直接付ける。宣言の `}` 時点で検証される。
+//   - 契約で型を決めたフィールドに別の型を入れる、必須フィールドを :delete する、
+//     といった操作は err.code == "contract.violation" で拒否される。
+//   - `func f<T : 契約>` でジェネリック関数の受け手を制約できる。
+//   - Streamable 契約（func write(v)）を満たすと `<<` と `>>` の受け手になれる。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+import muton.str;
+import muton.streamable;
+
+contract Named {
+    var name : string;
+    func greet : string;
+}
+
+user : Named {
+    var name = "Alice";
+    func greet : string { return "Hi, " + name; }
+}
+stdout << user:greet << endl;
+
+// 契約違反は try で受けられ、状態は変わらない
+try {
+    user.name = 42;
+} recover (err) {
+    stdout << "rejected: " << err.code << endl;
+}
+stdout << user.name << endl;
+
+// 契約で受け手を制約したジェネリック関数
+func shout<T : Named> { return muton.str:upper(T.name); }
+stdout << user:shout << endl;
+
+// Streamable: write を持つバウンダリーはストリームとして使える
+logger : Streamable {
+    var buf = "";
+    func write(v) { buf = buf + v:string; }
+}
+logger << "[log] " << "start";
+"!" >> logger >> stdout;      // >> は logger に書いたうえで値を素通し（tee）
+stdout << endl << logger.buf << endl;

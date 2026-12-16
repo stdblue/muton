@@ -1,0 +1,20 @@
+// 仕様どおりの書き方（v0.1.3 では動かない）: 引数が多い関数にオプション用バウンダリーを渡す（ADR-012）
+// 仕様: 仮引数に契約名を付けると、入口で必須フィールドと型を検証する。
+// v0.1.3: バウンダリーを関数の引数に渡すと `undefined variable 'server_opt'` で停止する。
+// 回避策（v0.1.3）: 必要なフィールドを個別の引数で渡す。
+import muton.io.console;
+
+contract ServerOption {
+    var host : string;
+    var port : integer;
+}
+
+func describe(opt : ServerOption) : string {
+    return opt.host + ":" + opt.port:string;
+}
+
+server_opt {
+    var host = "127.0.0.1";
+    var port = 9000;
+}
+stdout << describe(server_opt) << endl;

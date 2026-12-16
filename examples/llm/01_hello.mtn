@@ -1,0 +1,17 @@
+// サンプル 01: 出力の基本
+// 要点:
+//   - 文末は必ず `;`。ファイル拡張子は .mtn。
+//   - 出力は C++ 風のストリーム演算子 `<<`。`endl` で改行。
+//   - `stdout << ...` は左辺のストリーム自身を返すので連鎖できる。
+//   - エラー出力は `stderr`（stdout には混ざらない）。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+
+stdout << "Hello, World!" << endl;
+
+var name = "muton";
+var version = 1;
+// 文字列以外もそのまま流せる（:string で明示変換しなくてよい）
+stdout << "name=" << name << ", version=" << version << endl;
+
+stderr << "これは標準エラーへ出る" << endl;

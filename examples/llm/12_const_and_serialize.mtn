@@ -1,0 +1,30 @@
+// サンプル 12: 不変性（const）と状態の保存・復元（serialize / restore）
+// 要点:
+//   - `const X = ...;` と `const 名前 { const ... }` は二度と変更できない。書き換えは拒否される。
+//   - 普段は守りたいが設定リロード時だけ変えたいバウンダリーには :freeze / :unfreeze を使う
+//     （v0.1.3 では :freeze 後の書き込みが通ってしまう既知不具合 → pending/ 参照）。
+//   - すべてのバウンダリーは :serialize で状態を文字列にし、:restore で戻せる。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+import muton.serializable;
+
+const MAX_USERS = 100;
+const DEFAULTS {
+    const HOST = "127.0.0.1";
+    const PORT = 8080;
+}
+
+try {
+    DEFAULTS.PORT = 9000;
+} recover (err) {
+    stdout << "const is read-only" << endl;
+}
+stdout << DEFAULTS.HOST << ":" << DEFAULTS.PORT << " max=" << MAX_USERS << endl;
+
+// スナップショットを取って、変更してから元に戻す
+counter { var n = 1; var label = "a"; }
+var snapshot = counter:serialize;
+counter.n = 999;
+counter.label = "changed";
+counter:restore(snapshot);
+stdout << counter.n << " " << counter.label << endl;

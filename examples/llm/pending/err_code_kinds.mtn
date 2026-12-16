@@ -1,0 +1,12 @@
+// 仕様どおりの書き方（v0.1.3 では動かない）: err.code でシステムエラーの種類を判別する
+// 仕様: err.code はドット区切りの機械判別コード（"type.mismatch"、"contract.violation" など）。
+//       算術エラーと型変換エラーは別のコードになる。
+// v0.1.3: システムエラーがすべて "runtime.error" になる（contract.violation と user.bailed は区別される）。
+// 回避策（v0.1.3）: err.code は "user.bailed" / "contract.violation" との比較にだけ使う。
+import muton.io.console;
+
+var c1 = "";
+var c2 = "";
+try { var x = 1 / 0; } recover (err) { c1 = err.code; }
+try { var y = "abc":integer; } recover (err) { c2 = err.code; }
+stdout << (c1 != c2) << endl;
