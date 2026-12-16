@@ -237,6 +237,7 @@ var port = muton.env:get("PORT")
   1. **バウンダリー内定義（固有メソッド）**: `SampleA { var num = 0; func Count { return num; } }` — `SampleA` 内の `private` 変数にもアクセス可能。
   2. **独立定義（汎用・ライブラリ拡張の主軸）**: `func Count<T> { return T.count; }` — 元のオブジェクトを拡張せずに適用でき、`protected` なリモートオブジェクト（`mutonse.<id>.SampleB:Count`）にもそのまま使える。
 - **戻り値 `return expr;`**: `func` やパイプライン `recover` ブロックから単一値を返す記法はすべて `return expr;` に統一されています（`stdout << SampleA:Count;` のようにストリーム連携可能）。関数およびパイプライン `recover` ブロックの外で `return` を記述すると構文エラー（Fail-Fast）になります。
+- **固定長引数への統一（[ADR-012](design-decisions.md)）**: `func` の仮引数はすべて固定長であり、デフォルト引数・可変長引数・名前付き引数構文は持ちません（引数個数の不一致は即 Fail-Fast）。多数のオプションを扱う場合は、オプション用メモリバウンダリー（`contract` による必須検証 ＋ `v0.2.0` `Clonable` `:clone` ＋ `muton.collection` の `get_or`）または `snake_case` の別メッセージ名で表現します。
 - **推奨コーディングスタイル（must ではなく推奨。詳細は [coding-style.md](coding-style.md)）**:
   - **オブジェクト空間・変数・メッセージ / `func` 名**: 小文字スネークケース（`snake_case`、例: `user`, `shared_room`, `to_json`, `is_frozen`）。
   - **`contract` 名**: パスカルケース（`PascalCase`、例: `Serializable`, `Dictionary`, `Freezable`）。

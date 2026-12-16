@@ -1065,82 +1065,101 @@ fn parse_iso_utc(s: &str) -> Result<i64, String> {
     unix_from_civil(year, month, day, hour, min, sec)
 }
 
-fn optional_ts_arg(fn_name: &str, args: &[Value]) -> Result<i64, RuntimeError> {
-    if args.is_empty() {
-        Ok(unix_now_secs())
-    } else {
-        expect_int_arg(fn_name, args, 0)
+fn require_ts_arg(fn_name: &str, args: &[Value]) -> Result<i64, RuntimeError> {
+    if args.len() != 1 {
+        return Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!(
+                "{fn_name} expects exactly 1 integer timestamp argument, got {} (ADR-012: use `muton.time:now >> {fn_name}` for current time)",
+                args.len()
+            ),
+        ));
     }
+    expect_int_arg(fn_name, args, 0)
 }
 
 fn register_time_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.time", "now", |_| Ok(Value::Int(unix_now_secs())));
     reg.register("muton.time", "now_ms", |_| Ok(Value::Int(unix_now_ms())));
     reg.register("muton.time", "iso", |args| {
-        let ts = optional_ts_arg("muton.time:iso", args)?;
+        let ts = require_ts_arg("muton.time:iso", args)?;
         let (y, m, d, h, mi, s, _) = civil_from_unix(ts);
         Ok(Value::String(format!(
             "{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"
         )))
     });
     reg.register("muton.time", "date", |args| {
-        let ts = optional_ts_arg("muton.time:date", args)?;
+        let ts = require_ts_arg("muton.time:date", args)?;
         let (y, m, d, _, _, _, _) = civil_from_unix(ts);
         Ok(Value::String(format!("{y:04}-{m:02}-{d:02}")))
     });
     reg.register("muton.time", "year", |args| {
-        let ts = optional_ts_arg("muton.time:year", args)?;
+        let ts = require_ts_arg("muton.time:year", args)?;
         Ok(Value::Int(civil_from_unix(ts).0))
     });
     reg.register("muton.time", "month", |args| {
-        let ts = optional_ts_arg("muton.time:month", args)?;
+        let ts = require_ts_arg("muton.time:month", args)?;
         Ok(Value::Int(civil_from_unix(ts).1 as i64))
     });
     reg.register("muton.time", "day", |args| {
-        let ts = optional_ts_arg("muton.time:day", args)?;
+        let ts = require_ts_arg("muton.time:day", args)?;
         Ok(Value::Int(civil_from_unix(ts).2 as i64))
     });
     reg.register("muton.time", "hour", |args| {
-        let ts = optional_ts_arg("muton.time:hour", args)?;
+        let ts = require_ts_arg("muton.time:hour", args)?;
         Ok(Value::Int(civil_from_unix(ts).3 as i64))
     });
     reg.register("muton.time", "minute", |args| {
-        let ts = optional_ts_arg("muton.time:minute", args)?;
+        let ts = require_ts_arg("muton.time:minute", args)?;
         Ok(Value::Int(civil_from_unix(ts).4 as i64))
     });
     reg.register("muton.time", "second", |args| {
-        let ts = optional_ts_arg("muton.time:second", args)?;
+        let ts = require_ts_arg("muton.time:second", args)?;
         Ok(Value::Int(civil_from_unix(ts).5 as i64))
     });
     reg.register("muton.time", "weekday", |args| {
-        let ts = optional_ts_arg("muton.time:weekday", args)?;
+        let ts = require_ts_arg("muton.time:weekday", args)?;
         Ok(Value::Int(civil_from_unix(ts).6 as i64))
     });
     reg.register("muton.time", "weekday_name", |args| {
         const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        let ts = optional_ts_arg("muton.time:weekday_name", args)?;
+        let ts = require_ts_arg("muton.time:weekday_name", args)?;
         let idx = civil_from_unix(ts).6 as usize;
         Ok(Value::String(NAMES[idx].to_string()))
     });
+    reg.register("muton.time", "make_date", |args| {
+        if args.len() != 3 {
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!(
+                    "muton.time:make_date expects exactly 3 integer arguments (y, m, d), got {}",
+                    args.len()
+                ),
+            ));
+        }
+        let y = expect_int_arg("muton.time:make_date", args, 0)?;
+        let m = expect_int_arg("muton.time:make_date", args, 1)? as u32;
+        let d = expect_int_arg("muton.time:make_date", args, 2)? as u32;
+        unix_from_civil(y, m, d, 0, 0, 0)
+            .map(Value::Int)
+            .map_err(RuntimeError::new)
+    });
     reg.register("muton.time", "make", |args| {
+        if args.len() != 6 {
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!(
+                    "muton.time:make expects exactly 6 integer arguments (y, m, d, h, mi, s), got {} (use muton.time:make_date for date-only)",
+                    args.len()
+                ),
+            ));
+        }
         let y = expect_int_arg("muton.time:make", args, 0)?;
         let m = expect_int_arg("muton.time:make", args, 1)? as u32;
         let d = expect_int_arg("muton.time:make", args, 2)? as u32;
-        let h = args
-            .get(3)
-            .map(|_| expect_int_arg("muton.time:make", args, 3))
-            .transpose()?
-            .unwrap_or(0) as u32;
-        let mi = args
-            .get(4)
-            .map(|_| expect_int_arg("muton.time:make", args, 4))
-            .transpose()?
-            .unwrap_or(0) as u32;
-        let s = args
-            .get(5)
-            .map(|_| expect_int_arg("muton.time:make", args, 5))
-            .transpose()?
-            .unwrap_or(0) as u32;
+        let h = expect_int_arg("muton.time:make", args, 3)? as u32;
+        let mi = expect_int_arg("muton.time:make", args, 4)? as u32;
+        let s = expect_int_arg("muton.time:make", args, 5)? as u32;
         unix_from_civil(y, m, d, h, mi, s)
             .map(Value::Int)
             .map_err(RuntimeError::new)

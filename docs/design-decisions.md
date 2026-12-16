@@ -439,6 +439,91 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 ---
 
+## ADR-012: 関数のデフォルト引数の不採用とオプションオブジェクト（`contract` ＋ `Clonable` / `Dictionary`）への統一
+
+- **ステータス**: 確定（固定長引数原則および `muton.time` 固定長統一を適用／`Clonable`・バウンダリー引数渡しは `v0.2.0` で実装予定）
+- **対象マイルストーン**: `v0.2.0`（言語コア構文・`Clonable` 導入・標準ライブラリ整備）
+- **関連 Issue**: [#17](https://github.com/stdblue/muton/issues/17)
+- **関連ドキュメント**: [muton-script.md](muton-script.md), [grammar.ebnf](grammar.ebnf), [stdlib.md](stdlib.md), ADR-005, ADR-008, ADR-011
+
+### 1. 背景・課題（Context）
+
+現在（`v0.1.2`）、ユーザーが定義する `func` にはデフォルト引数（省略可能引数）の構文が存在せず固定長引数のみとなっている一方、第 3 層の Rust ネイティブ関数の一部（`muton.time:iso([ts])` 等）には省略可能引数が存在し、表現力に非対称がある。
+
+「手抜き言語」としての利便性向上のためにデフォルト引数構文（`func f(a, b = expr)`）を導入すべきか検討した結果、`muton` 固有の実行モデル（すべてが独立メモリバウンダリー・値コピー転送・自動 `[in]` 依存収集・Wasm/gRPC プラグイン統一呼び出し）において、以下の構造的歪みが生じることが判明した。
+
+- **リモート呼び出し・プラグイン ABI での評価主体と暗黙転送の不透明さ**:
+  - 呼び出し側でデフォルト式を展開すると、呼び出しコードに書いていないオブジェクトを裏で生成・シリアライズしてネットワーク／Wasm 境界越しに転送することになり、データ転送の透明性を損なう。
+  - 受信側で展開しようとすると、共通プロトコル（`ValueProto`）に「引数が省略された状態（`Unset` / `Missing`）」を持ち込む必要が生じ、ADR-011 で言語コアから追放した `null` 概念が ABI レベルで復活してしまう。
+- **暗黙の `[in]` 依存収集と `warding` ロックの隠蔽**:
+  - デフォルト式に外部バウンダリー（例: `opt = DefaultOption`）が書かれると、呼び出し側で引数を省略したときだけコード上に現れない `[in]` 依存と `warding` ロック待ちが裏で発生し、並列スケジュールとロック競合の予測可能性を損なう。
+- **`contract` 充足判定とメッセージ解決の複雑化**:
+  - 1 つの `func` が複数のアリティ（引数個数）を持つことで、構造的 `contract` のシグネチャ一致判定や L4 兄弟ライブラリ間の `AmbiguousMessage` 検出が複雑化する。
+
+### 2. 決定（Decision）
+
+#### 2.1. デフォルト引数構文の不採用（固定長引数への統一）
+- **言語構文としての不採用**: [grammar.ebnf](grammar.ebnf) の仮引数規則（`param := identifier type_annotation? ;`）を維持し、デフォルト値付き引数・可変長引数・名前付き引数専用構文は導入しない。
+- **第 3 層ネイティブライブラリの段階的統一**: 既存の Rust ネイティブ関数にある省略可能引数（`muton.time:iso([ts])` 等）も、固定長引数および別メッセージ名（`iso(ts)` 必須化＋現在時刻は `muton.time:now >> muton.time:iso`、`make_date(y, m, d)` / `make(y, m, d, h, mi, s)` 分離）へ統一し、第 0 層（`.mtn`）と第 3 層（Rust）のシグネチャ表現力を完全に一致させる。
+
+#### 2.2. 引数が多い場合の標準パターン：オプションオブジェクトの活用
+多数のパラメータや省略可能オプションを扱いたい場合は、専用構文を増やさず `muton` 既存のメモリバウンダリー機構（名前付き引数オブジェクト）を用いる方針とする。
+
+- **受け取り側での構造検証（`contract` による型安全化）**:
+  - 仮引数の型注釈に `contract` 名を指定（`func connect(opt: ConnectOption)`）することで、必須フィールドの有無と型を入り口で厳格に検証する（不一致時は即 Fail-Fast）。
+- **呼び出し側での差分生成（`v0.2.0` `Clonable` によるプロトタイプ複製）**:
+  - 基準となる設定バウンダリーを `:clone` で複製し、変更したいフィールドだけを上書きして渡すことで、どのオブジェクトがコピー・転送されるかをコード上に 100% 明示する。
+  - **`:clone` の可変性規約**: 複製元が `const` または `frozen` であっても、明示的な `const` なしで複製した結果（`var opt = DEFAULT_OPT:clone;`）は**新しい可変バウンダリー**として生成する。不変にしたい場合は `const` 宣言または複製後に `opt:freeze;` を用いる。
+- **任意オプションの補完（`muton.collection` の `Dictionary` 操作）**:
+  - 契約で必須指定していない任意キーは、関数側で `opt:get_or("timeout", 30)` のように `Dictionary` メッセージで安全にデフォルト値を補う。
+- **単純なバリエーションは関数名分離**:
+  - オプションが 1〜2 個の単純なケースでは、`connect(host)` と `connect_port(host, port)` のように `snake_case` の別メッセージとして分離する。
+
+- **記述例**（※`const` バウンダリー内のメンバー宣言規則は [#15](https://github.com/stdblue/muton/issues/15) で別途検討中）:
+  ```muton
+  import muton.collection;
+  import muton.clonable;
+
+  contract ConnectOption {
+      var host: string;
+      var port: integer;
+  }
+
+  const DEFAULT_CONNECT_OPT {
+      const host = "127.0.0.1";
+      const port = 8080;
+  }
+
+  func connect(opt: ConnectOption) {
+      var timeout = opt:get_or("timeout", 30);
+      // 接続処理...
+  }
+
+  // 呼び出し側：何をコピーして渡すかがコード上に明示される
+  var opt = DEFAULT_CONNECT_OPT:clone;
+  opt.port = 9000;
+  opt["timeout"] = 60;
+  connect(opt);
+  ```
+
+### 3. 検討した代替案（Alternatives Considered）
+
+| 代替案 | 不採用の理由 |
+| :--- | :--- |
+| **案 A: 末尾引数限定でデフォルト値（`param = expr`）を導入** | リモート／Wasm 呼び出し時の暗黙転送または ABI への `Unset` 状態混入、コードに現れない `[in]` 依存・ロック競合、および `contract` 判定の複雑化を招く。 |
+| **案 B: 言語組み込みの名前付き引数構文（`connect(host: "a", port: 80)`）** | `muton` では `:` がすでに「型注釈」および「メッセージ送信」のコア記号であり、引数リスト内での `:` 導入は構文・視覚上の混乱を招く。既存のバウンダリー渡しで十分に代替可能。 |
+
+### 4. 影響とトレードオフ（Consequences）
+
+- **ポジティブな影響**:
+  - コア文法と Block IR・プラグイン ABI が固定長引数のまま保たれ、暗黙のデータ転送や隠れたロック依存が発生しない。
+  - 「引数が多いときはオプション用バウンダリー（オブジェクト）にまとめる」という設計パターンが定着し、`contract` による入力検証や UML オブジェクト図での可視化とも自然に連動する。
+- **注意点・今後の設計課題**:
+  - オプションオブジェクトの快適な記述体験（プロトタイプ複製）を支えるため、`v0.2.0` での `contract Clonable`（`:clone`）の実装優先度が高い。
+  - [stdlib.md](stdlib.md) に記載されている一部ネイティブ関数の省略可能引数表記について、`v0.2.0`〜`v1.0.0` の API 整理フェーズで別名メッセージへ統一する方針を反映する必要がある。
+
+---
+
 ## ADR-015: ファイルパス指定 `import`（`import "<path>" [as <alias>];`）への統合と、`include` / 動的外部実行の整理
 
 - **ステータス**: 確定（`import` 統合方針は v0.2.0 向け実装予定／動的外部スクリプト実行ライブラリは将来検討）

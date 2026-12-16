@@ -3354,6 +3354,11 @@ mod tests {
                 var iso = leap_next >> muton.time:iso;
                 var wday = leap_next >> muton.time:weekday_name;
                 var made = muton.time:make(2024, 2, 29, 12, 30, 0);
+                var made_date = muton.time:make_date(2024, 2, 29) >> muton.time:iso;
+                var now_iso_ok = (muton.time:now >> muton.time:iso) != "";
+                // ADR-012: omitting required args fails fast
+                var iso_arity_err = muton.time:iso >> recover (err) { return err.code; };
+                var make_arity_err = muton.time:make(2024, 2, 29) >> recover (err) { return err.code; };
 
                 // env:get and bracket indexing `muton.env[key]` both integrate with `>> recover`
                 var missing = "__MUTON_DEFINITELY_UNSET_VAR__"
@@ -3370,6 +3375,8 @@ mod tests {
                 var fallback2 = muton.env:get_or("__MUTON_DEFINITELY_UNSET_VAR__", "ok");
 
                 stdout << iso << "|" << wday << "|" << (made == leap_next)
+                       << "|" << made_date << "|" << now_iso_ok
+                       << "|" << iso_arity_err << "|" << make_arity_err
                        << "|" << missing << "|" << missing_idx << "|" << (path_val != "")
                        << "|" << has_path << "|" << dict_or
                        << "|" << fallback2 << "|" << (muton.env:pid > 0)
@@ -3379,7 +3386,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             out.stdout,
-            "2024-02-29T12:30:00Z|Thu|true|fallback_env|fallback_idx|true|true|from_dict|ok|true|true"
+            "2024-02-29T12:30:00Z|Thu|true|2024-02-29T00:00:00Z|true|type.mismatch|type.mismatch|fallback_env|fallback_idx|true|true|from_dict|ok|true|true"
         );
     }
 

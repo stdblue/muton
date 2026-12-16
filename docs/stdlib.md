@@ -83,10 +83,10 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 - **配列統計・ベクトル**: `sum(xs)`, `mean(xs)`, `median(xs)`, `variance(xs)`, `stddev(xs)`, `min_all(xs)`, `max_all(xs)`, `dot(a, b)`
 - **拡張予定（`v0.6.0`）**: ビット論理演算・ビット操作（`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `bit_test`, `popcount`, `leading_zeros`, `trailing_zeros` — コア構文に `&` / `|` / `^` を増やさず `flags >> muton.math:bit_and(mask)` のように提供）、行列演算・統計拡充
 
-### `muton.time`（UTC カレンダー・タイムスタンプ）
+### `muton.time`（UTC カレンダー・タイムスタンプ — 固定長引数統一・[ADR-012](design-decisions.md)）
 - **取得**: `now`, `now_ms`
-- **変換・生成**: `iso([ts])`, `date([ts])`, `parse_iso(str)`, `make(y, m, d, [h, mi, s])`
-- **要素分解**: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `weekday_name`
+- **変換・生成**: `iso(ts)`, `date(ts)`, `parse_iso(str)`, `make_date(y, m, d)`, `make(y, m, d, h, mi, s)`（現在時刻の整形は `muton.time:now >> muton.time:iso` のようにパイプラインで連結）
+- **要素分解**: `year(ts)`, `month(ts)`, `day(ts)`, `hour(ts)`, `minute(ts)`, `second(ts)`, `weekday(ts)`, `weekday_name(ts)`
 - **演算・待機**: `add_days(ts, d)`, `add_hours(ts, h)`, `add_secs(ts, s)`, `diff_secs(a, b)`, `sleep_ms(ms)`
 
 ### `muton.env`（読み取り専用 OS 環境バウンダリー）
