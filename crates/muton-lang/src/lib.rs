@@ -607,5 +607,23 @@ switch (status_code) {
             "s0",
         );
         assert!(dw_ok.warnings.is_empty());
+
+        // 12. Contract extensions & `accessor` removed from type_keyword (ADR-016)
+        assert!(parse(
+            r#"
+var accessor = 1;
+contract UserSchema {
+    const id : string;
+    var age : integer;
+    func label(prefix : string) : string;
+}
+public user : UserSchema, Serializable {
+    const id = "u1";
+    var age = 20;
+    func label(p : string) : string { return p + id; }
+}
+"#
+        )
+        .is_ok());
     }
 }

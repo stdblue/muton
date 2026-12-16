@@ -58,7 +58,6 @@ pub enum TokenKind {
     KwString,
     KwBool,
     KwArray,
-    KwAccessor,
 
     // Control keywords
     KwLoop,
@@ -150,7 +149,6 @@ impl TokenKind {
                 | TokenKind::KwString
                 | TokenKind::KwBool
                 | TokenKind::KwArray
-                | TokenKind::KwAccessor
         )
     }
 
@@ -161,7 +159,6 @@ impl TokenKind {
             TokenKind::KwString => Some("string"),
             TokenKind::KwBool => Some("bool"),
             TokenKind::KwArray => Some("array"),
-            TokenKind::KwAccessor => Some("accessor"),
             _ => None,
         }
     }
@@ -180,7 +177,6 @@ impl fmt::Display for TokenKind {
             TokenKind::KwString => write!(f, "string"),
             TokenKind::KwBool => write!(f, "bool"),
             TokenKind::KwArray => write!(f, "array"),
-            TokenKind::KwAccessor => write!(f, "accessor"),
             TokenKind::KwLoop => write!(f, "loop"),
             TokenKind::KwDefine => write!(f, "define"),
             TokenKind::KwCondition => write!(f, "condition"),

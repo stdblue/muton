@@ -256,7 +256,11 @@ var port = muton.env:get("PORT")
     4. **L5（全オブジェクト共通プリミティブ）**: `:ls`, `:count`, `:keys`, `:delete`, `:serialize`, `:restore`, `:freeze`, `:unfreeze`, `:is_frozen` 等
   - **明示修飾呼び出し `target:namespace.selector(args...)`**（例：`User:muton.serializable.to_text`, `Item:pkg.alpha.tag`）: 階層探索をバイパスして指定バウンダリーの関数を直接呼び出す（兄弟衝突の解消・L1 バイパス・`public shared` の明示コールに使用）。
     - **`:` 直後の `.` の解釈規則**: `:` の直後に続く `.` は常に明示修飾名前空間（ADR-002）として解釈される。メッセージ送信の戻り値に対して `.` アクセスを行いたい場合は、`obj:msg().field` のように `()` を明示する（または `(obj:msg).field` と記述する）。
-- **構造的契約（`contract`）**: `contract Countable { var count : integer; }` のように必須フィールド（＋型）や必須 `func` を宣言し、`func read<T : Countable> { ... }` と制約を付けられる。対象オブジェクトが契約を満たさない場合は本体実行前に即座に停止する。
+- **構造的契約（`contract` — [ADR-016](design-decisions.md)）**:
+  - 実装継承や値条件による DbC を持ち込まない軽量な構造的型付けとして、`var` / `const` フィールド（可変性を含め厳格一致）と必須 `func`（仮引数名は無視し、引数個数および契約側が指定した引数型・戻り値型制約 `: T` の一致を検証）を宣言できる。
+  - **オブジェクト宣言への直接付与**: `logger : Streamable { ... }` や `public user : UserSchema, Serializable { ... }` のようにバウンダリー定義自体に契約を付与できる。構築完了時に L1・L5 のみで即時検証し、実行中も必須フィールドの `:delete` や契約違反の型代入を `contract.violation` で即座に拒否する（`try` / `recover` 内では自動ロールバック）。
+  - **ジェネリクス関数制約**: `func read<T : Countable> { ... }` では L1・L5 に加え、呼び出し側スコープの独立 `func<T>`（L2〜L4）による後付け拡張も充足対象として認める。
+  - なお、未使用の型キーワード `accessor` は廃止され、通常の識別子として利用可能（`type_keyword` はプリミティブ 5 型に純化）。
 
 ### 5.5 トランザクショナル動的エラー回復（`try` / `retry` / `recover` / `bail`）
 - `muton` は `throw exception` による大域ジャンプや例外型階層（`Throwable`）を持たない。通常スクリプト実行（非 REPL）において**唯一発生する自動ロールバック機構**であり、エラー発生時は必ず**ブロック実行前のクリーンな状態へロールバック**した上で、回復修飾子が付与されている場合のみ `recover` ブロックを実行する（詳細は [ADR-010](design-decisions.md)）：

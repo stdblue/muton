@@ -3419,6 +3419,147 @@ mod tests {
     }
 
     #[test]
+    fn contract_extensions_module_decl_const_return_and_protection_adr016() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        // 1. Valid object declaration with multiple contracts (`UserSchema`, `Freezable` L5),
+        //    `const` field requirement, param name ignored, return type checked, and `accessor` as ordinary ident.
+        let out_ok = engine
+            .run_interactive(
+                r#"
+                import muton.freezable;
+
+                var accessor = "ok_ident";
+
+                contract UserSchema {
+                    const id : string;
+                    var age : integer;
+                    func label(prefix : string) : string;
+                }
+
+                public user : UserSchema, Freezable {
+                    const id = "u001";
+                    var age = 25;
+                    func label(p : string) : string {
+                        return p + id;
+                    }
+                }
+
+                // Runtime protection: deleting or mistyping a required contract field fails with `contract.violation`
+                var del_code = "";
+                try {
+                    user:delete("age");
+                } recover (err) {
+                    del_code = err.code;
+                }
+
+                var assign_code = "";
+                try {
+                    user.age = "not_an_int";
+                } recover (err) {
+                    assign_code = err.code;
+                }
+
+                // Valid mutable update succeeds
+                user.age = 26;
+                stdout << accessor << "|" << user:label("ID:") << "|" << del_code << "|" << assign_code << "|" << user.age;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out_ok.stdout,
+            "ok_ident|ID:u001|contract.violation|contract.violation|26"
+        );
+
+        // 2. Contract requires `const`, object provides `var` -> Fail-Fast (`contract.violation`)
+        let bad_const = engine.run_interactive(
+            r#"
+            bad_user1 : UserSchema {
+                var id = "u002";
+                var age = 20;
+                func label(p : string) : string { return p + id; }
+            }
+            "#,
+        );
+        assert!(bad_const.is_err());
+
+        // 3. Contract requires mutable `var`, object provides `const` -> Fail-Fast (`contract.violation`, C.1)
+        let bad_var = engine.run_interactive(
+            r#"
+            bad_user2 : UserSchema {
+                const id = "u003";
+                const age = 20;
+                func label(p : string) : string { return p + id; }
+            }
+            "#,
+        );
+        assert!(bad_var.is_err());
+
+        // 4. Contract requires return type `: string`, impl omits or mismatches `: integer` -> Fail-Fast
+        let bad_ret_sig = engine.run_interactive(
+            r#"
+            bad_user3 : UserSchema {
+                const id = "u004";
+                var age = 20;
+                func label(p : string) : integer { return 1; }
+            }
+            "#,
+        );
+        assert!(bad_ret_sig.is_err());
+
+        // 5. Function runtime return type mismatch fails fast with `type.mismatch` (C.2)
+        let out_ret_runtime = engine
+            .run_interactive(
+                r#"
+                func bad_ret() : integer {
+                    return "oops";
+                }
+                try {
+                    var x = bad_ret();
+                } recover (err) {
+                    stdout << err.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_ret_runtime.stdout, "type.mismatch");
+
+        // 6. L1/L5 vs L1..L5 lookup scope:
+        //    object declaration rejects external standalone `func<T>`, while generic `func<T: C>` accepts it.
+        let out_scope = engine
+            .run_interactive(
+                r#"
+                contract Taggable {
+                    func tag() : string;
+                }
+                func tag<T>() : string {
+                    return "ext_tag";
+                }
+                func show_tag<T : Taggable>() : string {
+                    return T:tag();
+                }
+                plain_obj {
+                    var v = 1;
+                }
+                stdout << plain_obj:show_tag();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_scope.stdout, "ext_tag");
+
+        let obj_decl_ext = engine.run_interactive(
+            r#"
+            decl_obj : Taggable {
+                var v = 1;
+            }
+            "#,
+        );
+        assert!(obj_decl_ext.is_err());
+    }
+
+    #[test]
     fn muton_math_native_library_scalar_stats_and_pipeline_recover() {
         let engine = Engine::new("local");
         let out = engine

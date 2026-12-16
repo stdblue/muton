@@ -145,6 +145,28 @@ impl Parser {
             }
             offset += 1;
         }
+        // ADR-016: optional `: ContractA, ContractB` before `{`
+        if matches!(self.peek_nth(offset).kind, TokenKind::Colon) {
+            offset += 1;
+            loop {
+                if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                    return false;
+                }
+                offset += 1;
+                while matches!(self.peek_nth(offset).kind, TokenKind::Dot) {
+                    offset += 1;
+                    if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                        return false;
+                    }
+                    offset += 1;
+                }
+                if matches!(self.peek_nth(offset).kind, TokenKind::Comma) {
+                    offset += 1;
+                } else {
+                    break;
+                }
+            }
+        }
         matches!(self.peek_nth(offset).kind, TokenKind::LBrace)
     }
 
@@ -284,7 +306,8 @@ impl Parser {
         let mut members = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
             match self.peek().kind {
-                TokenKind::KwVar => {
+                TokenKind::KwVar | TokenKind::KwConst => {
+                    let is_const = matches!(self.peek().kind, TokenKind::KwConst);
                     let v_kw = self.bump();
                     let (m_name, _) = self.expect_ident()?;
                     let type_hint = if self.eat(&TokenKind::Colon).is_some() {
@@ -294,6 +317,7 @@ impl Parser {
                     };
                     let semi = self.expect(&TokenKind::Semi)?;
                     members.push(ContractMember::Var {
+                        is_const,
                         name: m_name,
                         type_hint,
                         span: v_kw.span.merge(semi.span),
@@ -302,25 +326,33 @@ impl Parser {
                 TokenKind::KwFunc => {
                     let f_kw = self.bump();
                     let (m_name, _) = self.expect_func_name()?;
-                    let mut param_count = 0;
+                    let mut param_types = Vec::new();
                     if self.eat(&TokenKind::LParen).is_some() {
                         if !self.check(&TokenKind::RParen) {
-                            let _ = self.parse_func_param()?;
-                            param_count += 1;
+                            let p = self.parse_func_param()?;
+                            param_types.push(p.type_hint);
                             while self.eat(&TokenKind::Comma).is_some() {
                                 if self.check(&TokenKind::RParen) {
                                     break;
                                 }
-                                let _ = self.parse_func_param()?;
-                                param_count += 1;
+                                let p = self.parse_func_param()?;
+                                param_types.push(p.type_hint);
                             }
                         }
                         self.expect(&TokenKind::RParen)?;
                     }
+                    let return_type = if self.eat(&TokenKind::Colon).is_some() {
+                        Some(self.parse_type_name()?.0)
+                    } else {
+                        None
+                    };
                     let semi = self.expect(&TokenKind::Semi)?;
+                    let param_count = param_types.len();
                     members.push(ContractMember::Func {
                         name: m_name,
                         param_count,
+                        param_types,
+                        return_type,
                         span: f_kw.span.merge(semi.span),
                     });
                 }
@@ -328,7 +360,7 @@ impl Parser {
                     let tok = self.peek().clone();
                     return Err(ParseError {
                         message: format!(
-                            "expected 'var' or 'func' inside contract, found '{}'",
+                            "expected 'var', 'const', or 'func' inside contract, found '{}'",
                             tok.kind
                         ),
                         span: tok.span,
@@ -382,6 +414,13 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
         }
 
+        // ADR-016: optional return type annotation `: type_name`
+        let return_type = if self.eat(&TokenKind::Colon).is_some() {
+            Some(self.parse_type_name()?.0)
+        } else {
+            None
+        };
+
         self.in_returnable_depth += 1;
         let body_res = self.parse_brace_stmts();
         self.in_returnable_depth -= 1;
@@ -393,6 +432,7 @@ impl Parser {
             target_param,
             target_contract,
             params,
+            return_type,
             body,
             span: start_span.merge(body_span),
         })
@@ -463,6 +503,14 @@ impl Parser {
         let kind = kind.unwrap_or(SpaceKind::Warding);
         let (path, path_span) = self.parse_qualified_ident()?;
         let start_span = pub_span.or(kw_span).unwrap_or(path_span);
+        // ADR-016: optional `: ContractA, ContractB` contract list on module_decl
+        let mut contracts = Vec::new();
+        if self.eat(&TokenKind::Colon).is_some() {
+            contracts.push(self.parse_qualified_ident()?.0);
+            while self.eat(&TokenKind::Comma).is_some() {
+                contracts.push(self.parse_qualified_ident()?.0);
+            }
+        }
         self.expect(&TokenKind::LBrace)?;
         let mut items = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
@@ -475,6 +523,7 @@ impl Parser {
             is_shared,
             kind,
             path,
+            contracts,
             items,
             span: start_span.merge(end.span),
         })

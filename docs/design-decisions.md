@@ -761,3 +761,53 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 - **今後の課題**:
   - 動的外部スクリプト実行を行う標準ライブラリ（例: `muton.script`）の仕様検討（破棄可能な独立バウンダリーの生成と返却、入力引数渡し、副作用・ロールバック境界、`muton.process` との棲み分け）。
   - **稼働中オブジェクトのバージョニング対応（将来検討）**: ライブラリ側はパス／名前空間への `v1` / `v2` 明記で分離できる一方、常駐 `muton_se` 上で稼働中のオブジェクトをバージョンアップする要件については、`:serialize` / `:restore`（deserialize）＋`strict` ロック＋`try` / `recover` ロールバックを基本戦略として別途検討する（詳細は [future-considerations.md §6](future-considerations.md#6-稼働中オブジェクトのバージョニングとオンラインマイグレーション) を参照）。
+
+---
+
+## ADR-016: 契約（`contract`）システム拡張（オブジェクト宣言適用・`const` 要求・戻り値型制約・探索範囲）および `accessor` キーワード廃止
+
+- **ステータス**: 確定（`v0.2.0` 向け適用済み）
+- **対象マイルストーン**: `v0.2.0`（言語コア構文・契約検証基盤確定）
+- **関連 Issue**: [#20](https://github.com/stdblue/muton/issues/20)
+- **関連ドキュメント**: [muton-script.md](muton-script.md), [grammar.ebnf](grammar.ebnf), ADR-001, ADR-007, ADR-008, ADR-011
+
+### 1. 背景・課題（Context）
+
+暗黙の型変換の全面禁止、四則・比較演算における `integer` → `float` 昇格、変数宣言・代入時の厳格型一致、情報欠落を伴う明示変換（`3.9:integer` 等）の Fail-Fast（以上 ADR-008）、およびコア `null` の完全廃止（ADR-011）を前提とし、現行の軽量 `contract` システムにおける未取り込みの拡張仕様と型キーワード整理を確定する。
+
+### 2. 決定（Decision）
+
+#### 2.1. 基本方針
+- **構造チェックのみの軽量路線**: 実装継承や値条件による DbC（Design by Contract）は持ち込まず、構造的型付け（必須フィールドおよび必須メソッドの有無・型）のみを検証する（実質的な `abstract class` 化を回避）。
+- **オブジェクト宣言への契約適用**: `logger : Streamable { ... }` や `public user : UserSchema, Serializable { ... }` のように、オブジェクト（バウンダリー）定義自体に直接契約を付与可能とする。
+
+#### 2.2. オブジェクト宣言での契約検証と不変条件保護
+- **構築完了時の即時検証**: オブジェクト定義ブロック `{ ... }` を抜けた瞬間に、指定された全 `contract` の必須メンバー（`var` / `const` / `func` および型制約）が揃っているかを検査し、不足や型不一致があればその場で Fail-Fast 停止する。
+- **実行中の保護**: 契約が付与されたオブジェクトに対して、後から必須フィールドを `:delete` したり、契約と異なる型の値を代入しようとした場合も即座にエラー停止する（`try` / `retry` / `recover` ブロック内であれば実行前スナップショットへ自動ロールバック）。
+
+#### 2.3. `contract` 宣言の表現力とメンバー仕様
+軽量路線を維持しつつ実用上の型安全性を確保するため、契約メンバーについて以下を定める。
+
+| 要素 | 仕様 | 理由・詳細 |
+| :--- | :--- | :--- |
+| **戻り値の型制約** | `func count() : integer;` のように戻り値型を指定可能とする | ADR-007 の `return` 統一に合わせ、呼び出し側が返り値を `integer` として安全に扱えるようにするため（省略時は任意型を許容）。あわせて `func_decl` 側でも省略可能な戻り値型注釈を受理する。 |
+| **`const` / `var` フィールド要求** | `const id : string;` / `var count : integer;` で可変性を厳格区別する | `const` 要求に `var`、および `var` 要求（可変性前提）に `const` を定義した場合はいずれも不適合（`contract.violation` で Fail-Fast）とする。 |
+| **仮引数名の無視と型一致** | 契約側の `func write(v);` に対し、実装側が `func write(data)` と書いても許容する | 構造的型付けの原則に基づき、引数の数と（契約側が指定した）引数型・戻り値型制約の一致で充足を判定する。契約違反はすべて `err.code = "contract.violation"` で統一する。 |
+
+#### 2.4. 契約充足の探索範囲（メッセージ解決 L1〜L5 との整合）
+- **オブジェクト宣言への付与（`obj : MyContract { ... }`）**: オブジェクト自身の固有メソッド（L1）および全オブジェクト共通プリミティブ（L5：`Freezable` の `:freeze` 等）によって完結しているかを検証する。
+- **ジェネリクス関数制約（`func read<T : MyContract>`）**: L1・L5 に加え、呼び出し側スコープで見えている独立 `func<T>`（L2〜L4）による後付け拡張も充足対象として認める。
+
+#### 2.5. `docs/grammar.ebnf` への反映ポイント
+- `module_decl` の契約指定拡張: `contract_list := qualified_ident ( ',' qualified_ident )* ;` を導入し、`module_decl` で `qualified_ident ( ':' contract_list )? '{' item* '}'` を受理できるようにする。
+- `contract_member` および `func_decl` の拡張: `contract_member` に `const` フィールド宣言（`"const" identifier type_annotation? ';'`）と `func` の戻り値型注釈（`type_annotation?`）を追加し、あわせて `func_decl` 側でも省略可能な戻り値型注釈を記述できるようにする。
+- 未使用 `type_keyword` である `"accessor"` の削除: 汎用 `contract` の導入により役割を終えたため、`type_keyword` から `"accessor"` を削除する。これにより `type_keyword` は ADR-011 で定めた 5 つのプリミティブ型（`integer`, `float`, `string`, `bool`, `array`）と完全に一致し、`accessor` は通常の識別子（変数名・関数名）として自由に利用可能になる。
+
+### 3. 影響とトレードオフ（Consequences）
+
+- **ポジティブな影響**:
+  - バウンダリー定義時点で構造的契約違反を即座に Fail-Fast 検出でき、実行中も `:delete` や不正型代入から契約不変条件を保護できる。
+  - `func` の戻り値型制約と `const` フィールド要求により、実装継承を持ち込まずに高い型安全性を確保できる。
+  - `accessor` キーワード廃止により、`type_keyword` がプリミティブ 5 型と完全に一致する。
+- **注意点・今後の設計課題**:
+  - [muton-script.md](muton-script.md) の契約解説節および `crates/muton-lang` / `crates/mutonse` の契約検証・実行中保護（必須フィールドの `:delete` 拒否・型制約適用）へ反映する必要がある。

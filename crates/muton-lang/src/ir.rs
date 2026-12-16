@@ -47,6 +47,7 @@ pub struct IrModule {
     pub is_const: bool,
     pub is_shared: bool,
     pub kind: SpaceKind,
+    pub contracts: Vec<Vec<String>>,
     pub vars: Vec<IrVarDecl>,
     pub funcs: Vec<FuncDecl>,
 }
@@ -261,11 +262,21 @@ impl IrBuilder {
                     is_shared,
                     kind,
                     path,
+                    contracts,
                     items,
                     ..
                 } => {
                     self.flush_pending(&mut pending_stmts);
-                    self.collect_module(*visibility, *is_const, *is_shared, *kind, &[], path, items);
+                    self.collect_module(
+                        *visibility,
+                        *is_const,
+                        *is_shared,
+                        *kind,
+                        &[],
+                        path,
+                        contracts,
+                        items,
+                    );
                 }
                 Item::Contract(contract) => {
                     self.flush_pending(&mut pending_stmts);
@@ -289,6 +300,7 @@ impl IrBuilder {
         self.flush_pending(&mut pending_stmts);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_module(
         &mut self,
         visibility: Visibility,
@@ -297,6 +309,7 @@ impl IrBuilder {
         kind: SpaceKind,
         parent_path: &[String],
         path: &[String],
+        contracts: &[Vec<String>],
         items: &[Item],
     ) {
         let mut full_path = parent_path.to_vec();
@@ -321,6 +334,7 @@ impl IrBuilder {
                     is_shared: nested_shared,
                     kind: nested_kind,
                     path: nested_path,
+                    contracts: nested_contracts,
                     items: nested_items,
                     ..
                 } => {
@@ -330,6 +344,7 @@ impl IrBuilder {
                         is_shared || *nested_shared,
                         *nested_kind,
                         nested_path.clone(),
+                        nested_contracts.clone(),
                         nested_items.clone(),
                     ));
                 }
@@ -373,11 +388,12 @@ impl IrBuilder {
             is_const,
             is_shared,
             kind,
+            contracts: contracts.to_vec(),
             vars,
             funcs,
         });
 
-        for (n_vis, n_const, n_shared, n_kind, n_path, n_items) in nested_modules {
+        for (n_vis, n_const, n_shared, n_kind, n_path, n_contracts, n_items) in nested_modules {
             self.collect_module(
                 n_vis,
                 n_const,
@@ -385,6 +401,7 @@ impl IrBuilder {
                 n_kind,
                 &full_path,
                 &n_path,
+                &n_contracts,
                 &n_items,
             );
         }

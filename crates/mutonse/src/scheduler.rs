@@ -113,6 +113,57 @@ pub fn run_program(
                     }
                 }
             }
+
+            // ADR-016: Immediately verify contracts attached to object declarations (L1 + L5 only)
+            // before attaching anything to the ObjectGraph.
+            if ir.modules.iter().any(|m| !m.contracts.is_empty()) {
+                let mut check_mem = g.snapshot();
+                for (k, v) in &init_changes {
+                    check_mem.insert(k.clone(), v.clone());
+                }
+                let mut check_consts = g.const_paths().clone();
+                for cp in &const_to_mark {
+                    check_consts.insert(cp.clone());
+                }
+                let reg = funcs.read().expect("func registry poisoned");
+                for m in &ir.modules {
+                    if m.contracts.is_empty() {
+                        continue;
+                    }
+                    let ns = m.full_name();
+                    for contract_path in &m.contracts {
+                        crate::executor::verify_contract_against(
+                            &reg,
+                            &check_mem,
+                            &check_consts,
+                            &ns,
+                            contract_path,
+                            false,
+                        )?;
+                    }
+                }
+            }
+        }
+        // Record contract-protected required fields into FuncRegistry for runtime protection (ADR-016)
+        if ir.modules.iter().any(|m| !m.contracts.is_empty()) {
+            let mut reg = funcs.write().expect("func registry poisoned");
+            for m in &ir.modules {
+                let ns = m.full_name();
+                for contract_path in &m.contracts {
+                    let cname = contract_path.join(".");
+                    if let Some(c) = reg.contracts.get(&cname).cloned() {
+                        for member in &c.members {
+                            if let muton_lang::ast::ContractMember::Var { name, type_hint, .. } =
+                                member
+                            {
+                                let full_field = format!("{ns}.{name}");
+                                let expected = type_hint.as_ref().map(|t| t.join("."));
+                                reg.contract_protected_fields.insert(full_field, expected);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !init_changes.is_empty()
             || !vis_to_mark.is_empty()

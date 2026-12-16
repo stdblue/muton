@@ -8,6 +8,7 @@ pub struct Program {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContractMember {
     Var {
+        is_const: bool,
         name: String,
         type_hint: Option<Vec<String>>,
         span: Span,
@@ -15,6 +16,8 @@ pub enum ContractMember {
     Func {
         name: String,
         param_count: usize,
+        param_types: Vec<Option<Vec<String>>>,
+        return_type: Option<Vec<String>>,
         span: Span,
     },
 }
@@ -42,6 +45,7 @@ pub struct FuncDecl {
     pub target_param: Option<String>,
     pub target_contract: Option<Vec<String>>,
     pub params: Vec<FuncParam>,
+    pub return_type: Option<Vec<String>>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -68,6 +72,7 @@ pub enum Item {
         is_shared: bool,
         kind: SpaceKind,
         path: Vec<String>,
+        contracts: Vec<Vec<String>>,
         items: Vec<Item>,
         span: Span,
     },

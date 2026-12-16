@@ -31,6 +31,9 @@ pub struct FuncRegistry {
     pub last_ir: Option<IrProgram>,
     /// Latest IR program recorded per boundary path (module full name or script namespace).
     pub boundary_irs: BTreeMap<String, IrProgram>,
+    /// Fields protected by contracts attached to object declarations (ADR-016):
+    /// `full_field_path -> optional required type name` (cannot be `:delete`d; writes checked against type).
+    pub contract_protected_fields: BTreeMap<String, Option<String>>,
 }
 
 impl FuncRegistry {
@@ -1125,10 +1128,24 @@ impl<'f> ExecContext<'f> {
                 };
                 if let Some(expected) = self.type_constraints.get(&path) {
                     if !value_matches_type(&new_val, expected) {
-                        return Err(RuntimeError::new(format!(
-                            "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                            path, expected, new_val, expected
-                        )));
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!(
+                                "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                path, expected, new_val, expected
+                            ),
+                        ));
+                    }
+                }
+                if let Some(Some(expected)) = self.funcs.contract_protected_fields.get(&path) {
+                    if !value_matches_type(&new_val, expected) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!(
+                                "ContractViolation: '{}' expects contract type '{}', got {:?} (ADR-016)",
+                                path, expected, new_val
+                            ),
+                        ));
                     }
                 }
                 self.memory.insert(path.clone(), new_val.clone());
@@ -1776,6 +1793,14 @@ impl<'f> ExecContext<'f> {
                 };
                 let full_key = format!("{prefix}.{key}");
                 self.check_writable(&full_key)?;
+                if self.funcs.contract_protected_fields.contains_key(&full_key) {
+                    return Err(RuntimeError::with_code(
+                        "contract.violation",
+                        format!(
+                            "ContractViolation: cannot delete required contract field '{full_key}' (ADR-016)"
+                        ),
+                    ));
+                }
                 let removed = self.memory.remove(&full_key).is_some();
                 if removed {
                     self.mutated_paths.remove(&full_key);
@@ -1930,78 +1955,14 @@ impl<'f> ExecContext<'f> {
         target_path: &str,
         contract_path: &[String],
     ) -> Result<(), RuntimeError> {
-        let contract_name = contract_path.join(".");
-        let contract = self
-            .funcs
-            .contracts
-            .get(&contract_name)
-            .ok_or_else(|| RuntimeError::new(format!("unknown contract '{contract_name}'")))?;
-
-        for member in &contract.members {
-            match member {
-                ContractMember::Var {
-                    name, type_hint, ..
-                } => {
-                    let full_field = format!("{target_path}.{name}");
-                    let val = self.memory.get(&full_field).ok_or_else(|| {
-                        RuntimeError::new(format!(
-                            "ContractViolation: '{target_path}' does not satisfy contract '{contract_name}' (missing var '{name}')"
-                        ))
-                    })?;
-                    if let Some(hint) = type_hint {
-                        let expected = hint.join(".");
-                        if !value_matches_type(val, &expected) {
-                            return Err(RuntimeError::new(format!(
-                                "ContractViolation: '{full_field}' does not match contract '{contract_name}' (expected type '{expected}', found {val:?})"
-                            )));
-                        }
-                    }
-                }
-                ContractMember::Func {
-                    name, param_count, ..
-                } => {
-                    let has_mod = self
-                        .funcs
-                        .module_funcs
-                        .get(&(target_path.to_string(), name.clone()))
-                        .is_some_and(|f| f.params.len() == *param_count);
-                    let has_global = self
-                        .funcs
-                        .script_funcs
-                        .get(name)
-                        .is_some_and(|f| f.target_param.is_some() && f.params.len() == *param_count)
-                        || self
-                            .funcs
-                            .imported_funcs
-                            .get(name)
-                            .is_some_and(|origins| {
-                                origins.values().any(|f| {
-                                    f.target_param.is_some() && f.params.len() == *param_count
-                                })
-                            });
-                    let has_builtin = matches!(
-                        (name.as_str(), *param_count),
-                        (
-                            "ls" | "objects"
-                                | "count"
-                                | "keys"
-                                | "len"
-                                | "serialize"
-                                | "freeze"
-                                | "unfreeze"
-                                | "is_frozen",
-                            0
-                        ) | ("delete" | "push" | "restore", 1)
-                    );
-                    if !has_mod && !has_global && !has_builtin {
-                        return Err(RuntimeError::new(format!(
-                            "ContractViolation: '{target_path}' does not satisfy contract '{contract_name}' (missing func ':{name}' with {param_count} arg(s))"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
+        verify_contract_against(
+            self.funcs,
+            &self.memory,
+            &self.const_paths,
+            target_path,
+            contract_path,
+            true,
+        )
     }
 
     fn invoke_func(
@@ -2102,12 +2063,163 @@ impl<'f> ExecContext<'f> {
             }
         }
 
-        if let Some(v) = ret_val {
-            Ok(v)
-        } else {
-            Ok(Value::Void)
+        let result = ret_val.unwrap_or(Value::Void);
+        if let Some(ret_ty) = &func.return_type {
+            let expected = ret_ty.join(".");
+            if !value_matches_type(&result, &expected) {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!(
+                        "TypeError: func '{}' return value expects type '{}', got {:?} (ADR-016)",
+                        func.name, expected, result
+                    ),
+                ));
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn func_matches_contract(
+    f: &FuncDecl,
+    param_count: usize,
+    param_types: &[Option<Vec<String>>],
+    return_type: &Option<Vec<String>>,
+) -> bool {
+    if f.params.len() != param_count {
+        return false;
+    }
+    for (expected_opt, actual_param) in param_types.iter().zip(f.params.iter()) {
+        if let Some(expected) = expected_opt {
+            if actual_param.type_hint.as_ref() != Some(expected) {
+                return false;
+            }
         }
     }
+    if let Some(expected_ret) = return_type {
+        if f.return_type.as_ref() != Some(expected_ret) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verify structural contract satisfaction against a memory + const snapshot (ADR-016).
+/// - `allow_extensions = false`: L1 + L5 only (used for `obj : Contract { ... }` declarations).
+/// - `allow_extensions = true`: L1..L5 (used for `func f<T : Contract>` generic constraints).
+pub(crate) fn verify_contract_against(
+    funcs: &FuncRegistry,
+    memory: &BTreeMap<String, Value>,
+    const_paths: &BTreeSet<String>,
+    target_path: &str,
+    contract_path: &[String],
+    allow_extensions: bool,
+) -> Result<(), RuntimeError> {
+    let contract_name = contract_path.join(".");
+    let contract = funcs.contracts.get(&contract_name).ok_or_else(|| {
+        RuntimeError::with_code(
+            "contract.violation",
+            format!("ContractViolation: unknown contract '{contract_name}'"),
+        )
+    })?;
+
+    for member in &contract.members {
+        match member {
+            ContractMember::Var {
+                is_const,
+                name,
+                type_hint,
+                ..
+            } => {
+                let full_field = format!("{target_path}.{name}");
+                let val = memory.get(&full_field).ok_or_else(|| {
+                    RuntimeError::with_code(
+                        "contract.violation",
+                        format!(
+                            "ContractViolation: '{target_path}' does not satisfy contract '{contract_name}' (missing {} '{name}')",
+                            if *is_const { "const" } else { "var" }
+                        ),
+                    )
+                })?;
+                let field_is_const =
+                    crate::object_graph::path_or_ancestor_in(const_paths, &full_field);
+                if *is_const && !field_is_const {
+                    return Err(RuntimeError::with_code(
+                        "contract.violation",
+                        format!(
+                            "ContractViolation: '{full_field}' must be 'const' to satisfy contract '{contract_name}' (ADR-016)"
+                        ),
+                    ));
+                }
+                if !*is_const && field_is_const {
+                    return Err(RuntimeError::with_code(
+                        "contract.violation",
+                        format!(
+                            "ContractViolation: '{full_field}' is 'const', but contract '{contract_name}' requires mutable 'var' (ADR-016)"
+                        ),
+                    ));
+                }
+                if let Some(hint) = type_hint {
+                    let expected = hint.join(".");
+                    if !value_matches_type(val, &expected) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!(
+                                "ContractViolation: '{full_field}' does not match contract '{contract_name}' (expected type '{expected}', found {val:?})"
+                            ),
+                        ));
+                    }
+                }
+            }
+            ContractMember::Func {
+                name,
+                param_count,
+                param_types,
+                return_type,
+                ..
+            } => {
+                let has_mod = funcs
+                    .module_funcs
+                    .get(&(target_path.to_string(), name.clone()))
+                    .is_some_and(|f| {
+                        func_matches_contract(f, *param_count, param_types, return_type)
+                    });
+                let has_global = allow_extensions
+                    && (funcs.script_funcs.get(name).is_some_and(|f| {
+                        f.target_param.is_some()
+                            && func_matches_contract(f, *param_count, param_types, return_type)
+                    }) || funcs.imported_funcs.get(name).is_some_and(|origins| {
+                        origins.values().any(|f| {
+                            f.target_param.is_some()
+                                && func_matches_contract(f, *param_count, param_types, return_type)
+                        })
+                    }));
+                let has_builtin = matches!(
+                    (name.as_str(), *param_count),
+                    (
+                        "ls" | "objects"
+                            | "count"
+                            | "keys"
+                            | "len"
+                            | "serialize"
+                            | "freeze"
+                            | "unfreeze"
+                            | "is_frozen",
+                        0
+                    ) | ("delete" | "push" | "restore", 1)
+                );
+                if !has_mod && !has_global && !has_builtin {
+                    return Err(RuntimeError::with_code(
+                        "contract.violation",
+                        format!(
+                            "ContractViolation: '{target_path}' does not satisfy contract '{contract_name}' (missing or incompatible func ':{name}' with {param_count} arg(s))"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn value_matches_type(val: &Value, expected: &str) -> bool {
