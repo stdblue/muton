@@ -1,0 +1,39 @@
+// サンプル 02: 値・型・変数宣言・明示型変換
+// 要点:
+//   - プリミティブ型は integer / float / string / bool / array の 5 つだけ。null は存在しない。
+//   - `var` / `const` は初期値が必須（`var x;` は構文エラー）。
+//   - 型注釈 `: T` は宣言位置では「制約」。型が違えば暗黙変換せずに停止（Fail-Fast）。
+//   - 型変換は必ずメッセージ `:integer` / `:float` / `:string` / `:bool` で明示する。
+//     C 風キャスト `(integer)x` は廃止。
+//   - 例外: 四則演算と比較では integer と float の数値昇格だけ許される。
+//   - 数値リテラルの `_` は読みやすさのための区切りで、値には影響しない。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+
+var count = 0;                  // 型は推論（integer）
+var ratio : float = 0.5;        // 型制約つき。`var ratio : float = 1;` は停止する
+const MAX_RETRY = 3;            // 定数は SCREAMING_SNAKE_CASE を推奨
+var big = 1_000_000;
+var mask = 0b_1010;
+var color = 0x_FF;
+
+stdout << count << " " << ratio << " " << MAX_RETRY << endl;
+stdout << big << " " << mask << " " << color << endl;
+
+// 明示型変換（式の位置の `:T` は「変換メッセージ」）
+var port = "8080":integer;
+var label = port:string + "/tcp";   // string + integer は不可。:string で揃える
+stdout << port + 1 << " " << label << endl;
+
+// 小数部が 0 の float だけ integer へ変換できる。3.9:integer は情報欠落で停止する
+stdout << 3.0:integer << endl;
+
+// 数値昇格（四則演算・比較のみ）
+stdout << 7 / 2 << " " << 7 / 2.0 << " " << 1 + 1.5 << endl;
+
+// 比較・論理は bool のみ。`stdout << a == b` は stdout << (a == b) と解釈される
+stdout << 1 == 1.0 << endl;
+
+// 配列
+var xs = [3, 1, 2];
+stdout << xs[0] << " " << xs:len << endl;

@@ -248,6 +248,7 @@ muton[node_b]> room.count = 20;
 - **将来実装検討事項（Dapr / 分散連携 / セキュリティ）**: [docs/future-considerations.md](docs/future-considerations.md)
 - **LLVM JIT セットアップ（任意）**: [docs/llvm-setup.md](docs/llvm-setup.md)
 - **サンプル集**: [examples/](examples/)
+- **LLM 向け資料**: [llms.txt](llms.txt)（言語の要点を 1 ファイルに）/ [examples/llm/](examples/llm/README.md)（慣用サンプル集）/ [docs/llm/good-vs-bad.md](docs/llm/good-vs-bad.md)（良い例・悪い例）
 
 ---
 

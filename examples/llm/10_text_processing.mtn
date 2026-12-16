@@ -1,0 +1,38 @@
+// サンプル 10: 標準入力とテキスト処理（muton.str）
+// 要点:
+//   - 行の読み方は 3 通り。どれも null を使わない（ADR-011）:
+//       foreach (var line in stdin:lines) { }          … 最も簡単。推奨
+//       while (!stdin:is_eof) { var l = stdin:read_line; }
+//       stdin:read_line は改行付きの string。EOF では ""（muton.str.EOF）
+//   - 読んだ行には改行が付いているので `>> muton.str:trim` で落とす。
+//   - 正規表現は muton.str:match / replace_re / split_re / find_all / captures。
+//   - 文字列は文字単位（バイトではない）で扱われる。
+//   - 配列への追加は `xs:push(v)`。配列同士の `+` は無い。
+// v0.1.3: 期待どおり動作（foreach 内の :push は反映される。for / while 内の :push は
+//         消える既知不具合があるので、行の収集は foreach で書く）
+import muton.io.console;
+import muton.str;
+
+var names = [];
+var skipped = 0;
+foreach (var line in stdin:lines) {
+    var t = line >> muton.str:trim;
+    if (t == "" || muton.str:starts_with(t, "#")) {
+        skipped += 1;
+        continue;
+    }
+    // "user_001: alice" → "alice"
+    names:push(t >> muton.str:replace_re("^user_\\d+:\\s*", ""));
+}
+
+stdout << "count=" << names:len << ", skipped=" << skipped << endl;
+stdout << (names >> muton.str:join(", ") >> muton.str:upper) << endl;
+
+// split_re と find_all
+var csv = "a , b,c";
+var parts = csv >> muton.str:split_re("\\s*,\\s*");
+stdout << parts:len << " " << parts[1] << endl;
+stdout << muton.str:find_all("x1 y22 z333", "[0-9]+"):len << endl;
+
+// 文字単位
+stdout << muton.str:len("まとん") << " " << muton.str:slice("まとん", 0, 2) << endl;

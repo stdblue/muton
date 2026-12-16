@@ -1,0 +1,44 @@
+// サンプル 11: JSON・ファイル・時刻・環境変数・数学
+// 要点:
+//   - JSON は言語構文ではなくライブラリ（`{ }` は JSON リテラルではなくバウンダリー）。
+//     `json >> obj:load_json` で読み込み、`obj:to_json` で書き出す。
+//   - JSON の null は muton.json.NULL に隔離される。string などへ入れる前に
+//     `>> muton.json:or_else(代替)` で実値に確定させる。
+//   - muton.fs:read / write / exists。失敗し得る I/O は `>> recover` で代替値を用意する。
+//   - muton.time の関数は固定長引数。現在時刻の整形は `muton.time:now >> muton.time:iso`。
+//   - muton.env は読み取り専用の辞書。書き込みは拒否される。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+import muton.json;
+import muton.fs;
+import muton.time;
+import muton.math;
+
+// JSON の読み込みと null の扱い
+config { }
+"{\"host\":\"localhost\",\"port\":8080,\"nick\":null}" >> config:load_json;
+var nick : string = config.nick >> muton.json:or_else("guest");
+stdout << config.host << ":" << config.port << " nick=" << nick << endl;
+
+// JSON の書き出し
+point { var x = 1; var y = 2; }
+stdout << point:to_json << endl;
+
+// ファイル。無いファイルは recover で代替値に
+var path = "target/muton-llm-sample.txt";
+muton.fs:write(path, "hello");
+stdout << muton.fs:read(path) << " " << muton.fs:exists(path) << endl;
+var missing = "target/no-such-file.txt" >> muton.fs:read >> recover (err) { return "(default)"; };
+stdout << missing << endl;
+
+// 時刻（UTC）
+var next_day = muton.time:make_date(2024, 2, 28) >> muton.time:add_days(1);
+stdout << (next_day >> muton.time:iso) << " " << (next_day >> muton.time:weekday_name) << endl;
+
+// 環境変数（無ければ代替値、整数化に失敗しても代替値）
+var port = muton.env:get_or("MUTON_LLM_SAMPLE_PORT", "8080") >> :integer >> recover (err) { return 8080; };
+stdout << "port=" << port << endl;
+
+// 数学・統計
+var scores = [72, 85, 90, 95, 88];
+stdout << muton.math:sum(scores) << " " << (scores >> muton.math:max_all) << " " << muton.math:gcd(48, 18) << endl;

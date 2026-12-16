@@ -1,0 +1,40 @@
+// サンプル 05: 関数（func）とパイプライン（>>）
+// 要点:
+//   - `func 名前(引数) { ... return 値; }`。引数は固定長。デフォルト引数・可変長・名前付き引数はない。
+//   - 引数と戻り値に型注釈を書ける: `func add(a : integer, b : integer) : integer`。
+//   - 値を返さない func の結果を変数に入れると停止する（null は無い）。
+//   - `return` は func と `>> recover` の中でだけ書ける。
+//   - `val >> f(args)` は val を f の第 1 引数に差し込む（thread-first）。`_` プレースホルダはない。
+//   - `val >> :integer` のようにレシーバなしのメッセージも流せる。
+//   - 変換が 2 段以上続くなら入れ子呼び出しより `>>` で左から右へ書く。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+import muton.str;
+
+func add(a : integer, b : integer) : integer {
+    return a + b;
+}
+
+func greet(name : string) : string {
+    return "Hello, " + name + "!";
+}
+
+stdout << add(1, 2) << endl;
+
+// thread-first: 10 >> add(5) は add(10, 5)
+var sum = 10 >> add(5);
+stdout << sum << endl;
+
+// 標準ライブラリ関数も同じ形で流せる
+var title = "  muton script  "
+    >> muton.str:trim
+    >> muton.str:upper
+    >> muton.str:replace(" ", "_");
+stdout << title << endl;
+
+// 文字列 → 整数 → 計算 → 自作関数
+var doubled = "21" >> :integer >> add(21);
+stdout << doubled << " " << ("world" >> greet) << endl;
+
+// 引数が多くなったらオプション用のバウンダリーを渡す（ADR-012）。
+// v0.1.3 ではバウンダリーを関数の引数に渡せない既知不具合があるため pending/ に分けた。

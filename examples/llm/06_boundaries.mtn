@@ -1,0 +1,50 @@
+// サンプル 06: バウンダリー（メモリ空間）＝ 名前空間 ＝ 辞書
+// 要点:
+//   - `名前 { ... }` でメモリバウンダリーを宣言する。`object` / `module` キーワードは無い（廃止）。
+//   - ロック粒度の既定は `warding`（バウンダリー単位）。明示して `warding 名前 { }` とも書ける。
+//   - 中に var / const / func / 入れ子のバウンダリーを置ける。
+//   - フィールドは `obj.field`、メッセージ送信は `obj:func` / `obj:func(args)`。
+//   - バウンダリー内の func は、そのバウンダリーの変数を名前だけで読み書きできる。
+//   - `func 名前<T> { ... T.field ... }` は既存バウンダリーを拡張せずに使える独立関数。
+//   - バウンダリーはそのまま辞書。`obj["key"]` と muton.collection の get_or / has / set。
+//   - 参照（ポインタ）は無い。代入は常に値のコピー。
+//   - 命名は snake_case。contract 名だけ PascalCase。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+import muton.collection;
+
+warding inventory {
+    var apples = 3;
+    var pears = 0;
+
+    func total : integer { return apples + pears; }
+    func add_apples(n : integer) { apples += n; }
+}
+
+inventory:add_apples(2);
+stdout << "total=" << inventory:total << endl;
+
+// 独立関数 func<T>: T は受け手のバウンダリー
+func describe<T> { return "apples=" + T.apples:string; }
+stdout << inventory:describe << endl;
+
+// 入れ子のバウンダリーとドット区切りのパス
+app {
+    var name = "demo";
+    config {
+        var port = 8080;
+    }
+}
+stdout << app.name << ":" << app.config.port << endl;
+
+// 辞書としての操作
+user { var name = "Alice"; }
+user["role"] = "admin";
+user:set("team", "core");
+stdout << user:size << " " << user:has("role") << " " << user:get_or("email", "(none)") << endl;
+
+// 参照不在: b は a のコピーなので、b を変えても a は変わらない
+var a = [1];
+var b = a;
+b:push(2);
+stdout << a:len << " " << b:len << endl;

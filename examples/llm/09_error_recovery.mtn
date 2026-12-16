@@ -1,0 +1,67 @@
+// サンプル 09: エラー処理（try / retry / recover / bail）
+// 要点:
+//   - throw / 例外クラスは無い。失敗したらブロックの変更をすべて巻き戻し（ロールバック）、
+//     recover があればそこへ進む。無ければその場で停止（Fail-Fast）。
+//   - `try { } recover (err) { }`、`retry(N) { } recover (err) { }`、
+//     `値 >> ... >> recover (err) { return 代替値; }` の 3 形式。
+//   - 自分で失敗させるときは `bail`。引数は integer と string だけ:
+//       bail;  bail "理由";  bail 1;  bail 1, "理由";
+//   - bail は func の境界を越えて最も内側の try / retry / >> recover まで伝わる。
+//   - err は読み取り専用: err.code（システムのコード。bail なら "user.bailed"）、
+//     err.user_code（bail の整数。無指定やシステムエラーは -1）、err.message、
+//     err.retryable、err.attempts。
+//   - retry(N) は一時障害（retryable == true）だけ再試行する。bail や型・算術エラーは 1 回で打ち切る。
+//   - ユーザーコードは enum ではなく const バウンダリーで定数表を作り、switch で分ける。
+// v0.1.3: 期待どおり動作。ただし err.code は v0.1.3 ではシステムエラーがすべて
+//   "runtime.error" になる既知不具合がある（仕様では "type.mismatch" などに分かれる）。
+//   このサンプルは err.code を "user.bailed" との比較にだけ使っている。
+import muton.io.console;
+
+const ERROR_CODE {
+    const NOT_FOUND = 1;
+    const INVALID_ID = 2;
+}
+
+func find_item(id : integer) : string {
+    if (id < 0) { bail ERROR_CODE.INVALID_ID, "id must be >= 0"; }
+    if (id > 100) { bail ERROR_CODE.NOT_FOUND, "no such item"; }
+    return "item-" + id:string;
+}
+
+// 1. try / recover: 失敗すると try の中の変更はすべて元に戻る
+var balance = 100;
+var item = "";
+try {
+    balance = 0;
+    item = find_item(-1);
+} recover (err) {
+    if (err.code == "user.bailed") {
+        switch (err.user_code) {
+            case ERROR_CODE.INVALID_ID: { stdout << "invalid: " << err.message << endl; }
+            case ERROR_CODE.NOT_FOUND: { stdout << "not found" << endl; }
+            default: { stdout << "other bail" << endl; }
+        }
+    } else {
+        stdout << "system error" << endl;
+    }
+}
+stdout << "balance=" << balance << endl;     // 0 にした変更は巻き戻って 100
+
+// 2. 成功する try はそのまま反映される
+try { item = find_item(7); } recover (err) { item = "(none)"; }
+stdout << "item=" << item << endl;
+
+// 3. retry: bail（retryable == false）は 1 回で打ち切られる
+var attempts = 0;
+retry(3) {
+    attempts += 1;
+    bail "permanent failure";
+} recover (err) {
+    stdout << "attempts=" << err.attempts << ", retryable=" << err.retryable << endl;
+}
+stdout << "counter=" << attempts << endl;   // retry 内の変更も巻き戻って 0
+
+// 4. パイプラインの recover: 失敗したら代替値を return する
+var port = "80a" >> :integer >> recover (err) { return 8080; };
+var timeout = "30" >> :integer >> recover (err) { return 10; };
+stdout << "port=" << port << ", timeout=" << timeout << endl;

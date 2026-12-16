@@ -1,0 +1,38 @@
+// サンプル 03: 分岐（if / else if / else、switch）
+// 要点:
+//   - 条件式は bool だけ受け付ける。`if (count)` のような truthy 判定は停止する。
+//   - switch は fall-through しない。case ブロックの末尾で自動的に抜ける。
+//   - case には複数ラベル（カンマ区切り）と const 定数パスを書ける。var は書けない。
+//   - switch 対象と case ラベルの型は厳密一致（1 と 1.0 も別物）。
+// v0.1.3: 期待どおり動作
+import muton.io.console;
+
+const STATUS {
+    const OK = 200;
+    const CREATED = 201;
+    const BAD_REQUEST = 400;
+}
+
+func classify(code : integer) : string {
+    var result = "";
+    switch (code) {
+        case STATUS.OK, STATUS.CREATED: { result = "success"; }
+        case STATUS.BAD_REQUEST, 422: { result = "client error"; }
+        default: { result = "other"; }
+    }
+    return result;
+}
+
+stdout << classify(201) << " " << classify(422) << " " << classify(500) << endl;
+
+var items = 0;
+if (items > 10) {
+    stdout << "many" << endl;
+} else if (items > 0) {
+    stdout << "some" << endl;
+} else {
+    stdout << "none" << endl;
+}
+
+// 数値を条件にしたいときは比較を書いて bool にする
+if (items == 0) { stdout << "empty" << endl; }
