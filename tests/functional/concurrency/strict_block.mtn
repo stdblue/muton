@@ -1,0 +1,5 @@
+// 目的: strict ブロックの更新が反映されること
+// 状態: PASS
+var c = 0;
+strict { c += 1; }
+stdout << c << endl;

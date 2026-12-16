@@ -1,0 +1,8 @@
+// 目的: テキスト形式の serialize → restore
+// 状態: PASS
+import muton.serializable;
+o { var n = 5; }
+var t = o:serialize;
+q { var n = 0; }
+q:restore(t);
+stdout << q.n << endl;

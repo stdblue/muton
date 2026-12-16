@@ -1,0 +1,6 @@
+// 目的: 複数ブロックの stdout 出力がスクリプト順に並ぶこと
+// 状態: PASS
+stdout << 1;
+{ stdout << 2; }
+{ stdout << 3; }
+stdout << 4 << endl;

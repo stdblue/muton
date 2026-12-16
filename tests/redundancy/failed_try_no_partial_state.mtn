@@ -1,0 +1,6 @@
+// 目的: try 内の途中失敗で、成功した書き込みも含めて残らないこと
+// 状態: PASS
+var a = 0;
+var b = 0;
+try { a = 1; b = 1 / 0; } recover (e) { }
+stdout << a << b << endl;

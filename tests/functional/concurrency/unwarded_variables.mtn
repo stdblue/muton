@@ -1,0 +1,6 @@
+// 目的: unwarded バウンダリーの別変数を書くブロックが両方反映されること
+// 状態: PASS
+unwarded pool { var a = 0; var b = 0; }
+{ pool.a += 1; }
+{ pool.b += 1; }
+stdout << pool.a + pool.b << endl;

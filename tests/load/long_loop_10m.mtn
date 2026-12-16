@@ -1,0 +1,5 @@
+// 目的: 1,000 万回ループが上限なく完走すること
+// 状態: FAIL (v0.1.3: runtime.loop_limit)
+var s = 0;
+for (var i = 0; i < 10000000; i += 1) { s += 1; }
+stdout << s << endl;

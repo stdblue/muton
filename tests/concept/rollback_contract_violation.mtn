@@ -1,0 +1,6 @@
+// 目的: 契約違反の操作が拒否され、状態が保たれること
+// 状態: PASS
+contract Named { var name; }
+u : Named { var name = "x"; }
+try { u:delete("name"); } recover (e) { stdout << e.code << endl; }
+stdout << u.name << endl;

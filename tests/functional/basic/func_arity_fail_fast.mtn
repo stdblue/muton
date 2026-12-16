@@ -1,0 +1,4 @@
+// 目的: 引数の個数違いで停止すること（ADR-012）
+// 状態: PASS
+func add(a, b) { return a + b; }
+stdout << add(1) << endl;
