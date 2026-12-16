@@ -1,0 +1,4 @@
+// 目的: 捕捉されない bail でスクリプトが停止し、後続を実行しないこと
+// 状態: PASS
+bail "stop-here";
+stdout << "unreachable" << endl;

@@ -1,0 +1,7 @@
+// 目的: muton.collection の辞書操作
+// 状態: PASS
+import muton.collection;
+u { var name = "A"; }
+u["role"] = "admin";
+u:set("team", "core");
+stdout << u:size << " " << u:has("role") << " " << u:get_or("zz", "d") << " " << u["name"] << endl;

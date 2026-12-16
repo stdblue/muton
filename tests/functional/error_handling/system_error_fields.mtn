@@ -1,0 +1,3 @@
+// 目的: システム起因エラーの user_code が -1、retryable が false であること
+// 状態: PASS
+try { var x = 1 / 0; } recover (e) { stdout << e.user_code << "|" << e.retryable << "|" << (e.code != "") << endl; }

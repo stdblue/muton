@@ -1,0 +1,3 @@
+// 目的: bail; の err 各フィールドの既定値（ADR-010）
+// 状態: PASS
+try { bail; } recover (e) { stdout << e.code << "|" << e.user_code << "|" << e.message << "|" << e.retryable << "|" << e.attempts << endl; }

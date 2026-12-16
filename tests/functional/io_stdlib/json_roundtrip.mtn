@@ -1,0 +1,8 @@
+// 目的: to_json → load_json の往復
+// 状態: PASS
+import muton.json;
+src { var n = 5; var s = "a"; }
+var j = src:to_json;
+dst { }
+j >> dst:load_json;
+stdout << j << " " << dst.n << dst.s << endl;

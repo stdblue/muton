@@ -1,0 +1,3 @@
+// 目的: muton.env の読み取り
+// 状態: PASS
+stdout << muton.env:get_or("MUTON_TESTS_NO_SUCH_VAR", "fb") << " " << muton.env:has("PATH") << endl;

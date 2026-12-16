@@ -1,0 +1,8 @@
+// 目的: loop / define / 複数 condition の正しい形
+// 状態: PASS
+loop {
+    define var i = 0;
+    condition i < 10;
+    i += 1;
+    condition i != 5;
+}

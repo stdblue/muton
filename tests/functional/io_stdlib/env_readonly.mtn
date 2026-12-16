@@ -1,0 +1,3 @@
+// 目的: muton.env への書き込みが拒否されること
+// 状態: PASS
+try { muton.env["MUTON_TESTS_X"] = "1"; } recover (e) { stdout << "rejected" << endl; }

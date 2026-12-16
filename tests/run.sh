@@ -9,6 +9,8 @@
 #   <名前>.exit    … 終了コード（なければ .stderr が無いテストは 0 を期待）
 #   <名前>.stderr  … 1 行ごとに部分一致。行頭 ! は「含まないこと」
 #   <名前>.limit   … 実行時間の上限（秒）。超えたら FAIL
+#   <名前>.in      … 標準入力に流す内容（なければ空）
+# tests/syntax/ 配下は `muton_cli parse` で構文解析のみ行い、.exit と .stderr だけを検査する。
 # N 回のうち 1 回でも不一致なら FAIL（非決定性の検出のため）。
 set -u
 N=3
@@ -35,10 +37,12 @@ for f in "${files[@]}"; do
   [ -f "$base.exit" ] && exp_exit=$(tr -d '[:space:]' < "$base.exit")
   limit=""; [ -f "$base.limit" ] && limit=$(tr -d '[:space:]' < "$base.limit")
   maxt=0
+  input=/dev/null; [ -f "$base.in" ] && input="$base.in"
+  cmd=(run --no-state); case "$f" in */syntax/*) cmd=(parse);; esac
   for ((i=1;i<=N;i++)); do
     rm -f target/muton-tests-*
     t0=$(date +%s.%N)
-    timeout "$TIMEOUT" "$BIN" run --no-state "$f" >"$tmp/out" 2>"$tmp/err"; rc=$?
+    timeout "$TIMEOUT" "$BIN" "${cmd[@]}" "$f" <"$input" >"$tmp/out" 2>"$tmp/err"; rc=$?
     el=$(echo "$(date +%s.%N) - $t0" | bc)
     [ "$(echo "$el > $maxt" | bc)" = 1 ] && maxt=$el
     r=""

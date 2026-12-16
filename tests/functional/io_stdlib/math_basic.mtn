@@ -1,0 +1,4 @@
+// 目的: muton.math のスカラー・整数・統計・ビット演算
+// 状態: PASS
+import muton.math;
+stdout << muton.math:abs(-3) << " " << muton.math:gcd(12, 18) << " " << muton.math:sum([1, 2, 3]) << " " << muton.math:bit_and(12, 10) << " " << muton.math:sqrt(16.0) << endl;

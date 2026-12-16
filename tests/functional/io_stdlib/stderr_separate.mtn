@@ -1,0 +1,4 @@
+// 目的: stderr の出力が stdout に混ざらないこと
+// 状態: PASS
+stdout << "out" << endl;
+stderr << "err-marker" << endl;

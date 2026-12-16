@@ -1,0 +1,7 @@
+// 目的: 算術エラーと型変換エラーの err.code が区別できること（機械判別コード）
+// 状態: FAIL (v0.1.3: どちらも runtime.error)
+var c1 = "";
+var c2 = "";
+try { var x = 1 / 0; } recover (e) { c1 = e.code; }
+try { var y = "a":integer; } recover (e) { c2 = e.code; }
+stdout << (c1 != c2) << endl;

@@ -1,0 +1,3 @@
+// 目的: define は loop の先頭のみ（ADR-014）
+// 状態: PASS
+loop { var a = 0; define var i = 0; condition false; }

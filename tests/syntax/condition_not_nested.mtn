@@ -1,0 +1,3 @@
+// 目的: loop 内でも if の中には condition を置けない（ADR-014）
+// 状態: PASS
+loop { if (true) { condition false; } }

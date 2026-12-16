@@ -1,0 +1,4 @@
+// 目的: switch の複数ラベル case
+// 状態: PASS
+var x = 1;
+switch (x) { case 1, 2: { } default: { } }

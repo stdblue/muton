@@ -1,0 +1,3 @@
+// 目的: object キーワードは廃止
+// 状態: PASS
+object foo { var a = 0; }

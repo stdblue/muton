@@ -1,0 +1,5 @@
+// 目的: muton.time の生成・整形・分解
+// 状態: PASS
+import muton.time;
+stdout << muton.time:make_date(2026, 12, 17) >> muton.time:iso << endl;
+stdout << muton.time:year(muton.time:make(2026, 1, 2, 3, 4, 5)) << " " << muton.time:weekday_name(muton.time:make_date(2026, 12, 17)) << endl;

@@ -1,0 +1,4 @@
+// 目的: examples/echo.mtn と同じ形で入力をそのまま出力すること
+// 状態: PASS
+import muton.io.console;
+loop { stdout << stdin; }
