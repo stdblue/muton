@@ -47,6 +47,9 @@
 - **提供 `func<T : Streamable>`**: `write_to(val)`
 - `func write(v)` を定義したオブジェクトは、`obj << a << b;`（左辺ストリーム自身を返却）や `val >> obj >> stdout;`（`val` を素通し / tee）のようにストリーム・パイプライン演算子へ直接接続できます（変数宣言 `var x << ...` には適用されません）。
 
+### `muton.test`（`v1.0.0` 整備予定 — 検証・テストライブラリ）
+実運用コードへの検証構文の誤用・混入を防ぐため、`assert` / `fail` は言語コアに持たず、第 0 層 `.mtn` ライブラリとして `muton.test` に完全分離します（[ADR-010](design-decisions.md)）。各アサーション関数（`assert`, `assert_eq`, `fail` 等）は通常の `.mtn` コードとして `if (...) { bail ...; }` で実装します。
+
 ---
 
 ## 2. 第 3 層：Rust ネイティブ高速ライブラリ

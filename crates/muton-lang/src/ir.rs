@@ -976,6 +976,11 @@ impl IrBuilder {
             } => {
                 self.collect_expr_io(expr, local_names, reads, writes);
             }
+            Stmt::Bail { args, .. } => {
+                for expr in args {
+                    self.collect_expr_io(expr, local_names, reads, writes);
+                }
+            }
             Stmt::Block { stmts, .. } | Stmt::Loop { body: stmts, .. } => {
                 for s in stmts {
                     self.collect_stmt_io(s, local_names, reads, writes);

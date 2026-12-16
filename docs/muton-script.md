@@ -250,11 +250,32 @@ var port = muton.env:get("PORT")
     - **`:` 直後の `.` の解釈規則**: `:` の直後に続く `.` は常に明示修飾名前空間（ADR-002）として解釈される。メッセージ送信の戻り値に対して `.` アクセスを行いたい場合は、`obj:msg().field` のように `()` を明示する（または `(obj:msg).field` と記述する）。
 - **構造的契約（`contract`）**: `contract Countable { var count : integer; }` のように必須フィールド（＋型）や必須 `func` を宣言し、`func read<T : Countable> { ... }` と制約を付けられる。対象オブジェクトが契約を満たさない場合は本体実行前に即座に停止する。
 
-### 5.5 トランザクショナル動的エラー回復（`try` / `retry` / `recover`）
-- `muton` は `throw exception` による大域ジャンプを持たない。通常スクリプト実行（非 REPL）において**唯一発生する自動ロールバック機構**であり、エラー発生時は必ず**ブロック実行前のクリーンな状態へロールバック**した上で、回復修飾子が付与されている場合のみ `recover` ブロックを実行する：
-  1. `try { ... } recover (err) { ... }` — 失敗時に途中変更をすべてロールバックし、`err`（`err.message`, `err.attempts`）を受け取って回復処理を実行。
-  2. `retry(N) { ... } [recover (err) { ... }]` — 各失敗ごとに実行前状態へロールバックして最大 `N` 回まで再試行。全試行失敗時は `recover`（省略時は Fail-Fast 停止）。
+### 5.5 トランザクショナル動的エラー回復（`try` / `retry` / `recover` / `bail`）
+- `muton` は `throw exception` による大域ジャンプや例外型階層（`Throwable`）を持たない。通常スクリプト実行（非 REPL）において**唯一発生する自動ロールバック機構**であり、エラー発生時は必ず**ブロック実行前のクリーンな状態へロールバック**した上で、回復修飾子が付与されている場合のみ `recover` ブロックを実行する（詳細は [ADR-010](design-decisions.md)）：
+  1. `try { ... } recover (err) { ... }` — 失敗時に途中変更をすべてロールバックし、構造化 `err` バウンダリーを受け取って回復処理を実行。
+  2. `retry(N) { ... } [recover (err) { ... }]` — 一時障害（`err.retryable == true`）時は各失敗ごとに実行前状態へロールバックして最大 `N` 回まで再試行。`bail` や型・算術・契約エラー等の非一時障害（`err.retryable == false`）が発生した場合は残り試行回数を即座に打ち切り（1 回で停止）、ロールバックして `recover`（省略時は Fail-Fast 停止）へ直行する。
   3. `expr >> ... >> recover (err) { return fallback; }` — パイプライン途中での失敗をロールバックし、`return` 文でフォールバック値を返す。
+- **緊急脱出構文 `bail`（終端文）**:
+  - ユーザーコードから意図的にロールバック離脱を行うための終端文。引数はユーザーコード（`integer`）と理由メッセージ（`string`）のみに厳格限定される：
+    - `bail;`（`user_code = -1`, `message = ""`）
+    - `bail "reason";`（`user_code = -1`, `message = "reason"`）
+    - `bail 1;`（`user_code = 1`, `message = ""`）
+    - `bail 1, "reason";`（`user_code = 1`, `message = "reason"`）
+  - **関数境界を越える伝播**: `bail` は `return` と異なり、`func` の境界を越えて最も内側の `try` / `retry` / `>> recover` までロールバックしながら伝播する。捕捉する `recover` が存在しない場合（トップレベル到達時）は Fail-Fast 停止となる。
+  - なお、`assert` / `fail` 等の検証構文は言語コアには持たず、標準ライブラリ `muton.test`（`v1.0.0` 予定）へ分離する。
+- **構造化 `err` モデル（読み取り専用バウンダリー）**:
+  - `recover (err)` に渡される `err` は解除不可の読み取り専用バウンダリーであり、ユーザーによる書き換え・`err.code` の偽装は禁止される。
+  - **コア層**:
+    - `err.code`（`string`）: システム専用の機械判別コード（変更不可。`bail` 実行時は常に `"user.bailed"`）。
+    - `err.user_code`（`integer`）: `bail` で渡されたユーザーコード（未指定時およびシステム起因エラー時は一律 `-1`）。
+    - `err.message`（`string`）: 人間向けの説明文。
+    - `err.retryable`（`bool`）: 一時障害フラグ（`bail` や型・算術・契約エラーでは `false`、CAS 競合や通信一時断等では `true`）。
+    - `err.attempts`（`integer`）: 実行された試行回数。
+  - **診断・コードアシスト層**（`v0.2.0`〜`v1.0.0` で段階整備）:
+    - `err.span`（バウンダリー）: 発生位置情報（未付与時は空バウンダリー）。
+    - `err.boundary`（`string`）: 失敗対象のメモリバウンダリー完全修飾パス（未該当時は `""`）。
+    - `err.hint`（`string`）: 修正方針ヒント（未該当時は `""`）。
+    - `err.facts`（バウンダリー）: エラー種別ごとの構造化事実データ（未付与時は空バウンダリー）。
 
 ---
 

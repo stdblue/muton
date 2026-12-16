@@ -558,5 +558,12 @@ var y = obj:msg(1, 2,);
         assert!(parse("(a + b)++;").is_err());
         assert!(parse("--(a + b);").is_err());
         assert!(parse("++a; a--; obj.x++; arr[0]--;").is_ok());
+
+        // 7. `bail` accepts 0, 1, or 2 arguments and rejects 3+ (ADR-010)
+        assert!(parse("bail;").is_ok());
+        assert!(parse("bail \"reason\";").is_ok());
+        assert!(parse("bail 1;").is_ok());
+        assert!(parse("bail 1, \"reason\";").is_ok());
+        assert!(parse("bail 1, \"reason\", 3;").is_err());
     }
 }

@@ -76,7 +76,10 @@ flowchart LR
    - `import <module_path> [as <alias>];` を全メモリバウンダリー（ファイル／モジュール／ブロック）で許可し、L4 可視性と別名を記述バウンダリースコープ内へ閉じる仕様を実装。
    - ロードを伴わない既存パス（リモートメッシュ `mutonse.<id>.*` 等）向けの静的別名として、バウンダリースコープ限定の `use <qualified_path> as <alias>;` を導入（`with` 構文および動的エイリアスは不採用。詳細は [ADR-003](design-decisions.md)）。
    - **実行前シグネチャ検証＋Promise DAG 並列ロード**: 実行前に軽量メタデータで引数・型・L4 衝突を Fail-Fast 検証したうえで、`import` ラベル自体を Promise DAG のロードノードとしてバックグラウンド並列実行し、実際にそのライブラリを `[in]` で使用するブロックのみロード完了まで自動待機させる（動的プラグインロードは Contract-First のランタイム API として分離。詳細は [ADR-004](design-decisions.md)）。
-7. **標準ライブラリ拡充（`v0.2.0` 担当：データ構造・設定フォーマット系）**
+7. **緊急脱出構文 `bail` と構造化 `err` モデルの導入（[ADR-010](design-decisions.md)）**
+   - ユーザー起因のロールバック離脱用終端文 `bail [code][, message];`（関数境界を越えて最も内側の `try` / `retry` / `>> recover` へ伝播）を導入し、検証構文（`assert` / `fail`）は言語コアから排除して `v1.0.0` の `muton.test` へ完全分離する。
+   - `recover (err)` の読み取り専用バウンダリーを構造化し、`err.code`（システム不変）／`err.user_code`（ユーザー領域・未指定 `-1`）／`err.retryable` による `retry(N)` の非一時障害即時打ち切り、および診断層（`err.span`, `err.boundary`, `err.hint`, `err.facts` — 未付与時は空バウンダリー）を段階整備する。
+8. **標準ライブラリ拡充（`v0.2.0` 担当：データ構造・設定フォーマット系）**
    - `muton.csv` / `muton.toml` / `muton.yaml` の追加、および上記 `muton.array` / `muton.str` / `muton.json` / `muton.clonable` の整備（HTTP・暗号・プロセス・タイマー等は後続マイナーバージョンの基盤整備と連動して段階拡充）。
 
 ### なぜ `v0.2.0` をターゲットにしたのか（理由）

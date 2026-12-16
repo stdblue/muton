@@ -147,13 +147,56 @@ impl FuncRegistry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError {
+    pub code: String,
+    pub user_code: i64,
     pub message: String,
+    pub retryable: bool,
+    pub boundary: String,
+    pub hint: String,
 }
 
 impl RuntimeError {
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
+            code: "runtime.error".to_string(),
+            user_code: -1,
             message: msg.into(),
+            retryable: false,
+            boundary: String::new(),
+            hint: String::new(),
+        }
+    }
+
+    pub fn with_code(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            user_code: -1,
+            message: msg.into(),
+            retryable: false,
+            boundary: String::new(),
+            hint: String::new(),
+        }
+    }
+
+    pub fn bailed(user_code: i64, msg: impl Into<String>) -> Self {
+        Self {
+            code: "user.bailed".to_string(),
+            user_code,
+            message: msg.into(),
+            retryable: false,
+            boundary: String::new(),
+            hint: String::new(),
+        }
+    }
+
+    pub fn retryable(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            user_code: -1,
+            message: msg.into(),
+            retryable: true,
+            boundary: String::new(),
+            hint: String::new(),
         }
     }
 }
@@ -600,6 +643,42 @@ impl<'f> ExecContext<'f> {
                 };
                 Ok(ControlFlow::Return(v))
             }
+            Stmt::Bail { args, .. } => {
+                match args.len() {
+                    0 => Err(RuntimeError::bailed(-1, "")),
+                    1 => match self.eval_expr(&args[0])? {
+                        Value::Int(code) => Err(RuntimeError::bailed(code, "")),
+                        Value::String(msg) => Err(RuntimeError::bailed(-1, msg)),
+                        other => Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!(
+                                "bail argument must be integer or string, got {:?}",
+                                other
+                            ),
+                        )),
+                    },
+                    2 => {
+                        let first = self.eval_expr(&args[0])?;
+                        let second = self.eval_expr(&args[1])?;
+                        match (first, second) {
+                            (Value::Int(code), Value::String(msg)) => {
+                                Err(RuntimeError::bailed(code, msg))
+                            }
+                            (a, b) => Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "bail with 2 arguments requires (integer, string), got ({:?}, {:?})",
+                                    a, b
+                                ),
+                            )),
+                        }
+                    }
+                    n => Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!("bail takes at most 2 arguments, got {n}"),
+                    )),
+                }
+            }
             Stmt::Empty(_) => Ok(ControlFlow::Normal),
             Stmt::Condition { expr, .. } => {
                 let val = self.eval_expr(expr)?;
@@ -837,7 +916,12 @@ impl<'f> ExecContext<'f> {
                             self.frozen_changed = snap_fchg;
                             self.stdout = snap_out;
                             self.stderr = snap_err;
+                            let should_retry = err.retryable;
                             last_err = Some(err);
+                            // ADR-010: Non-retryable errors (including `bail`) stop immediately after 1 attempt
+                            if !should_retry {
+                                break;
+                            }
                         }
                     }
                 }
@@ -846,7 +930,7 @@ impl<'f> ExecContext<'f> {
                 match recover_body {
                     Some(rbody) => self.run_recover_body(
                         err_var.as_deref(),
-                        &final_err.message,
+                        &final_err,
                         attempts_done,
                         rbody,
                     ),
@@ -1292,7 +1376,7 @@ impl<'f> ExecContext<'f> {
                         let prev_last = self.last_expr_value.take();
                         let cf = self.run_recover_body(
                             err_var.as_deref(),
-                            &err.message,
+                            &err,
                             1,
                             recover_body,
                         )?;
@@ -1325,21 +1409,41 @@ impl<'f> ExecContext<'f> {
     fn run_recover_body(
         &mut self,
         err_var: Option<&str>,
-        message: &str,
+        err: &RuntimeError,
         attempts: i64,
         recover_body: &[Stmt],
     ) -> Result<ControlFlow, RuntimeError> {
-        let prev_map = if let Some(ev) = err_var {
+        let prev_binding = if let Some(ev) = err_var {
             let base = format!("__arg.{ev}");
+            // Clear any stale diagnostic fields from an earlier recover with the same variable name
+            let prefix_dot = format!("{base}.");
             self.memory
-                .insert(base.clone(), Value::String(message.to_string()));
-            self.memory.insert(
-                format!("{base}.message"),
-                Value::String(message.to_string()),
-            );
+                .retain(|k, _| k != &base && !k.starts_with(&prefix_dot));
+            self.memory
+                .insert(base.clone(), Value::String(err.message.clone()));
+            self.memory
+                .insert(format!("{base}.code"), Value::String(err.code.clone()));
+            self.memory
+                .insert(format!("{base}.user_code"), Value::Int(err.user_code));
+            self.memory
+                .insert(format!("{base}.message"), Value::String(err.message.clone()));
+            self.memory
+                .insert(format!("{base}.retryable"), Value::Bool(err.retryable));
             self.memory
                 .insert(format!("{base}.attempts"), Value::Int(attempts));
-            Some((ev.to_string(), self.name_map.insert(ev.to_string(), base)))
+            self.memory
+                .insert(format!("{base}.boundary"), Value::String(err.boundary.clone()));
+            self.memory
+                .insert(format!("{base}.hint"), Value::String(err.hint.clone()));
+            // ADR-010: err is an immutable read-only boundary (cannot be modified or unfrozen)
+            let was_const = self.const_paths.contains(&base);
+            self.const_paths.insert(base.clone());
+            Some((
+                ev.to_string(),
+                base.clone(),
+                was_const,
+                self.name_map.insert(ev.to_string(), base),
+            ))
         } else {
             None
         };
@@ -1359,7 +1463,10 @@ impl<'f> ExecContext<'f> {
             }
         }
 
-        if let Some((ev, prev)) = prev_map {
+        if let Some((ev, base, was_const, prev)) = prev_binding {
+            if !was_const {
+                self.const_paths.remove(&base);
+            }
             if let Some(p) = prev {
                 self.name_map.insert(ev, p);
             } else {

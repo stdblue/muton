@@ -643,6 +643,7 @@ impl<'a> Lexer<'a> {
             "continue" => TokenKind::KwContinue,
             "break" => TokenKind::KwBreak,
             "return" => TokenKind::KwReturn,
+            "bail" => TokenKind::KwBail,
             "try" => TokenKind::KwTry,
             "retry" => TokenKind::KwRetry,
             "recover" => TokenKind::KwRecover,

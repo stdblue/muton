@@ -183,6 +183,12 @@ pub enum Stmt {
         value: Option<Expr>,
         span: Span,
     },
+    /// Emergency rollback exit statement (ADR-010):
+    /// `bail;`, `bail "reason";`, `bail code;`, or `bail code, "reason";`
+    Bail {
+        args: Vec<Expr>,
+        span: Span,
+    },
     /// Transactional recovery block:
     /// `try { ... } recover (err) { ... }` or `retry(N) { ... } [recover (err) { ... }]`
     TryRecover {

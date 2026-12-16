@@ -625,6 +625,21 @@ impl Parser {
                     span: kw.span.merge(semi.span),
                 })
             }
+            TokenKind::KwBail => {
+                let kw = self.bump();
+                let mut args = Vec::new();
+                if !self.check(&TokenKind::Semi) {
+                    args.push(self.parse_expr()?);
+                    if self.eat(&TokenKind::Comma).is_some() {
+                        args.push(self.parse_expr()?);
+                    }
+                }
+                let semi = self.expect(&TokenKind::Semi)?;
+                Ok(Stmt::Bail {
+                    args,
+                    span: kw.span.merge(semi.span),
+                })
+            }
             TokenKind::LBrace => {
                 let (stmts, span) = self.parse_brace_stmts()?;
                 Ok(Stmt::Block {

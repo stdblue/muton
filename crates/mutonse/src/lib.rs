@@ -2980,7 +2980,7 @@ mod tests {
             Some(Value::String("recovered".to_string()))
         );
 
-        // 2. `retry(3) { ... } recover (err) { ... }` retries 3 times, rolls back each attempt
+        // 2. `retry(3) { ... } recover (err) { ... }` stops after 1 attempt on non-retryable errors (ADR-010)
         let out2 = engine
             .run_interactive(
                 r#"
@@ -2988,15 +2988,15 @@ mod tests {
                     Account.balance = -1;
                     var fail = 1 / 0;
                 } recover (err) {
-                    stdout << Account.balance << "|" << err.attempts;
+                    stdout << Account.balance << "|" << err.attempts << "|" << err.retryable << "|" << err.user_code;
                 }
                 "#,
             )
             .unwrap();
-        assert_eq!(out2.stdout, "100|3");
+        assert_eq!(out2.stdout, "100|1|false|-1");
         assert_eq!(engine.read("Account.balance"), Some(Value::Int(100)));
 
-        // `retry(2)` without `recover` fails fast after 2 attempts
+        // `retry(2)` without `recover` fails fast after 1 attempt for non-retryable error
         let err_no_recover = engine.run_interactive("retry(2) { var x = 1 / 0; }");
         assert!(err_no_recover.is_err());
 
@@ -3021,6 +3021,109 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out3.stdout, "fallback_used|localhost");
+    }
+
+    #[test]
+    fn bail_and_structured_err_model_adr010() {
+        let engine = Engine::new("local");
+
+        // 1. All 4 bail forms: `bail;`, `bail "msg";`, `bail code;`, `bail code, "msg";`
+        let out1 = engine
+            .run_interactive(
+                r#"
+                try { bail; } recover (err) {
+                    stdout << err.code << "|" << err.user_code << "|" << err.message << "|" << err.retryable << ";";
+                }
+                try { bail "oops"; } recover (err) {
+                    stdout << err.code << "|" << err.user_code << "|" << err.message << ";";
+                }
+                try { bail 42; } recover (err) {
+                    stdout << err.code << "|" << err.user_code << "|" << err.message << ";";
+                }
+                try { bail 42, "invalid port"; } recover (err) {
+                    stdout << err.code << "|" << err.user_code << "|" << err.message;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out1.stdout,
+            "user.bailed|-1||false;user.bailed|-1|oops;user.bailed|42|;user.bailed|42|invalid port"
+        );
+
+        // 2. `bail` inside `retry(5)` aborts immediately after 1 attempt with full rollback
+        let out2 = engine
+            .run_interactive(
+                r#"
+                State { var n = 10; }
+                retry(5) {
+                    State.n = 999;
+                    stdout << "ROLLED_BACK";
+                    bail 7, "give up";
+                } recover (err) {
+                    stdout << State.n << "|" << err.attempts << "|" << err.code << "|" << err.user_code << "|" << err.message;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out2.stdout, "10|1|user.bailed|7|give up");
+        assert_eq!(engine.read("State.n"), Some(Value::Int(10)));
+
+        // 3. `bail` propagates across `func` boundaries to the enclosing `try` / `recover`
+        let out3 = engine
+            .run_interactive(
+                r#"
+                Validator {
+                    var count = 0;
+                    func check_port(p) {
+                        count = count + 1;
+                        if (p <= 0) {
+                            bail 2, "port must be positive";
+                        }
+                        return p;
+                    }
+                }
+                try {
+                    var ok = Validator:check_port(-1);
+                    stdout << "UNREACHABLE";
+                } recover (err) {
+                    stdout << Validator.count << "|" << err.code << "|" << err.user_code << "|" << err.message;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out3.stdout, "0|user.bailed|2|port must be positive");
+
+        // 4. Uncaught `bail` fails fast at top-level
+        let uncaught = engine.run_interactive("bail 9, \"fatal\";");
+        assert!(uncaught.is_err());
+
+        // 5. `err` boundary is strictly read-only (cannot tamper with `err.code`)
+        let tamper = engine.run_interactive(
+            r#"
+            try {
+                bail 1, "x";
+            } recover (err) {
+                err.code = "tampered";
+            }
+            "#,
+        );
+        assert!(tamper.is_err());
+
+        // 6. Invalid argument types to `bail` fail fast with type.mismatch
+        let out_bad_type = engine
+            .run_interactive(
+                r#"
+                try { bail true; } recover (err) {
+                    stdout << err.code << "|" << err.user_code << ";";
+                }
+                try { bail "msg", 1; } recover (err) {
+                    stdout << err.code << "|" << err.user_code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_bad_type.stdout, "type.mismatch|-1;type.mismatch|-1");
     }
 
     #[test]
