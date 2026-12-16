@@ -1,13 +1,21 @@
-// muton v0.1.0 Example: Object-integrated Dictionary, JSON, and Freezable
+// muton v0.1.3 Example: Object-integrated Dictionary, JSON (`muton.json.NULL`),
+// `Freezable`, and contract attachment on object declarations (ADR-011 / ADR-016)
 import muton.collection;
 import muton.freezable;
 import muton.json;
 import muton.io.console;
 
-// Every object / namespace is inherently a hierarchical Dictionary.
-user {
+contract UserSchema {
+    var name : string;
+    var age : integer;
+}
+
+// Every object / namespace is inherently a hierarchical Dictionary,
+// and can declare contracts directly (verified immediately upon construction).
+user : UserSchema, Freezable {
     var name = "Alice";
     var age = 30;
+    var nick_name = "";
     profile {
         var email = "alice@example.com";
     }
@@ -15,11 +23,16 @@ user {
 
 user["role"] = "admin";
 user:set("team", "core");
+user.nick_name = muton.json.NULL;
 
 stdout << "Size: " << user:size << endl;
 stdout << "has(role): " << user:has("role") << ", name: " << user["name"] << endl;
 
-// Serialize nested object space to JSON and clone into another object via pipeline
+// Isolated JSON `null` (`muton.json.NULL`) must be explicitly converted before `:string`
+var display_nick: string = user.nick_name >> muton.json:or_else("guest");
+stdout << "Display nick: " << display_nick << endl;
+
+// Serialize nested object space to JSON and restore into another object via pipeline
 var json_out = user:to_json;
 stdout << "JSON: " << json_out << endl;
 json_out >> clone_user:load_json;

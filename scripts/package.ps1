@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Build release binaries and assemble the muton distribution package under dist/.
 .EXAMPLE

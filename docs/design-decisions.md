@@ -156,7 +156,7 @@
 
 ## ADR-009: `public shared` における責任グループ（Steward）モデルと Rendezvous Hashing による分散調停
 
-- **ステータス**: 確定（`v0.2.0` 向けコア構文・内部 `Void` 分離・`stdin` EOF/`is_eof`/`lines`・`muton.json.NULL` を適用／`muton.db.NULL` は `v0.8.0` 向け）
+- **ステータス**: Draft（提案）
 - **対象マイルストーン**: v0.8.0（オブジェクトメッシュの耐障害性・永続性・サービスメッシュ形成）
 - **関連ドキュメント**: [mutonse.md](mutonse.md), [roadmap.md](roadmap.md), ADR-006
 

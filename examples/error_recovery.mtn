@@ -1,7 +1,13 @@
-// muton v0.1.0 Example: Transactional try / retry / recover (no `throw` jumps!)
+// muton v0.1.3 Example: Transactional try / retry / recover, `bail`, structured `err`,
+// and `switch` with `const` paths & multi-case labels (ADR-010 / ADR-013)
 import muton.collection;
 import muton.json;
 import muton.io.console;
+
+const ERROR_CODE {
+    const INVALID_PORT = 1;
+    const RESERVED_PORT = 2;
+}
 
 account {
     var balance = 100;
@@ -16,15 +22,28 @@ try {
 } recover (err) {
     account.status = "recovered";
     stdout << "After try/recover -> balance=" << account.balance
-           << ", status=" << account.status << endl;
+           << ", status=" << account.status
+           << ", code=" << err.code << endl;
 }
 
-// 2. `retry(3)` rolls back each failed attempt and retries cleanly
+// 2. `bail` inside `retry(3)` aborts immediately after 1 attempt (`retryable == false`),
+//    rolls back cleanly, and dispatches by `err.user_code` via `switch`
 retry(3) {
     account.balance = -1;
-    var fail = 1 / 0;
+    bail ERROR_CODE.INVALID_PORT, "port must be positive";
 } recover (err) {
-    stdout << "After retry(" << err.attempts << ") -> balance=" << account.balance << endl;
+    stdout << "After retry(" << err.attempts << ", retryable=" << err.retryable
+           << ") -> balance=" << account.balance << ", code=" << err.code;
+    if (err.code == "user.bailed") {
+        switch (err.user_code) {
+            case ERROR_CODE.INVALID_PORT, ERROR_CODE.RESERVED_PORT: {
+                stdout << ", handled=" << err.message << endl;
+            }
+            default: {
+                stdout << ", other=" << err.user_code << endl;
+            }
+        }
+    }
 }
 
 // 3. Pipeline `>> recover` returns a clean fallback value

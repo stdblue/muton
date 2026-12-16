@@ -225,11 +225,11 @@ muton[node_b]> room.count = 20;
 
 | カテゴリ | 内容 |
 | :--- | :--- |
-| **言語コア** | `var` / `const`、`warding`（境界ロック）vs `unwarded`（変数ロック）、`private` / `protected` / `public` / `public shared`、`func<T : Contract>`、`loop`（`define` / 任意位置・複数 `condition`、`while`/`for`/`foreach`/`if`/`switch`）、`//! muton:*` ヘッダディレクティブ |
-| **動的エラー回復** | `throw` なしのトランザクショナル `try { ... } recover (err)` / `retry(N)` / `>> recover`（失敗時はブロック実行前へ完全ロールバック） |
-| **実行環境 (`mutonse`)** | `muton_se` / `muton_cli` 分離構成、Named Pipe / TCP gRPC、Object Graph（Undo/Redo/`commit`/`transact`）、Promise DAG 並列スケジューラ、起動時復元／終了時自動保存、UML 生成（Mermaid / PlantUML） |
-| **標準ライブラリ (`.mtn`)** | `muton.collection`（`Collection` / `Dictionary`）、`muton.serializable`（`Serializable`）、`muton.freezable`（`Freezable`）、`muton.json`、`muton.streamable`（`Streamable` / `ReadableStream`） |
-| **標準ライブラリ (Rust)** | `muton.stdio`, `muton.fs`, `muton.str`（キャッシュ正規表現）, `muton.math`（統計・ベクトル含む）, `muton.time`（カレンダー・ISO-8601）, `muton.env` |
+| **言語コア** | 非 `null` 保証・初期化必須・プリミティブ 5 型（`integer`/`float`/`string`/`bool`/`array`）、`var` / `const`、`warding` vs `unwarded`、`private` / `protected` / `public` / `public shared`、オブジェクト宣言契約（`obj : Contract`）＋ `func<T : Contract>`（固定長引数・戻り値型制約）、`loop`（先頭 `define` / 直下 `condition` / 単一セーフポイント、`while`/`for`/`foreach`/`do-while`/`if`/`switch` の `const`・複数 `case`）、`//! muton:*` ヘッダ |
+| **動的エラー回復** | `throw` なしのトランザクショナル `try { ... } recover (err)` / `retry(N)` / `>> recover` ＋緊急脱出 `bail` ＋構造化読み取り専用 `err`（`err.code` / `err.user_code` / `err.retryable`） |
+| **実行環境 (`mutonse`)** | `muton_se` / `muton_cli` 分離構成、Named Pipe / TCP gRPC、Object Graph（Undo/Redo/`commit`/`transact`）、Promise DAG 並列スケジューラ、3 ブロック IR、起動時復元／終了時自動保存、UML 生成（Mermaid / PlantUML） |
+| **標準ライブラリ (`.mtn`)** | `muton.collection`（`Collection` / `Dictionary`）、`muton.serializable`（`Serializable`）、`muton.freezable`（`Freezable`）、`muton.json`（`muton.json.NULL` 隔離）、`muton.streamable`（`Streamable` / `ReadableStream`） |
+| **標準ライブラリ (Rust)** | `muton.stdio`（`read_line`/`is_eof`/`lines`）, `muton.fs`, `muton.str`（`EOF`・キャッシュ正規表現）, `muton.math`（ビット論理演算・統計・ベクトル含む）, `muton.time`（固定長カレンダー・ISO-8601）, `muton.env` |
 | **拡張・分散・AI** | Wasm プラグイン（`wasmi` + Protobuf ABI）、gRPC メッシュ（`MutonPlugin` / `MutonseMesh` + HLC/ETag）、`muton-plugin-curl`、`muton-plugin-mcp`（MCP Server） |
 
 ---

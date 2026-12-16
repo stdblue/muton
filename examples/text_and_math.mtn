@@ -1,4 +1,4 @@
-// muton v0.1.0 Example: Perl-inspired string/regex pipeline + fast math & stats
+// muton v0.1.3 Example: Perl-inspired string/regex pipeline + fast math, stats & bitwise ops (ADR-013)
 import muton.str;
 import muton.math;
 import muton.io.console;
@@ -15,6 +15,8 @@ var formatted = raw_log
 stdout << "Users: " << formatted << endl;
 
 var scores = [72, 85, 90, 95, 88];
+var masked = 0b1010 >> muton.math:bit_and(0b1100);
 stdout << "Mean: " << scores >> muton.math:mean
        << ", StdDev: " << scores >> muton.math:stddev
-       << ", GCD(48,18): " << muton.math:gcd(48, 18) << endl;
+       << ", GCD(48,18): " << muton.math:gcd(48, 18)
+       << ", bit_and: " << masked << endl;
