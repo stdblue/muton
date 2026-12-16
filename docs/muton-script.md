@@ -199,12 +199,13 @@ var port = muton.env:get("PORT")
       i += 1;
   }
   ```
-- **`define` の意味論**:
-  - ループバウンダリーに対して **開始前に 1 回だけ実行される初期化処理** です（`loop` ブロック内のどこに記述しても、ループ突入前に 1 回だけ評価されます）。
+- **`define` の意味論（[ADR-014](design-decisions.md)）**:
+  - `loop` ブロックの**先頭領域（他の通常文より前）にのみ記述可能**であり、`var` / `const` を許可する一方、`public` / `protected` / `private` 等の公開修飾子は構文エラーとなります（巻き上げの禁止）。
+  - ループバウンダリーに対して **開始前に 1 回だけ実行される初期化処理** であり、ループ専用のプライベート空間に束縛されてループ終了時に破棄されます。
   - 通常の `var` を `loop` 内に記述した場合は、反復ごとに初期化されます。
-- **`condition <expr>;` の意味論**:
-  - ループ内の **任意の位置にいくつでも（複数回）記述可能** です。
-  - 実行がその `condition` 文に到達したタイミングで `<expr>` を評価し、**`false` であれば即座にループを終了（`break`）** します（`true` の間ループを継続）。
+- **`condition <expr>;` の意味論（[ADR-014](design-decisions.md)）**:
+  - `loop` ブロックの**直下（トップレベル文）にのみ**任意の位置にいくつでも（複数回）記述可能です（`if` や子ブロックのネスト内への記述は構文エラー）。
+  - 実行がその `condition` 文に到達したタイミングで `<expr>` を評価し、**`false` であれば直近の 1 階層の `loop` のみを即座に正常脱出（`break` 相当）** します（`true` の間ループを継続）。
   - 先頭に置けば前判定（`while` 相当）、末尾に置けば後判定（`do-while` 相当）、途中や複数箇所に置けば処理途中の継続ガード（loop-and-a-half パターン）を自然に記述できます：
     ```mutons
     loop {
@@ -215,8 +216,12 @@ var port = muton.env:get("PORT")
         stdout << i << ",";
     }
     ```
-- 親しみやすさのため `while` / `for` / `foreach` / `do-while` を糖衣構文として提供し、パーサ／脱糖フェーズで実体である `loop` ブロックへ展開します。なお、式中の副作用演算子（`++` / `--`）は廃止されており、カウンタ増減は `i += 1;` / `i -= 1;` に統一しています（[ADR-013](design-decisions.md)）。
-- **`switch` 文の `case` 拡張（[ADR-013](design-decisions.md)）**: `case` ラベルにはリテラルおよび変更不可な `const` 定数パス（`qualified_ident`）をカンマ区切りで複数指定できます（例: `case STATUS.OK, STATUS.CREATED: { ... }`）。可変 `var` の指定、対象式と `case` ラベルの型不一致（`integer` / `float` 混在を含む厳格一致）、および同一 `switch` 内の重複ラベルは Fail-Fast となります。
+- 親しみやすさのため `while` / `for` / `foreach` / `do-while` を糖衣構文として提供し、パーサ／脱糖フェーズで実体である `loop` ブロックへ展開します（[ADR-014](design-decisions.md)）：
+  - **`for`**: `continue` 時も更新式（`step`）を必ず実行してから次反復ヘッダへ戻ります。
+  - **`do-while`**: 純粋な `loop { body condition cond; }` へ脱糖され、`do-while` 内に `continue` がある場合は無限ループ可能性のコンパイル時警告を出力して受理します。
+  - **`foreach`**: `in expr` はループ開始前に 1 回スナップショット評価され、`array`（および `stdin:lines` 等）を受理します（一般オブジェクト直接渡しは Fail-Fast、`obj:keys` / `obj:values` を明示）。
+  - なお、式中の副作用演算子（`++` / `--`）は廃止されており、カウンタ増減は `i += 1;` / `i -= 1;` に統一しています（[ADR-013](design-decisions.md)）。
+- **`switch` 文の `case` 拡張と `break` / `continue` のスコープ（[ADR-013](design-decisions.md)・[ADR-014](design-decisions.md)）**: `case` ラベルにはリテラルおよび変更不可な `const` 定数パス（`qualified_ident`）をカンマ区切りで複数指定できます（例: `case STATUS.OK, STATUS.CREATED: { ... }`）。可変 `var` の指定、対象式と `case` ラベルの型不一致（`integer` / `float` 混在を含む厳格一致）、および同一 `switch` 内の重複ラベルは Fail-Fast となります。`break;` は最内の `loop` または `switch` を抜け、`continue;` は最内の `loop` の次反復へ進みます（C スタイル）。
 
 ### 5.2 並行・隔離修飾子
 - **`strict`**: ブロック処理完了まで、対象バウンダリーの Read / Write / 参照すべてを排他ロックする。
@@ -282,20 +287,19 @@ var port = muton.env:get("PORT")
 
 ---
 
-## 6. ブロック IR への変換仕様
+## 6. ブロック IR への変換仕様（[ADR-014](design-decisions.md)）
 
-コンパイラはスクリプトを処理機単位のブロック IR へ変換し、`mutonse` へ引き渡す。
+コンパイラはスクリプトを処理機単位のブロック IR へ変換し、`mutonse` へ引き渡す。ループの `condition <expr>;` もすべて `body` 内の条件脱出へ統一展開し、通常ブロックと `loop` ブロックの構造を `init` / `body` / `finish` の 3 ブロックへ一本化している。
 
 ```text
 {
     init {
-        // var 宣言（新規作成）および [in]（外部参照）
+        // var / define 宣言（新規作成）および [in]（外部参照）
     }
-    before_loop_condition ( ... );
     body {
-        // 実行本体
+        // ループ時は先頭セーフポイント（yield + キャンセル検査）を単一配置
+        // 実行本体（condition は条件脱出として展開）
     }
-    after_loop_condition ( ... );
     finish {
         // [out]（外部出力・アタッチ）
     }

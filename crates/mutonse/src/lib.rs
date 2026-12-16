@@ -3332,6 +3332,93 @@ mod tests {
     }
 
     #[test]
+    fn loop_semantics_for_continue_switch_break_and_rollback_adr014() {
+        let engine = Engine::new("local");
+
+        // 1. `for` with `continue` still executes the step expression (ADR-014)
+        let out_for = engine
+            .run_interactive(
+                r#"
+                var sum = 0;
+                for (var i = 0; i < 6; i += 1) {
+                    if (i == 2 || i == 4) {
+                        continue;
+                    }
+                    sum += i;
+                }
+                stdout << sum;
+                "#,
+            )
+            .unwrap();
+        // 0 + 1 + 3 + 5 = 9
+        assert_eq!(out_for.stdout, "9");
+
+        // 2. C-style `break` inside `switch` exits only `switch`, while `continue` advances outer `loop`
+        let out_sw = engine
+            .run_interactive(
+                r#"
+                var trace = "";
+                loop {
+                    define var i = 0;
+                    condition i < 4;
+                    i += 1;
+                    switch (i) {
+                        case 1: {
+                            trace = trace + "1b;";
+                            break;
+                            trace = trace + "UNREACHABLE";
+                        }
+                        case 2: {
+                            trace = trace + "2c;";
+                            continue;
+                        }
+                        default: {
+                            trace = trace + i:string + ";";
+                        }
+                    }
+                    trace = trace + "after" + i:string + ";";
+                }
+                stdout << trace;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_sw.stdout, "1b;after1;2c;3;after3;4;after4;");
+
+        // 3. Whole-loop transaction rollback on `bail`, vs per-iteration isolation via inner `try`
+        let out_tx = engine
+            .run_interactive(
+                r#"
+                Acc { var total = 100; }
+                try {
+                    for (var k = 1; k <= 3; k += 1) {
+                        Acc.total += 10;
+                        if (k == 2) {
+                            bail 5, "abort loop";
+                        }
+                    }
+                } recover (err) {
+                    stdout << Acc.total << "|" << err.user_code << "|";
+                }
+
+                // Per-iteration rollback via inner `try` preserves other iterations
+                for (var k = 1; k <= 3; k += 1) {
+                    try {
+                        Acc.total += 10;
+                        if (k == 2) {
+                            bail 6, "skip iter 2";
+                        }
+                    } recover (err) {
+                        // iteration 2 rolled back cleanly
+                    }
+                }
+                stdout << Acc.total;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out_tx.stdout, "100|5|120");
+    }
+
+    #[test]
     fn muton_math_native_library_scalar_stats_and_pipeline_recover() {
         let engine = Engine::new("local");
         let out = engine
@@ -3941,24 +4028,35 @@ mod tests {
         let engine = Engine::new("local");
 
         // 1. Multiple `condition` statements at top & middle (loop-and-a-half),
-        //    plus `define` placed after code still executes only once before loop starts.
+        //    with `define` at the beginning of the `loop` block (ADR-014).
         let out = engine
             .run_source(
                 r#"
                 var log = "";
                 loop {
+                    define var i = 0;
                     condition i < 10;
                     i += 1;
                     condition i != 4;
                     var step = i * 10;
                     log = log + step:string + ",";
-                    define var i = 0;
                 }
                 stdout << log;
                 "#,
             )
             .unwrap();
         assert_eq!(out.stdout, "10,20,30,");
+
+        // ADR-014: `define` placed after other statements inside `loop` is a syntax error
+        let trailing_define = engine.run_source(
+            r#"
+            loop {
+                var a = 1;
+                define var i = 0;
+            }
+            "#,
+        );
+        assert!(trailing_define.is_err());
 
         // 2. Trailing `condition` behaves like post-test (`do-while`)
         let out2 = engine

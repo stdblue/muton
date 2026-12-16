@@ -328,8 +328,7 @@ pub fn execute_block(
     };
 
     if block.is_loop {
-        // Execute `define` one-time boundary initializations before entering the loop,
-        // regardless of where `define` appeared inside the `loop` block.
+        // ADR-014: Execute `define` one-time boundary initializations before entering the loop.
         for stmt in &block.define_stmts {
             ctx.exec_stmt(stmt)?;
         }
@@ -339,19 +338,19 @@ pub fn execute_block(
         let mut iters = 0;
 
         loop {
-            if let Some(cond) = &block.before_loop_condition {
-                let v = ctx.eval_expr(cond)?;
-                if !expect_bool(&v, "loop condition")? {
-                    break;
-                }
-            }
-
+            // ADR-014: Single cooperative safepoint at the loop header (immediately after `define`,
+            // before each iteration body). Initial entry, back-edges, and all `continue` paths
+            // pass through this point.
+            std::thread::yield_now();
             iters += 1;
             if iters > MAX_ITERS {
-                return Err(RuntimeError::new(format!(
-                    "loop '{}' exceeded maximum iteration limit ({MAX_ITERS})",
-                    block.label
-                )));
+                return Err(RuntimeError::with_code(
+                    "runtime.loop_limit",
+                    format!(
+                        "loop '{}' exceeded maximum iteration limit ({MAX_ITERS})",
+                        block.label
+                    ),
+                ));
             }
 
             let mut should_break = false;
@@ -367,13 +366,6 @@ pub fn execute_block(
             }
             if should_break {
                 break;
-            }
-
-            if let Some(cond) = &block.after_loop_condition {
-                let v = ctx.eval_expr(cond)?;
-                if !expect_bool(&v, "loop condition")? {
-                    break;
-                }
             }
         }
     } else {
@@ -808,6 +800,7 @@ impl<'f> ExecContext<'f> {
                 const MAX_NESTED: usize = 100_000;
                 let mut iters = 0;
                 loop {
+                    std::thread::yield_now();
                     let cond_val = self.eval_expr(condition)?;
                     if !expect_bool(&cond_val, "while condition")? {
                         break;
@@ -853,6 +846,7 @@ impl<'f> ExecContext<'f> {
                 const MAX_NESTED: usize = 100_000;
                 let mut iters = 0;
                 loop {
+                    std::thread::yield_now();
                     if let Some(cond) = condition {
                         let cond_val = self.eval_expr(cond)?;
                         if !expect_bool(&cond_val, "for condition")? {

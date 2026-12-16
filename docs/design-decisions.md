@@ -616,6 +616,92 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 ---
 
+## ADR-014: ループ構文（`loop`）・脱糖規則とブロック境界・Promise／スレッド管理意味論の確定
+
+- **ステータス**: 確定（Phase 1: 構文制限・Block IR 3 ブロック一本化・脱糖規則・基本セーフポイント適用済み／Phase 2: `v0.6.0` ハートビート監視・外部 `:cancel` 連携）
+- **対象マイルストーン**: `v0.2.0`（言語コア構文・Block IR・脱糖フェーズ確定）〜 `v0.6.0`（ワークスティーリングプール・協調的キャンセル連携）
+- **関連 Issue**: [#19](https://github.com/stdblue/muton/issues/19)
+- **関連ドキュメント**: [muton-script.md](muton-script.md), [mutonse.md](mutonse.md), [grammar.ebnf](grammar.ebnf), ADR-010, ADR-011, ADR-013
+
+### 1. 背景・課題（Context）
+
+`muton` では、繰り返し処理の実体を汎用 `loop` ブロックとし、`while` / `for` / `foreach` / `do-while` の 4 つをパーサ／脱糖フェーズで `loop` へ展開する糖衣構文として位置づけている。Block IR（`init` / `body` / `finish`）、自動 `[in]`/`[out]` 収集・ロールバック機構、および `mutonse` の Promise DAG・マルチスレッドスケジューラと矛盾なく実装するためには、以下の基幹意味論を明確化する必要があった。
+
+- **トランザクション境界と Promise DAG における完了・失敗伝播**: ループ全体の完了時に `[out]` アタッチと Promise 解決を行うのか、1 反復ごとに確定・ロールバックするのかが未明文化であった。
+- **無限ループの許容とスレッド検出・破棄（協調的キャンセル）**:
+  - `do-while` 内の `continue` などにより意図的または偶発的な無限ループが発生し得るため、言語レベルで禁止するのではなく、ランタイム（`mutonse`）が暴走・滞留スレッド（タスク）を確実に検出・中断・破棄し、関連する Promise とメモリ状態をクリーンに後始末できる仕組みと結びつける必要がある。
+- **糖衣構文（`for` / `do-while` / `foreach`）の脱糖規則と `continue` の扱い**:
+  - `for` を単純に `loop` 末尾の更新文へ脱糖すると、`continue` が更新式をスキップしてカウンタが進まなくなる。
+  - `do-while` を `loop { ... condition cond; }` へ単純展開した場合、`continue` は末尾の `condition` を飛び越えて反復先頭へ戻る挙動になるため、警告方針とスレッド切替セーフポイントの規則を定める必要があった。
+- **`define` と `condition` の配置・脱出スコープおよび `switch` 内 `break` の曖昧さ**:
+  - `define` を `loop` ブロック末尾に記述できると宣言前参照（巻き上げ）が発生し、また現行 EBNF では `define public var ...` のような公開修飾子まで構文上通ってしまっていた。
+  - `condition` が深いネスト内から呼べる場合の脱出範囲や、`loop` 内の `switch` で `break;` したときの脱出ターゲット（`switch` か `loop` か）を確定する必要があった。
+- **Block IR の条件スロット不整合**: 現行仕様書（`muton-script.md`）の Block IR にある `before_loop_condition` / `after_loop_condition` の 2 スロットでは、任意位置・複数回の `condition` を表現しきれなかった。
+
+### 2. 決定（Decision）
+
+#### 2.1. ループのトランザクション境界・Promise DAG・スレッド管理との連携
+- **ループ全体で 1 トランザクション ＝ 1 Promise ノード**:
+  - `loop { ... }`（および各糖衣ループ）は `mutonse` の実行グラフ（DAG）上の単一処理ノード（Promise）として扱い、入り口（`init`）で `[in]` 依存の解決とロック取得を行い、全反復完了後の出口（`finish`）で外部バウンダリーへの `[out]` アタッチ・ロック解放・Promise の正常解決（Resolved）を行う。
+  - 途中で実行時エラー・`bail`（ADR-010）・またはスレッド破棄（キャンセル）が発生した場合は、ループ開始前のスナップショットへループ全体の変更を完全ロールバックしたうえで Promise を異常終了（Rejected）とし、後続の依存ブロックへ失敗を伝播させる（途中状態の `[out]` リークは一切起こさない）。
+  - **反復単位の部分ロールバック**: 1 反復ごとに独立してエラーを捕捉・破棄したい場合は、ループの内側に明示的に `try { ... } recover (err) { ... }` を配置し、その反復の内部ブロックをロールバック境界として切り出す。
+- **ループヘッダ（`define` 直後）への単一セーフポイント配置（無限ループの検出とスレッド破棄）**:
+  - コンパイラ／IR 生成器は、**`define` による初期化完了直後かつ各反復の本体処理開始前（ループヘッダの単一箇所）**に、ランタイムのスケジューラセーフポイント（`sleep(0)` 相当の協調的スレッド切替＋キャンセルフラグ検査＋反復ハートビート更新）を自動挿入する。
+  - ループの初回突入時・反復末尾からのバックエッジ・すべての `continue` からのジャンプ先が必ずこのループヘッダを通過する構造とすることで、個別の `continue` 箇所にセーフポイントを分散させることなく全反復経路でのスレッド切替とキャンセル検査を構造的に保証する。
+  - これにより、意図的またはバグによる無限ループが発生しても 1 スレッドが CPU やロックを永久独占することはなく、`mutonse` の監視機構（実行タイムアウト・ハートビート停滞検知・外部からの `:cancel` / クライアント切断検知）が対象タスクを即座に検出できる。
+  - 検出された無限ループタスクは直近のループヘッダセーフポイントで協調的中断・破棄され、対象ループの変更をロールバックし保持ロックを解放したうえで、紐づく Promise を `Cancelled` / `Timeout` として安全に回収する。
+
+#### 2.2. 糖衣構文（`while` / `for` / `foreach` / `do-while`）の維持と脱糖・スケジューリング規則
+- **4 種類の糖衣構文をすべて維持**: `while`, `for`, `foreach`, `do-while` の 4 つをすべて正式な糖衣構文として維持する。
+- **`for` 脱糖における更新式保証**: `for (init; cond; step) { body }` を `loop` へ脱糖する際は、`step` 式を**「反復末尾」だけでなく「当該ループを対象とするすべての `continue` の直前（ループヘッダのセーフポイントへ戻る前）」にも挿入する**（または IR レベルで更新ステップを経由してからループヘッダへジャンプさせる）ことで、`continue` 時もカウンタ更新を完了させた状態で次反復の先頭セーフポイントへ到達させる。
+- **`do-while` の単純脱糖・警告・協調的スレッド切替**:
+  - `do { body } while (cond);` は純粋な糖衣構文として `loop { body condition cond; }` へそのまま展開する（`continue` 時の末尾条件の書き換えは行わない）。
+  - `do-while` 内に `continue` が存在する場合、コンパイラは**「`continue` が末尾の `while` 条件をスキップするため無限ループになる可能性がある」旨のコンパイル時警告**を出力したうえで、ユーザーの意図として構文を受理する。
+  - 実際に無限ループとなった場合でも、`continue` によるループ先頭へのジャンプが必ず 2.1 のループヘッダセーフポイント（`sleep(0)`＋キャンセル検査）を通過するため、他スレッドへの切り替えと必要に応じたスレッド検出・破棄・ロールバックが保証される。
+- **`foreach (var x in expr)` の入り口スナップショットと対象型**:
+  - `in expr` のコレクション式はループ開始前に 1 回だけ評価・スナップショット化され、反復中の変更に影響されない（リファレンス不在モデルと整合）。
+  - 反復対象は `array`（および ADR-011 の `ReadableStream:lines` 等の反復ストリーム）を受理し、一般オブジェクト（Dictionary）の直接渡しは Fail-Fast とし、`obj:keys` または `obj:values` の明示を要求する。
+
+#### 2.3. `define`・`condition` の配置制限と `break` / `continue` の対象スコープ
+- **`define` は `loop` 先頭限定（visibility 禁止・`const` 許可）**: `define` は `loop` ブロックの先頭領域（他の通常文より前）にのみ記述可能とする。ループ開始前に 1 回だけ評価され、ループ専用のプライベート空間に束縛されてループ終了時に破棄される（巻き上げの禁止）。`var` と `const` の両方を許可する一方、`public` / `protected` / `private` 等の公開修飾子は構文エラーとする。
+- **`condition` は `loop` 直下限定・必ず 1 階層脱出**:
+  - `condition <expr>;` は `loop` ブロックの直下（トップレベル文）にのみ記述可能とし、`if` や子ブロックのネスト内への記述は構文エラーとする。
+  - `condition` が `false` と評価された場合、直近の 1 階層の `loop` のみを即座に正常脱出（`break` 相当）する。
+- **`switch` 内の `break;` と `continue;` のターゲット（C スタイル）**:
+  - `break;` は最も内側の `loop` または `switch` を抜ける（`switch` の `case` ブロック内で `break;` を実行した場合は `switch` のみを抜け、外側の `loop` は継続する）。
+  - `continue;` は最も内側の `loop` の次反復へ進む（途中の `switch` をスキップして外側の `loop` に作用する）。
+
+#### 2.4. Block IR の単純化と `docs/grammar.ebnf` への反映ポイント
+- **Block IR の条件スロット廃止**: [muton-script.md](muton-script.md) の Block IR から `before_loop_condition` / `after_loop_condition` を廃止し、すべての `condition <expr>;` を `body` 内の `if (!(<expr>)) { break; }` へ統一展開して IR 構造を `init` / `body` / `finish` の 3 ブロックへ一本化する。
+- [grammar.ebnf](grammar.ebnf) の改訂:
+  ```ebnf
+  define_stmt    := "define" ( "var" | "const" ) var_binding ( ',' var_binding )* ';' ;
+  condition_stmt := "condition" expr ';' ;
+  loop_body_stmt := condition_stmt | statement ;
+  loop_stmt      := block_modifier* "loop" '{' define_stmt* loop_body_stmt* '}' ;
+  ```
+  `statement` から `define_stmt` および `condition_stmt` を除外し、`condition_stmt` は `loop_body_stmt`（`loop` 直下）でのみ出現する規則とする。
+
+### 3. 検討した代替案（Alternatives Considered）
+
+| 代替案 | 不採用の理由 |
+| :--- | :--- |
+| **案 A: 反復ごとに自動コミット・自動ロールバックする** | ループ途中のエラーで「半分だけ書き換わった外部状態」が残り、「失敗時は実行前へ完全ロールバックする」というブロック単位の原子性保証が崩れる。反復単位の隔離は内側の `try` で明示できる。 |
+| **案 B: すべての `continue` 直前に個別セーフポイントを分散挿入する** | ループヘッダ（`define` 直後・本体実行前）の単一箇所にセーフポイントを置けば、初回突入・バックエッジ・全 `continue` の全経路が構造的に必ず通過するため、IR 生成が単純化され漏れも発生しない。 |
+| **案 C: `do-while` の `continue` 時に末尾 `condition` へジャンプさせる** | `do-while` を純粋な `loop { ... condition cond; }` の糖衣構文とする一貫性を優先し、警告＋ループヘッダセーフポイントによってユーザーの意図を尊重しつつ、無限ループ時のスレッド検出・破棄・ロールバックで安全性を担保する方が `muton` の設計思想に合う。 |
+| **案 D: `switch` 内での `break;` を禁止、または外側 `loop` 脱出とする** | C 系言語と挙動が異なると誤爆の元になり、`case` 途中で早期抜出する用途も失われるため C スタイルに統一する。 |
+
+### 4. 影響とトレードオフ（Consequences）
+
+- **ポジティブな影響**:
+  - `loop` のトランザクション境界が `mutonse` の Promise DAG ノードおよびスレッド管理（ループヘッダ単一セーフポイント・無限ループ検出・協調的破棄・ロールバック）と直結し、意図的な無限ループやタイトな `continue` ループであってもランタイム全体の健全性とロック解放が保証される。
+  - セーフポイント配置が `define` 直後の 1 箇所に集約されるため、Block IR および LLVM JIT（`v0.6.0`）のコード生成が単純化される。
+  - Block IR から `before_loop_condition` / `after_loop_condition` が消え、通常ブロックと `loop` ブロックの IR 構造が完全に統一される。
+- **注意点・今後の設計課題**:
+  - [grammar.ebnf](grammar.ebnf)（`define_stmt`, `loop_stmt`, `statement`）、[muton-script.md](muton-script.md)（繰り返し処理・Block IR 節）、および [mutonse.md](mutonse.md)（ループヘッダセーフポイントとタスク破棄時の Promise ロールバック連携）の同期更新が必要となる。
+
+---
+
 ## ADR-015: ファイルパス指定 `import`（`import "<path>" [as <alias>];`）への統合と、`include` / 動的外部実行の整理
 
 - **ステータス**: 確定（`import` 統合方針は v0.2.0 向け実装予定／動的外部スクリプト実行ライブラリは将来検討）

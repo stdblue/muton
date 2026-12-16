@@ -243,8 +243,8 @@ while (i < 10) {
 
         let b1 = &ir.blocks[1];
         assert!(b1.is_loop);
-        assert!(b1.before_loop_condition.is_some());
-        assert!(b1.after_loop_condition.is_some());
+        // ADR-014: `while` desugars into `Stmt::Condition` at head of `body` (3-block IR)
+        assert!(matches!(b1.body.first(), Some(Stmt::Condition { .. })));
         assert_eq!(b1.inputs, vec!["mutonse.eng0.s0.i"]);
         assert_eq!(b1.outputs, vec!["mutonse.eng0.s0.i"]);
         assert_eq!(b1.depends_on, vec![0]);
@@ -585,5 +585,27 @@ switch (status_code) {
 "#
         )
         .is_ok());
+
+        // 10. `define` head-only (no visibility) and `condition` direct-in-loop only (ADR-014)
+        assert!(parse("loop { define var i = 0; define const N = 10; condition i < N; i += 1; }").is_ok());
+        assert!(parse("define var x = 1;").is_err());
+        assert!(parse("condition true;").is_err());
+        assert!(parse("loop { var a = 1; define var i = 0; }").is_err());
+        assert!(parse("loop { define public var i = 0; }").is_err());
+        assert!(parse("loop { if (true) { condition false; } }").is_err());
+
+        // 11. `do-while` with direct `continue` emits a warning, nested loop `continue` does not (ADR-014)
+        let dw_warn = ir::lower_to_ir(
+            &parse("var i = 0; do { if (i == 1) { continue; } i += 1; } while (i < 3);").unwrap(),
+            "eng0",
+            "s0",
+        );
+        assert!(!dw_warn.warnings.is_empty());
+        let dw_ok = ir::lower_to_ir(
+            &parse("var i = 0; do { for (var j = 0; j < 2; j += 1) { continue; } i += 1; } while (i < 2);").unwrap(),
+            "eng0",
+            "s0",
+        );
+        assert!(dw_ok.warnings.is_empty());
     }
 }

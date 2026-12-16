@@ -217,54 +217,34 @@ mod llvm_impl {
         };
 
         if block.is_loop {
-            let cond_bb = context.append_basic_block(func, "loop_cond");
-            let body_bb = context.append_basic_block(func, "loop_body");
-            let after_bb = context.append_basic_block(func, "loop_after");
+            let loop_bb = context.append_basic_block(func, "loop_body");
             let exit_bb = context.append_basic_block(func, "loop_exit");
 
             builder
-                .build_unconditional_branch(cond_bb)
+                .build_unconditional_branch(loop_bb)
                 .map_err(|e| RuntimeError::new(format!("LLVM br failed: {e}")))?;
 
-            builder.position_at_end(cond_bb);
-            if let Some(cond) = &block.before_loop_condition {
-                let c_val = cg.emit_expr(cond)?;
-                let zero = i64_type.const_zero();
-                let cmp = builder
-                    .build_int_compare(IntPredicate::NE, c_val, zero, "cond_nz")
-                    .map_err(|e| RuntimeError::new(format!("LLVM icmp failed: {e}")))?;
-                builder
-                    .build_conditional_branch(cmp, body_bb, exit_bb)
-                    .map_err(|e| RuntimeError::new(format!("LLVM cbr failed: {e}")))?;
-            } else {
-                builder
-                    .build_unconditional_branch(body_bb)
-                    .map_err(|e| RuntimeError::new(format!("LLVM br failed: {e}")))?;
-            }
-
-            builder.position_at_end(body_bb);
-            for stmt in &block.body {
-                cg.emit_stmt(stmt)?;
+            builder.position_at_end(loop_bb);
+            for (idx, stmt) in block.body.iter().enumerate() {
+                match stmt {
+                    Stmt::Condition { expr, .. } => {
+                        let c_val = cg.emit_expr(expr)?;
+                        let zero = i64_type.const_zero();
+                        let cmp = builder
+                            .build_int_compare(IntPredicate::NE, c_val, zero, "cond_nz")
+                            .map_err(|e| RuntimeError::new(format!("LLVM icmp failed: {e}")))?;
+                        let next_bb = context.append_basic_block(func, &format!("loop_cont_{idx}"));
+                        builder
+                            .build_conditional_branch(cmp, next_bb, exit_bb)
+                            .map_err(|e| RuntimeError::new(format!("LLVM cbr failed: {e}")))?;
+                        builder.position_at_end(next_bb);
+                    }
+                    other => cg.emit_stmt(other)?,
+                }
             }
             builder
-                .build_unconditional_branch(after_bb)
+                .build_unconditional_branch(loop_bb)
                 .map_err(|e| RuntimeError::new(format!("LLVM br failed: {e}")))?;
-
-            builder.position_at_end(after_bb);
-            if let Some(cond) = &block.after_loop_condition {
-                let c_val = cg.emit_expr(cond)?;
-                let zero = i64_type.const_zero();
-                let cmp = builder
-                    .build_int_compare(IntPredicate::NE, c_val, zero, "after_nz")
-                    .map_err(|e| RuntimeError::new(format!("LLVM icmp failed: {e}")))?;
-                builder
-                    .build_conditional_branch(cmp, cond_bb, exit_bb)
-                    .map_err(|e| RuntimeError::new(format!("LLVM cbr failed: {e}")))?;
-            } else {
-                builder
-                    .build_unconditional_branch(cond_bb)
-                    .map_err(|e| RuntimeError::new(format!("LLVM br failed: {e}")))?;
-            }
 
             builder.position_at_end(exit_bb);
         } else {
@@ -486,18 +466,8 @@ mod llvm_impl {
     }
 
     fn block_is_jit_eligible(block: &IrBlock) -> bool {
-        if let Some(c) = &block.before_loop_condition {
-            if !expr_is_jit_eligible(c) {
-                return false;
-            }
-        }
-        if let Some(c) = &block.after_loop_condition {
-            if !expr_is_jit_eligible(c) {
-                return false;
-            }
-        }
         block.body.iter().all(|s| match s {
-            Stmt::Expr { expr, .. } => expr_is_jit_eligible(expr),
+            Stmt::Expr { expr, .. } | Stmt::Condition { expr, .. } => expr_is_jit_eligible(expr),
             Stmt::Empty(_) => true,
             _ => false,
         })

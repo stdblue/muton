@@ -94,9 +94,7 @@ pub struct IrBlock {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub lock_targets: Vec<LockTarget>,
-    pub before_loop_condition: Option<Expr>,
     pub body: Vec<Stmt>,
-    pub after_loop_condition: Option<Expr>,
     pub depends_on: Vec<usize>,
 }
 
@@ -109,6 +107,8 @@ pub struct IrProgram {
     pub contracts: Vec<ContractDecl>,
     pub funcs: Vec<FuncDecl>,
     pub blocks: Vec<IrBlock>,
+    /// Compile-time diagnostic warnings (e.g., `continue` inside `do-while`, ADR-014).
+    pub warnings: Vec<String>,
 }
 
 impl fmt::Display for IrProgram {
@@ -174,13 +174,7 @@ impl fmt::Display for IrProgram {
                 )?;
             }
             writeln!(f, "    }}")?;
-            if let Some(cond) = &b.before_loop_condition {
-                writeln!(f, "    before_loop_condition ({});", format_expr(cond))?;
-            }
             writeln!(f, "    body {{ /* {} stmt(s) */ }}", b.body.len())?;
-            if let Some(cond) = &b.after_loop_condition {
-                writeln!(f, "    after_loop_condition ({});", format_expr(cond))?;
-            }
             writeln!(f, "    finish {{")?;
             for out in &b.outputs {
                 writeln!(f, "        [out] {out};")?;
@@ -206,6 +200,7 @@ struct IrBuilder {
     contracts: Vec<ContractDecl>,
     funcs: Vec<FuncDecl>,
     blocks: Vec<IrBlock>,
+    warnings: Vec<String>,
     /// Variables declared at script scope: short name -> full path
     script_vars: BTreeMap<String, String>,
     /// Namespaces declared with `unwarded` (per-variable locking instead of boundary `warding`)
@@ -226,6 +221,7 @@ impl IrBuilder {
             contracts: Vec::new(),
             funcs: Vec::new(),
             blocks: Vec::new(),
+            warnings: Vec::new(),
             script_vars: BTreeMap::new(),
             per_var_spaces: BTreeSet::new(),
             last_writer: BTreeMap::new(),
@@ -473,9 +469,7 @@ impl IrBuilder {
             init_vars,
             reads,
             writes,
-            None,
             body,
-            None,
         );
     }
 
@@ -492,9 +486,8 @@ impl IrBuilder {
                     format!("loop_{id}"),
                     *modifiers,
                     &block_prefix,
-                    None,
                     body,
-                    None,
+                    Vec::new(),
                 );
             }
             Stmt::While {
@@ -503,15 +496,20 @@ impl IrBuilder {
                 body,
                 ..
             } => {
-                // Desugar `while (cond) { body }` -> loop with before_loop_condition(cond), after_loop_condition(true)
+                // ADR-014: Desugar `while (cond) { body }` -> `loop { condition cond; body }`
+                let mut combined_body = Vec::with_capacity(body.len() + 1);
+                combined_body.push(Stmt::Condition {
+                    expr: condition.clone(),
+                    span: condition.span,
+                });
+                combined_body.extend(body.iter().cloned());
                 self.lower_loop_block(
                     id,
                     format!("while_{id}"),
                     *modifiers,
                     &block_prefix,
-                    Some(condition.clone()),
-                    body,
-                    Some(bool_true_expr(condition.span)),
+                    &combined_body,
+                    Vec::new(),
                 );
             }
             Stmt::DoWhile {
@@ -520,15 +518,25 @@ impl IrBuilder {
                 condition,
                 ..
             } => {
-                // Desugar `do { body } while (cond);` -> loop with before_loop_condition(true), after_loop_condition(cond)
+                // ADR-014: Desugar `do { body } while (cond);` -> `loop { body condition cond; }`
+                // Warn if `continue` targets this `do-while` (skips trailing condition).
+                if stmts_have_direct_continue(body) {
+                    self.warnings.push(
+                        "warning: 'continue' inside 'do-while' skips the trailing condition and may cause an infinite loop (ADR-014)".to_string(),
+                    );
+                }
+                let mut combined_body = body.clone();
+                combined_body.push(Stmt::Condition {
+                    expr: condition.clone(),
+                    span: condition.span,
+                });
                 self.lower_loop_block(
                     id,
                     format!("do_while_{id}"),
                     *modifiers,
                     &block_prefix,
-                    Some(bool_true_expr(condition.span)),
-                    body,
-                    Some(condition.clone()),
+                    &combined_body,
+                    Vec::new(),
                 );
             }
             Stmt::For {
@@ -537,36 +545,43 @@ impl IrBuilder {
                 condition,
                 post,
                 body,
-                span,
+                ..
             } => {
-                // Desugar `for (init; cond; post) { body }` -> loop block
+                // ADR-014: Desugar `for (init; cond; step) { body }` -> `loop` block
+                // with `step` injected before every `continue` targeting this loop and at tail.
                 let mut combined_body = Vec::new();
+                let mut extra_define_stmts = Vec::new();
                 match init {
                     ForInit::VarDecl(decl) => combined_body.push(Stmt::Define(decl.clone())),
-                    ForInit::Expr(expr) => combined_body.push(Stmt::Expr {
+                    ForInit::Expr(expr) => extra_define_stmts.push(Stmt::Expr {
                         expr: expr.clone(),
                         span: expr.span,
                     }),
                     ForInit::Empty => {}
                 }
-                combined_body.extend(body.iter().cloned());
-                if let Some(post_expr) = post {
-                    combined_body.push(Stmt::Expr {
-                        expr: post_expr.clone(),
-                        span: post_expr.span,
+                if let Some(cond) = condition {
+                    combined_body.push(Stmt::Condition {
+                        expr: cond.clone(),
+                        span: cond.span,
                     });
                 }
-                let before = condition
-                    .clone()
-                    .unwrap_or_else(|| bool_true_expr(*span));
+                if let Some(post_expr) = post {
+                    let post_stmt = Stmt::Expr {
+                        expr: post_expr.clone(),
+                        span: post_expr.span,
+                    };
+                    combined_body.extend(inject_step_before_continue(body, &post_stmt));
+                    combined_body.push(post_stmt);
+                } else {
+                    combined_body.extend(body.iter().cloned());
+                }
                 self.lower_loop_block(
                     id,
                     format!("for_{id}"),
                     *modifiers,
                     &block_prefix,
-                    Some(before),
                     &combined_body,
-                    Some(bool_true_expr(*span)),
+                    extra_define_stmts,
                 );
             }
             Stmt::ForEach {
@@ -600,9 +615,7 @@ impl IrBuilder {
                     init_vars,
                     reads,
                     writes,
-                    None,
                     vec![stmt.clone()],
-                    None,
                 );
             }
             Stmt::If {
@@ -657,9 +670,7 @@ impl IrBuilder {
                     init_vars,
                     reads,
                     writes,
-                    None,
                     vec![stmt.clone()],
-                    None,
                 );
             }
             Stmt::Switch {
@@ -711,9 +722,7 @@ impl IrBuilder {
                     init_vars,
                     reads,
                     writes,
-                    None,
                     vec![stmt.clone()],
-                    None,
                 );
             }
             Stmt::TryRecover {
@@ -768,9 +777,7 @@ impl IrBuilder {
                     init_vars,
                     reads,
                     writes,
-                    None,
                     vec![stmt.clone()],
-                    None,
                 );
             }
             Stmt::Block {
@@ -796,9 +803,7 @@ impl IrBuilder {
                     init_vars,
                     reads,
                     writes,
-                    None,
                     exec_body,
-                    None,
                 );
             }
             _ => {}
@@ -812,9 +817,8 @@ impl IrBuilder {
         label: String,
         modifiers: BlockModifiers,
         block_prefix: &str,
-        before_cond: Option<Expr>,
         stmts: &[Stmt],
-        after_cond: Option<Expr>,
+        mut extra_define_stmts: Vec<Stmt>,
     ) {
         let mut local_names = BTreeSet::new();
         let mut init_vars = Vec::new();
@@ -822,6 +826,11 @@ impl IrBuilder {
         let mut writes = BTreeSet::new();
         let mut define_stmts = Vec::new();
         let mut exec_body = Vec::new();
+
+        for s in &extra_define_stmts {
+            self.collect_stmt_io(s, &local_names, &mut reads, &mut writes);
+        }
+        define_stmts.append(&mut extra_define_stmts);
 
         for s in stmts {
             match s {
@@ -902,18 +911,9 @@ impl IrBuilder {
             }
         }
 
-        if let Some(cond) = &before_cond {
-            self.collect_expr_io(cond, &local_names, &mut reads, &mut writes);
-        }
-        if let Some(cond) = &after_cond {
-            self.collect_expr_io(cond, &local_names, &mut reads, &mut writes);
-        }
         for s in &exec_body {
             self.collect_stmt_io(s, &local_names, &mut reads, &mut writes);
         }
-
-        let final_before = before_cond.or_else(|| Some(bool_true_expr(Span::new(0, 0, 1, 1))));
-        let final_after = after_cond.or_else(|| Some(bool_true_expr(Span::new(0, 0, 1, 1))));
 
         self.push_block(
             id,
@@ -923,9 +923,7 @@ impl IrBuilder {
             init_vars,
             reads,
             writes,
-            final_before,
             exec_body,
-            final_after,
         );
         if let Some(block) = self.blocks.last_mut() {
             block.define_stmts = define_stmts;
@@ -1239,9 +1237,7 @@ impl IrBuilder {
         init_vars: Vec<IrVarDecl>,
         reads: BTreeSet<String>,
         writes: BTreeSet<String>,
-        before_loop_condition: Option<Expr>,
         body: Vec<Stmt>,
-        after_loop_condition: Option<Expr>,
     ) {
         let mut lock_map: BTreeMap<String, (bool, LockMode)> = BTreeMap::new();
 
@@ -1320,9 +1316,7 @@ impl IrBuilder {
             inputs: reads.into_iter().collect(),
             outputs: writes.into_iter().collect(),
             lock_targets,
-            before_loop_condition,
             body,
-            after_loop_condition,
             depends_on: deps.into_iter().collect(),
         });
     }
@@ -1336,8 +1330,161 @@ impl IrBuilder {
             contracts: self.contracts,
             funcs: self.funcs,
             blocks: self.blocks,
+            warnings: self.warnings,
         }
     }
+}
+
+/// Returns true if any `continue;` statement inside `stmts` directly targets the enclosing loop
+/// (stopping recursion at nested loops, while descending into `if`/`switch`/`try`/`block`).
+fn stmts_have_direct_continue(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Continue(_) => return true,
+            Stmt::Block { stmts: inner, .. } => {
+                if stmts_have_direct_continue(inner) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                if stmts_have_direct_continue(then_body) {
+                    return true;
+                }
+                for (_, eb) in else_ifs {
+                    if stmts_have_direct_continue(eb) {
+                        return true;
+                    }
+                }
+                if let Some(eb) = else_body {
+                    if stmts_have_direct_continue(eb) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    if stmts_have_direct_continue(&c.body) {
+                        return true;
+                    }
+                }
+                if let Some(d) = default {
+                    if stmts_have_direct_continue(d) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::TryRecover {
+                body, recover_body, ..
+            } => {
+                if stmts_have_direct_continue(body) {
+                    return true;
+                }
+                if let Some(rb) = recover_body {
+                    if stmts_have_direct_continue(rb) {
+                        return true;
+                    }
+                }
+            }
+            // Nested loops own their own `continue;`
+            Stmt::Loop { .. }
+            | Stmt::While { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::For { .. }
+            | Stmt::ForEach { .. } => {}
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Rewrites every `continue;` directly targeting the enclosing `for` loop into `{ step; continue; }`
+/// so that `for` update steps always execute before jumping back to the loop header safepoint (ADR-014).
+fn inject_step_before_continue(stmts: &[Stmt], step: &Stmt) -> Vec<Stmt> {
+    stmts
+        .iter()
+        .map(|s| match s {
+            Stmt::Continue(sp) => Stmt::Block {
+                modifiers: BlockModifiers::default(),
+                stmts: vec![step.clone(), Stmt::Continue(*sp)],
+                span: *sp,
+            },
+            Stmt::Block {
+                modifiers,
+                stmts: inner,
+                span,
+            } => Stmt::Block {
+                modifiers: *modifiers,
+                stmts: inject_step_before_continue(inner, step),
+                span: *span,
+            },
+            Stmt::If {
+                modifiers,
+                condition,
+                then_body,
+                else_ifs,
+                else_body,
+                span,
+            } => Stmt::If {
+                modifiers: *modifiers,
+                condition: condition.clone(),
+                then_body: inject_step_before_continue(then_body, step),
+                else_ifs: else_ifs
+                    .iter()
+                    .map(|(c, b)| (c.clone(), inject_step_before_continue(b, step)))
+                    .collect(),
+                else_body: else_body
+                    .as_ref()
+                    .map(|b| inject_step_before_continue(b, step)),
+                span: *span,
+            },
+            Stmt::Switch {
+                modifiers,
+                expr,
+                cases,
+                default,
+                span,
+            } => Stmt::Switch {
+                modifiers: *modifiers,
+                expr: expr.clone(),
+                cases: cases
+                    .iter()
+                    .map(|c| SwitchCase {
+                        labels: c.labels.clone(),
+                        body: inject_step_before_continue(&c.body, step),
+                        span: c.span,
+                    })
+                    .collect(),
+                default: default
+                    .as_ref()
+                    .map(|d| inject_step_before_continue(d, step)),
+                span: *span,
+            },
+            Stmt::TryRecover {
+                modifiers,
+                retries,
+                body,
+                err_var,
+                recover_body,
+                span,
+            } => Stmt::TryRecover {
+                modifiers: *modifiers,
+                retries: retries.clone(),
+                body: inject_step_before_continue(body, step),
+                err_var: err_var.clone(),
+                recover_body: recover_body
+                    .as_ref()
+                    .map(|rb| inject_step_before_continue(rb, step)),
+                span: *span,
+            },
+            // Nested loops own their own `continue;`
+            other => other.clone(),
+        })
+        .collect()
 }
 
 fn is_standalone_block_stmt(stmt: &Stmt) -> bool {
@@ -1433,13 +1580,6 @@ fn path_to_expr(path: &str, span: Span) -> Expr {
         };
     }
     expr
-}
-
-fn bool_true_expr(span: Span) -> Expr {
-    Expr {
-        kind: ExprKind::Literal(Literal::Bool(true)),
-        span,
-    }
 }
 
 pub fn format_expr(expr: &Expr) -> String {

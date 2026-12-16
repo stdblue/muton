@@ -574,17 +574,16 @@ impl Parser {
             | TokenKind::KwVar => Ok(Stmt::VarDecl(self.parse_var_decl()?)),
             TokenKind::KwDefine => {
                 let kw = self.bump();
-                let decl = self.parse_var_decl()?;
-                let span = kw.span.merge(decl.span);
-                Ok(Stmt::Define(VarDecl { span, ..decl }))
+                Err(ParseError {
+                    message: "'define' is only allowed at the beginning of a 'loop' block (ADR-014)".to_string(),
+                    span: kw.span,
+                })
             }
             TokenKind::KwCondition => {
                 let kw = self.bump();
-                let expr = self.parse_expr()?;
-                let semi = self.expect(&TokenKind::Semi)?;
-                Ok(Stmt::Condition {
-                    expr,
-                    span: kw.span.merge(semi.span),
+                Err(ParseError {
+                    message: "'condition' is only allowed directly inside a 'loop' block (ADR-014)".to_string(),
+                    span: kw.span,
                 })
             }
             TokenKind::KwLoop => self.parse_loop(BlockModifiers::default(), None),
@@ -740,11 +739,71 @@ impl Parser {
     ) -> Result<Stmt, ParseError> {
         let kw = self.expect(&TokenKind::KwLoop)?;
         let start = mod_span.unwrap_or(kw.span);
-        let (body, body_span) = self.parse_brace_stmts()?;
+        self.expect(&TokenKind::LBrace)?;
+
+        let mut body = Vec::new();
+        // ADR-014: `define` is only allowed at the beginning of a `loop` block (before other statements)
+        // and forbids visibility modifiers (`public` / `protected` / `private`).
+        while self.check(&TokenKind::KwDefine) {
+            let def_kw = self.bump();
+            if matches!(
+                self.peek().kind,
+                TokenKind::KwPublic | TokenKind::KwProtected | TokenKind::KwPrivate
+            ) {
+                let tok = self.peek().clone();
+                return Err(ParseError {
+                    message: format!(
+                        "visibility modifier '{}' is not allowed in 'define' (ADR-014)",
+                        tok.kind
+                    ),
+                    span: tok.span,
+                });
+            }
+            let is_const = if self.eat(&TokenKind::KwConst).is_some() {
+                true
+            } else {
+                self.expect(&TokenKind::KwVar)?;
+                false
+            };
+            let mut bindings = vec![self.parse_var_binding()?];
+            while self.eat(&TokenKind::Comma).is_some() {
+                bindings.push(self.parse_var_binding()?);
+            }
+            let semi = self.expect(&TokenKind::Semi)?;
+            body.push(Stmt::Define(VarDecl {
+                visibility: Visibility::Private,
+                is_const,
+                bindings,
+                span: def_kw.span.merge(semi.span),
+            }));
+        }
+
+        // ADR-014: `loop_body_stmt` allows `condition` directly inside `loop`, or any general `statement`.
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            if self.check(&TokenKind::KwDefine) {
+                let tok = self.peek().clone();
+                return Err(ParseError {
+                    message: "'define' must appear at the beginning of a 'loop' block before other statements (ADR-014)".to_string(),
+                    span: tok.span,
+                });
+            }
+            if self.check(&TokenKind::KwCondition) {
+                let ckw = self.bump();
+                let expr = self.parse_expr()?;
+                let semi = self.expect(&TokenKind::Semi)?;
+                body.push(Stmt::Condition {
+                    expr,
+                    span: ckw.span.merge(semi.span),
+                });
+            } else {
+                body.push(self.parse_stmt()?);
+            }
+        }
+        let close = self.expect(&TokenKind::RBrace)?;
         Ok(Stmt::Loop {
             modifiers,
             body,
-            span: start.merge(body_span),
+            span: start.merge(close.span),
         })
     }
 
