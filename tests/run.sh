@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# muton スクリプトテストランナー
+#
+# 使い方（リポジトリ直下で実行。std/ の検索パスが相対のため）:
+#   tests/run.sh [-n 回数] [-b muton_cli のパス] [カテゴリ or .mtn ...]
+#
+# 各 tests/<カテゴリ>/<名前>.mtn を N 回実行し、毎回次を検査する:
+#   <名前>.out     … 標準出力の完全一致（ファイルがあれば）
+#   <名前>.exit    … 終了コード（なければ .stderr が無いテストは 0 を期待）
+#   <名前>.stderr  … 1 行ごとに部分一致。行頭 ! は「含まないこと」
+# N 回のうち 1 回でも不一致なら FAIL（非決定性の検出のため）。
+set -u
+N=3
+BIN=./target/release/muton_cli
+TIMEOUT=${MUTON_TEST_TIMEOUT:-60}
+while getopts "n:b:" o; do
+  case $o in n) N=$OPTARG;; b) BIN=$OPTARG;; *) exit 2;; esac
+done
+shift $((OPTIND-1))
+[ -x "$BIN" ] || { echo "muton_cli が見つかりません: $BIN（cargo build --release -p muton-cli）" >&2; exit 2; }
+
+targets=("$@"); [ ${#targets[@]} -eq 0 ] && targets=(tests)
+files=()
+for t in "${targets[@]}"; do
+  if [ -d "$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "$t" -name '*.mtn' -not -path '*/perf/*' | sort)
+  elif [ -d "tests/$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "tests/$t" -name '*.mtn' | sort)
+  else files+=("$t"); fi
+done
+
+pass=0; fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+for f in "${files[@]}"; do
+  base=${f%.mtn}; ok=1; seen=()
+  exp_exit=0; [ -f "$base.stderr" ] && exp_exit=""
+  [ -f "$base.exit" ] && exp_exit=$(tr -d '[:space:]' < "$base.exit")
+  for ((i=1;i<=N;i++)); do
+    rm -f target/muton-tests-*.out
+    timeout "$TIMEOUT" "$BIN" run --no-state "$f" >"$tmp/out" 2>"$tmp/err"; rc=$?
+    r=""
+    [ -f "$base.out" ] && ! cmp -s "$tmp/out" "$base.out" && r="stdout=$(head -c 60 "$tmp/out" | tr '\n' '|')"
+    [ -n "$exp_exit" ] && [ "$rc" != "$exp_exit" ] && r="$r exit=$rc"
+    if [ -f "$base.stderr" ]; then
+      while IFS= read -r pat; do
+        [ -z "$pat" ] && continue
+        if [ "${pat:0:1}" = "!" ]; then grep -qF -- "${pat:1}" "$tmp/err" && r="$r stderr含む'${pat:1}'"
+        else grep -qF -- "$pat" "$tmp/err" || r="$r stderr欠落'$pat'"; fi
+      done < "$base.stderr"
+    fi
+    if [ -n "$r" ]; then ok=0; seen+=("#$i:$r $(head -c 80 "$tmp/err" | tr '\n' ' ')"); fi
+  done 2>/dev/null  # abort 時の bash ジョブ通知を抑止
+  if [ $ok = 1 ]; then pass=$((pass+1)); echo "PASS $f"
+  else fail=$((fail+1)); echo "FAIL $f"; for s in "${seen[@]}"; do echo "     $s"; done; fi
+done
+echo "---- $pass passed, $fail failed (各 $N 回実行)"
+[ $fail = 0 ]

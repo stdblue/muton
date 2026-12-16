@@ -1,0 +1,27 @@
+// 目的: target:msg で呼んだ func の書き込みが並列ブロック間で失われないこと
+// 状態: FAIL (v0.1.3: 4 / 13 / 14 など)
+bank {
+    var balance = 0;
+    func deposit(n) { balance = balance + n; }
+}
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+stdout << bank.balance << endl;

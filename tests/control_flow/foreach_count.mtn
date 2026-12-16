@@ -1,0 +1,5 @@
+// 目的: foreach が要素数だけ回ること（前回課題 3）
+// 状態: PASS
+var n = 0;
+foreach (v in [1,2,3]) { n += 1; }
+stdout << n << endl;

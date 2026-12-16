@@ -1,0 +1,5 @@
+// 目的: ブロック内の foreach が外側変数を読み書きできること
+// 状態: FAIL (v0.1.3: undefined variable 'c')
+var c = 5;
+{ foreach (v in [1,2]) { c += v; } }
+stdout << c << endl;
