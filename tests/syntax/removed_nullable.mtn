@@ -1,0 +1,3 @@
+// 目的: Nullable 注釈 T? は存在しない（ADR-011）
+// 状態: PASS
+var a:integer? = 1;

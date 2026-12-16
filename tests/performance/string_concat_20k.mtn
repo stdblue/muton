@@ -1,0 +1,6 @@
+// 目的: 文字列連結 2 万回の速度
+// 状態: PASS (v0.1.3: 0.03 秒)
+import muton.str;
+var s = "";
+for (var i = 0; i < 20000; i += 1) { s = s + "x"; }
+stdout << muton.str:len(s) << endl;

@@ -1,0 +1,5 @@
+// 目的: const は書き換えできないこと
+// 状態: PASS
+const C = 1;
+try { C = 2; } recover (e) { stdout << "rejected" << endl; }
+stdout << C << endl;

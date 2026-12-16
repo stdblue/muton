@@ -1,0 +1,5 @@
+// 目的: stdin:read_line と stdin:is_eof
+// 状態: PASS
+stdout << stdin:read_line;
+stdout << stdin:read_line;
+stdout << stdin:is_eof << endl;

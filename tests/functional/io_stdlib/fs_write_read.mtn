@@ -1,0 +1,5 @@
+// 目的: muton.fs の write → read → exists
+// 状態: PASS
+import muton.fs;
+muton.fs:write("target/muton-tests-io.txt", "hello");
+stdout << muton.fs:read("target/muton-tests-io.txt") << " " << muton.fs:exists("target/muton-tests-io.txt") << " " << muton.fs:exists("target/muton-tests-none.txt") << endl;

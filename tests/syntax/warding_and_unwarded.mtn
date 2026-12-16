@@ -1,0 +1,3 @@
+// 目的: warding と unwarded の同時指定は不可
+// 状態: PASS
+warding unwarded x { var a = 0; }

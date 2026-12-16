@@ -1,0 +1,3 @@
+// 目的: condition は loop 直下のみ（ADR-014）
+// 状態: PASS
+if (true) { condition true; }

@@ -1,0 +1,5 @@
+// 目的: ブロック内ループが固定回数（10 万）で打ち切られないこと
+// 状態: FAIL (v0.1.3: nested for loop exceeded iteration limit)
+var s = 0;
+{ for (var i = 0; i < 300000; i += 1) { s += 1; } }
+stdout << s << endl;

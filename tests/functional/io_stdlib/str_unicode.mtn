@@ -1,0 +1,4 @@
+// 目的: muton.str が文字単位（バイト単位でなく）で扱うこと
+// 状態: PASS
+import muton.str;
+stdout << muton.str:len("あいう") << " " << muton.str:slice("あいう", 0, 1) << endl;

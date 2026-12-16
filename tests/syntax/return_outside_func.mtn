@@ -1,0 +1,3 @@
+// 目的: return は func / recover の外では書けない
+// 状態: PASS
+return 1;

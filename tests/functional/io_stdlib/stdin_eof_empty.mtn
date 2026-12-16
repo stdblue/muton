@@ -1,0 +1,5 @@
+// 目的: EOF で read_line が空文字列（muton.str.EOF）を返すこと（ADR-011）
+// 状態: PASS
+import muton.str;
+var l = stdin:read_line;
+stdout << (l == muton.str.EOF) << " " << stdin:is_eof << endl;

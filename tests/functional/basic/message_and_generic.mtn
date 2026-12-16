@@ -1,0 +1,6 @@
+// 目的: バウンダリー内 func と独立 func<T> のメッセージ送信
+// 状態: PASS
+p { var v = 1; func get { return v; } }
+func twice<T> { return T.v * 2; }
+stdout << p:get << endl;
+stdout << p:twice << endl;

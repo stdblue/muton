@@ -1,0 +1,6 @@
+// 目的: JSON の読み込みと null の隔離（muton.json.NULL）
+// 状態: PASS
+import muton.json;
+o { }
+"{\"a\":1,\"b\":\"x\",\"c\":null}" >> o:load_json;
+stdout << o.a << " " << o.b << " " << muton.json:is_null(o.c) << " " << (o.c >> muton.json:or_else("g")) << endl;

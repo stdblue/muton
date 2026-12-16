@@ -1,0 +1,8 @@
+// 目的: while・do-while・loop/define/condition の各形式
+// 状態: PASS
+var i = 0;
+while (i < 5) { i += 1; }
+do { i += 1; } while (i < 3);
+stdout << i << endl;
+loop { define var j = 0; condition j < 3; j += 1; stdout << j; }
+stdout << endl;

@@ -1,0 +1,6 @@
+// 目的: recover 後もスクリプトが継続し、後続ブロックが一貫した状態を見ること
+// 状態: PASS
+var n = 1;
+try { n = 99; bail "x"; } recover (e) { stdout << "recovered" << endl; }
+{ n += 1; }
+stdout << n << endl;

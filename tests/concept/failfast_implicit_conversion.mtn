@@ -1,0 +1,4 @@
+// 目的: 宣言の型と値が違うときに暗黙変換せず停止すること
+// 状態: PASS
+var f:float = 1;
+stdout << "unreachable" << endl;

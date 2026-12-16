@@ -1,0 +1,4 @@
+// 目的: 深すぎる再帰が try で捕捉できるエラーになること
+// 状態: FAIL (v0.1.3: プロセス abort)
+func d(n) { if (n == 0) { return 0; } return d(n - 1) + 1; }
+try { stdout << d(100000000) << endl; } recover (err) { stdout << "recovered" << endl; }

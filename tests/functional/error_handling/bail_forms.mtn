@@ -1,0 +1,5 @@
+// 目的: bail の 4 形式の user_code と message
+// 状態: PASS
+try { bail "r"; } recover (e) { stdout << e.user_code << "|" << e.message << endl; }
+try { bail 4; } recover (e) { stdout << e.user_code << "|" << e.message << endl; }
+try { bail 5, "m"; } recover (e) { stdout << e.user_code << "|" << e.message << endl; }

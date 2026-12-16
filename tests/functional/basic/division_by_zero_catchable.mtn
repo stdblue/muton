@@ -1,0 +1,3 @@
+// 目的: 0 除算が try で捕捉できること
+// 状態: PASS
+try { var x = 1 / 0; } recover (e) { stdout << "caught" << endl; }

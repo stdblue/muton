@@ -1,0 +1,6 @@
+// 目的: Streamable への << と >> の素通し（tee）
+// 状態: PASS
+logger { var buf = ""; func write(v) { buf = buf + v:string; } }
+logger << "a" << "b";
+"!" >> logger >> stdout;
+stdout << endl << logger.buf << endl;

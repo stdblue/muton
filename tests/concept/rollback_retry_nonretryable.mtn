@@ -1,0 +1,5 @@
+// 目的: bail（非一時障害）で retry が 1 回で打ち切られ、状態が戻ること
+// 状態: PASS
+var k = 0;
+retry(3) { k += 1; bail "x"; } recover (e) { stdout << e.attempts << " " << e.retryable << endl; }
+stdout << k << endl;

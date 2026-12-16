@@ -1,0 +1,5 @@
+// 目的: トップレベル foreach が外側変数を読み書きできること（対照）
+// 状態: PASS
+var c = 5;
+foreach (v in [1,2]) { c += v; }
+stdout << c << endl;

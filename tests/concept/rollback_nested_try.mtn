@@ -1,0 +1,9 @@
+// 目的: 入れ子の try を含めて、失敗時に try 開始前の状態へ完全に戻ること
+// 状態: PASS
+var t = 0;
+try {
+    t = 1;
+    try { t = 2; bail "inner"; } recover (e) { t += 10; }
+    bail "outer";
+} recover (e) { }
+stdout << t << endl;

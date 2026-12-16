@@ -1,0 +1,5 @@
+// 目的: foreach (var line in stdin:lines) で全行を読むこと
+// 状態: PASS
+var n = 0;
+foreach (var line in stdin:lines) { n += 1; }
+stdout << n << endl;

@@ -1,0 +1,5 @@
+// 目的: muton.str の基本操作
+// 状態: PASS
+import muton.str;
+stdout << muton.str:upper("ab") << " " << muton.str:trim("  x ") << " " << muton.str:replace("aXa", "X", "-") << endl;
+stdout << muton.str:join(muton.str:split("a,b,c", ","), "|") << " " << muton.str:contains("abc", "b") << endl;

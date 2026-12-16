@@ -1,0 +1,4 @@
+// 目的: if 内の var 初期化式が外側変数を読めること
+// 状態: FAIL (v0.1.3: undefined variable 'c')
+var c = 5;
+{ if (true) { var q = c + 1; stdout << q << endl; } }

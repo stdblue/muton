@@ -1,0 +1,4 @@
+// 目的: func の呼び出しと戻り値
+// 状態: PASS
+func add(a, b) { return a + b; }
+stdout << add(1, 2) << endl;

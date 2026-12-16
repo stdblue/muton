@@ -1,0 +1,5 @@
+// 目的: パイプライン途中の失敗を recover で受けて代替値を返すこと
+// 状態: PASS
+var p = "x" >> :integer >> recover (err) { return 8080; };
+var q = "12" >> :integer >> recover (err) { return 0; };
+stdout << p << " " << q << endl;

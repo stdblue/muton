@@ -1,0 +1,5 @@
+// 目的: bail が func 境界を越えて最も内側の try へ伝播すること
+// 状態: PASS
+func inner { bail 7, "deep"; }
+func outer { inner(); return 1; }
+try { outer(); } recover (e) { stdout << e.user_code << e.message << endl; }

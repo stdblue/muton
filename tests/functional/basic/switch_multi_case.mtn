@@ -1,0 +1,8 @@
+// 目的: switch の複数ラベル case
+// 状態: PASS
+var x = 2;
+switch (x) {
+    case 1: { stdout << "one" << endl; }
+    case 2, 3: { stdout << "two" << endl; }
+    default: { stdout << "other" << endl; }
+}

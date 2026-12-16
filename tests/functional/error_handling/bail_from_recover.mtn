@@ -1,0 +1,3 @@
+// 目的: recover 内の bail が外側の try に届くこと
+// 状態: PASS
+try { try { bail 1; } recover (e) { bail 2, "re"; } } recover (e) { stdout << e.user_code << e.message << endl; }

@@ -1,0 +1,4 @@
+// 目的: muton.str の正規表現
+// 状態: PASS
+import muton.str;
+stdout << muton.str:match("a1b2", "[0-9]") << " " << muton.str:find_all("a1b22", "[0-9]+"):len << " " << muton.str:replace_re("a1b2", "[0-9]", "#") << endl;
