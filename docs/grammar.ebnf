@@ -1,224 +1,216 @@
 (* ============================================================================
- * muton script 構文仕様 (EBNF v0.1)
- * - muton : The Multi-Threaded Object Notation (v0.1.2)
- * - これまでの最新設計（muton-script.md / mutonse.md）を優先し、
- *   字句衝突・構文の曖昧さを解消したパーサ実装向けベースライン。
+ * muton script 構文仕様 (EBNF v0.2 ベースライン)
+ * - muton : The Multi-Threaded Object Notation
+ * - 反映済み仕様:
+ *   - ADR-002 / 007 / 008: 明示修飾パス、パイプライン >>、:type 明示型変換
+ *   - ADR-003 / 004: ブロックスコープ import [as] および use ... as
+ *   - ADR-010: bail 文（コード＋メッセージ指定対応）
+ *   - ADR-011: コア null の完全廃止・変数初期化必須化・プリミティブ 5 型純化
+ *   - ADR-012: 固定長引数への統一（デフォルト引数・名前付き引数構文なし）
+ *   - ADR-013: 単項 '~' および '++' / '--' 廃止、switch の const・複数 case 拡張
+ *   - ADR-014: loop 内 define 先頭限定・condition 直下限定
+ *   - 契約システム拡張: module_decl 契約付与・const 要求・func 戻り値型制約・accessor 削除
  * ============================================================================ *)
 
 (* ----------------------------------------------------------------------------
  * 1. 字句規則 (Lexical Grammar)
  * ---------------------------------------------------------------------------- *)
 
-digit           := '0'..'9' ;
-nonzero_digit   := '1'..'9' ;
-bin_digit       := '0' | '1' ;
-oct_digit       := '0'..'7' ;
-hex_digit       := '0'..'9' | 'a'..'f' | 'A'..'F' ;
-sign            := '+' | '-' ;
+digit         := '0'..'9' ;
+nonzero_digit := '1'..'9' ;
+bin_digit     := '0' | '1' ;
+oct_digit     := '0'..'7' ;
+hex_digit     := '0'..'9' | 'a'..'f' | 'A'..'F' ;
+sign          := '+' | '-' ;
 
 (* 整数定数: '_' は書式整理用として無視。各基数で有効数字 1 桁以上が必須 *)
-dec_literal     := '0'
-                 | nonzero_digit ( digit | '_' )* ;
-bin_literal     := ( "0b" | "0B" ) '_'* bin_digit ( bin_digit | '_' )* ;
-oct_literal     := '0' '_'* oct_digit ( oct_digit | '_' )* ;
-hex_literal     := ( "0x" | "0X" ) '_'* hex_digit ( hex_digit | '_' )* ;
-int_literal     := hex_literal | bin_literal | oct_literal | dec_literal ;
+dec_literal := '0' | nonzero_digit ( digit | '_' )* ;
+bin_literal := ( "0b" | "0B" ) '_'* bin_digit ( bin_digit | '_' )* ;
+oct_literal := '0' '_'* oct_digit ( oct_digit | '_' )* ;
+hex_literal := ( "0x" | "0X" ) '_'* hex_digit ( hex_digit | '_' )* ;
+int_literal := hex_literal | bin_literal | oct_literal | dec_literal ;
 
 (* 浮動小数点定数: 小数部または指数部を持つ。各数値部に 1 桁以上の数字が必須 *)
-dec_digits      := digit ( digit | '_' )* ;
-exponent        := ( 'e' | 'E' ) sign? '_'* dec_digits ;
-float_literal   := dec_digits '.' ( '_'* dec_digits )? exponent?
-                 | '.' '_'* dec_digits exponent?
-                 | dec_digits exponent ;
+dec_digits    := digit ( digit | '_' )* ;
+exponent      := ( 'e' | 'E' ) sign? '_'* dec_digits ;
+float_literal := dec_digits '.' ( '_'* dec_digits )? exponent?
+               | '.' '_'* dec_digits exponent?
+               | dec_digits exponent ;
 
-(* 真偽値・null・文字列リテラル *)
-bool_literal    := "true" | "false" ;
-null_literal    := "null" ;
-string_literal  := '"' ( '\\' any_char | ( any_char - '"' - '\\' - newline ) )* '"' ;
-
-literal         := float_literal
-                 | int_literal
-                 | string_literal
-                 | bool_literal
-                 | null_literal ;
+(* 真偽値・文字列リテラル（ADR-011: コア null リテラルは廃止） *)
+bool_literal   := "true" | "false" ;
+string_literal := '"' ( '\' any_char | ( any_char - '"' - '\' - newline ) )* '"' ;
+literal        := float_literal | int_literal | string_literal | bool_literal ;
 
 (* 識別子: 記号・空白・先頭数字・キーワードを除外 *)
 ident_start     := 'a'..'z' | 'A'..'Z' | '_' | unicode_xid_start ;
 ident_cont      := ident_start | digit | unicode_xid_continue ;
 identifier      := ( ident_start ident_cont* ) - keyword ;
-
 qualified_ident := identifier ( '.' identifier )* ;
 
-(* コメント: 字句解析時にスキップ *)
-line_comment    := "//" ( any_char - newline )* ;
-block_comment   := "/*" ( any_char - "*/" )* "*/" ;
+(* コメント: 字句解析時にスキップ（ファイル先頭の //! muton:... はプリプロセッサで解釈） *)
+line_comment  := "//" ( any_char - newline )* ;
+block_comment := "/*" ( any_char - "*/" )* "*/" ;
 
-(* キーワード *)
-type_keyword    := "integer" | "float" | "string" | "bool" | "array" | "accessor" ;
-ctrl_keyword    := "loop" | "define" | "condition"
-                 | "if" | "else" | "switch" | "case" | "default"
-                 | "for" | "foreach" | "in" | "while" | "do"
-                 | "continue" | "break" | "return"
-                 | "try" | "retry" | "recover" ;
-mod_keyword     := "warding" | "import" | "var" | "const" | "func" | "contract" | "public" | "protected" | "private" | "strict" | "unwarded" ;
-lit_keyword     := "true" | "false" | "null" ;
-keyword         := type_keyword | ctrl_keyword | mod_keyword | lit_keyword ;
+(* キーワード（ADR-011: "null", "accessor" を削除 / ADR-003, 010: "use", "as", "shared", "bail" を追加） *)
+type_keyword := "integer" | "float" | "string" | "bool" | "array" ;
+ctrl_keyword := "loop" | "define" | "condition" | "if" | "else"
+              | "switch" | "case" | "default" | "for" | "foreach" | "in"
+              | "while" | "do" | "continue" | "break" | "return" | "bail"
+              | "try" | "retry" | "recover" ;
+mod_keyword  := "warding" | "unwarded" | "strict"
+              | "import" | "use" | "as" | "var" | "const" | "func" | "contract"
+              | "public" | "shared" | "protected" | "private" ;
+lit_keyword  := "true" | "false" ;
+keyword      := type_keyword | ctrl_keyword | mod_keyword | lit_keyword ;
 
 (* ----------------------------------------------------------------------------
  * 2. プログラム構造 (Program & Modules)
  * ---------------------------------------------------------------------------- *)
 
-program         := item* EOF ;
+program := item* EOF ;
 
-item            := import_stmt
-                 | module_decl
-                 | contract_decl
-                 | func_decl
-                 | statement ;
+item := import_stmt
+      | use_stmt
+      | module_decl
+      | contract_decl
+      | func_decl
+      | statement ;
 
-import_stmt     := "import" qualified_ident ';' ;
+(* ADR-003: プログラム直下・モジュール内・任意ブロック内でスコープ限定利用可能 *)
+import_stmt := "import" qualified_ident ( "as" identifier )? ';' ;
+use_stmt    := "use" qualified_ident "as" identifier ';' ;
 
-visibility      := "public" | "protected" | "private" | "public shared";
+visibility    := "public" "shared"? | "protected" | "private" ;
+space_keyword := "warding" | "unwarded" ;
+contract_list := qualified_ident ( ',' qualified_ident )* ;
 
-space_keyword   := "warding" | "unwarded" ;
-module_decl     := visibility? "const"? space_keyword? qualified_ident '{' item* '}' ;
+(* オブジェクト（メモリバウンダリー）宣言: 構築完了時および実行中の契約検証に対応 *)
+module_decl := visibility? "const"? space_keyword? qualified_ident ( ':' contract_list )? '{' item* '}' ;
 
 func_name       := identifier | type_keyword ;
-
-contract_member := "var" identifier type_annotation? ';'
-                 | "func" func_name ( '(' param_list? ')' )? ';' ;
+contract_member := ( "var" | "const" ) identifier type_annotation? ';'
+                 | "func" func_name ( '(' param_list? ')' )? type_annotation? ';' ;
 contract_decl   := visibility? "contract" identifier '{' contract_member* '}' ;
 
-param           := identifier type_annotation? ;
-param_list      := param ( ',' param )* ','? ;
-func_decl       := visibility? block_modifier* "func" func_name
-                   ( '<' identifier ( ':' qualified_ident )? '>' )?
-                   ( '(' param_list? ')' )?
-                   '{' statement* '}' ;
+(* ADR-012: 仮引数は固定長・デフォルト値なし *)
+param      := identifier type_annotation? ;
+param_list := param ( ',' param )* ','? ;
+
+func_decl := visibility? block_modifier* "func" func_name
+             ( '<' identifier ( ':' contract_list )? '>' )?
+             ( '(' param_list? ')' )?
+             type_annotation?
+             '{' statement* '}' ;
 
 (* ----------------------------------------------------------------------------
  * 3. 文・ブロック・修飾子 (Statements & Blocks)
  * ---------------------------------------------------------------------------- *)
 
-(* ブロック修飾子: 組み合わせ可能（例: strict loop { ... }, strict warding { ... }, strict unwarded { ... }）
- * ※ warding と unwarded の同時指定は構文エラー *)
-block_modifier  := "strict" | "warding" | "unwarded" ;
+(* ブロック修飾子: 組み合わせ可能（warding と unwarded の同時指定は構文エラー） *)
+block_modifier := "strict" | "warding" | "unwarded" ;
+block          := block_modifier* '{' statement* '}' ;
 
-block           := block_modifier* '{' statement* '}' ;
+(* ADR-014: define_stmt と condition_stmt は loop_stmt 直下専用のため一般 statement から除外 *)
+statement := import_stmt
+           | use_stmt
+           | var_decl
+           | loop_stmt
+           | while_stmt
+           | do_while_stmt
+           | for_stmt
+           | foreach_stmt
+           | if_stmt
+           | switch_stmt
+           | try_stmt
+           | retry_stmt
+           | jump_stmt
+           | block
+           | expr_stmt
+           | ';' ;
 
-statement       := var_decl
-                 | define_stmt
-                 | condition_stmt
-                 | loop_stmt
-                 | while_stmt
-                 | do_while_stmt
-                 | for_stmt
-                 | foreach_stmt
-                 | if_stmt
-                 | switch_stmt
-                 | try_stmt
-                 | retry_stmt
-                 | jump_stmt
-                 | block
-                 | expr_stmt
-                 | ';' ;
-
-(* 変数宣言: 動的型付け ＋ オプショナルな型サジェスチョン ＋ 完全修飾パス対応 *)
+(* 変数宣言: 動的型付け ＋ オプショナルな厳格型制約 ＋ ADR-011 初期化必須化 *)
 type_annotation := ':' ( type_keyword | qualified_ident ) ;
-var_binding     := qualified_ident type_annotation? ( '=' expr )? ;
+var_binding     := qualified_ident type_annotation? '=' expr ;
 var_decl        := visibility? ( "var" | "const" ) var_binding ( ',' var_binding )* ';' ;
 
-(* loop コア構文内の宣言部・条件部 *)
-define_stmt     := "define" var_decl ;
-condition_stmt  := "condition" expr ';' ;
+(* ADR-014: loop コア構文（define は先頭領域限定・公開修飾子なし、condition は loop 直下限定） *)
+define_stmt    := "define" ( "var" | "const" ) var_binding ( ',' var_binding )* ';' ;
+condition_stmt := "condition" expr ';' ;
+loop_body_stmt := condition_stmt | statement ;
+loop_stmt      := block_modifier* "loop" '{' define_stmt* loop_body_stmt* '}' ;
 
-(* コア繰り返し構文: ブロック修飾子 loop *)
-loop_stmt       := block_modifier* "loop" '{' statement* '}' ;
+(* 糖衣構文（パーサ／脱糖フェーズで実体である loop ブロックへ展開） *)
+while_stmt    := block_modifier* "while" '(' expr ')' '{' statement* '}' ;
+do_while_stmt := block_modifier* "do" '{' statement* '}' "while" '(' expr ')' ';' ;
+for_init      := var_decl | expr? ';' ;
+for_stmt      := block_modifier* "for" '(' for_init expr? ';' expr? ')' '{' statement* '}' ;
+foreach_stmt  := block_modifier* "foreach" '(' "var"? identifier "in" expr ')' '{' statement* '}' ;
 
-(* 糖衣構文（パーサ／脱糖フェーズで loop ブロックへ展開） *)
-while_stmt      := block_modifier* "while" '(' expr ')' '{' statement* '}' ;
-do_while_stmt   := block_modifier* "do" '{' statement* '}' "while" '(' expr ')' ';' ;
-for_init        := var_decl | expr? ';' ;
-for_stmt        := block_modifier* "for" '(' for_init expr? ';' expr? ')' '{' statement* '}' ;
-foreach_stmt    := block_modifier* "foreach" '(' "var"? identifier "in" expr ')' '{' statement* '}' ;
+(* 分岐構文（ADR-013: switch の case で const 定数パスおよびカンマ区切り複数指定を受理） *)
+if_stmt     := block_modifier* "if" '(' expr ')' '{' statement* '}'
+               ( "else" "if" '(' expr ')' '{' statement* '}' )*
+               ( "else" '{' statement* '}' )? ;
 
-(* 分岐構文: else if の曖昧さを排除 *)
-if_stmt         := block_modifier* "if" '(' expr ')' '{' statement* '}'
-                   ( "else" "if" '(' expr ')' '{' statement* '}' )*
-                   ( "else" '{' statement* '}' )? ;
+case_label  := literal | qualified_ident ;
+switch_stmt := block_modifier* "switch" '(' expr ')' '{'
+               ( "case" case_label ( ',' case_label )* ':'? '{' statement* '}' )*
+               ( "default" ':'? '{' statement* '}' )? '}' ;
 
-switch_stmt     := block_modifier* "switch" '(' expr ')' '{'
-                   ( "case" literal ':'? '{' statement* '}' )*
-                   ( "default" ':'? '{' statement* '}' )?
-                   '}' ;
+(* トランザクショナル動的エラー回復 *)
+try_stmt   := block_modifier* "try" '{' statement* '}'
+              ( "recover" ( '(' identifier ')' )? '{' statement* '}' )? ;
+retry_stmt := block_modifier* "retry" '(' expr ')' '{' statement* '}'
+              ( "recover" ( '(' identifier ')' )? '{' statement* '}' )? ;
 
-try_stmt        := block_modifier* "try" '{' statement* '}'
-                   ( "recover" ( '(' identifier ')' )? '{' statement* '}' )? ;
-retry_stmt      := block_modifier* "retry" '(' expr ')' '{' statement* '}'
-                   ( "recover" ( '(' identifier ')' )? '{' statement* '}' )? ;
+(* 制御ジャンプ文（ADR-010: bail 文を追加。break は最内 loop または switch、continue は最内 loop） *)
+bail_stmt := "bail" ( expr ( ',' expr )? )? ';' ;
+jump_stmt := "break" ';'
+           | "continue" ';'
+           | "return" expr? ';'
+           | bail_stmt ;
 
-(* 'return' は func 本体またはパイプライン recover ブロック内でのみ有効 *)
-jump_stmt       := "break" ';'
-                 | "continue" ';'
-                 | "return" expr? ';' ;
-
-expr_stmt       := expr ';' ;
+expr_stmt := expr ';' ;
 
 (* ----------------------------------------------------------------------------
  * 4. 式と演算子優先順位 (Expressions — 低い順から高い順)
  * ---------------------------------------------------------------------------- *)
 
-expr            := assign_expr ;
+expr      := assign_expr ;
+assign_op := "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<<=" | ">>>=" ;
 
-assign_op       := "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<<=" | ">>>=" ;
 (* 代入演算子の左辺は lvalue (identifier / member / index) のみ許可 *)
-assign_expr     := stream_expr ( assign_op assign_expr )? ;
+assign_expr := stream_expr ( assign_op assign_expr )? ;
 
 (* ストリーム出力 (左結合): stream:write(val) を実行し、左辺ストリーム自身を返す *)
-stream_expr     := or_expr ( "<<" or_expr )* ;
+stream_expr := or_expr ( "<<" or_expr )* ;
 
 or_expr         := and_expr ( "||" and_expr )* ;
 and_expr        := equality_expr ( "&&" equality_expr )* ;
 equality_expr   := relational_expr ( ( "==" | "!=" ) relational_expr )* ;
 relational_expr := pipe_expr ( ( '<' | "<=" | '>' | ">=" ) pipe_expr )* ;
 
-(* 順方向パイプライン (左結合): 左辺の評価結果 val を右辺へ渡す
- * 比較・論理演算より高く、ビットシフト・四則演算より低い優先順位 (例: a >> b == c は (a >> b) == c)
- * - レシーバなしメッセージ (:msg / :integer 等): val をレシーバとして送信
- * - 関数・モジュール呼び出し (ns:fn(args...) 等): 常に第 1 引数へ自動挿入
- * - Streamable オブジェクト: target:write(val) を実行し val を素通し (tee)
- * - recover ブロック: 直前までのチェーン失敗時にロールバックし return 値を採用 *)
-pipe_expr       := shift_expr ( ">>" pipe_rhs )* ;
-pipe_rhs        := ':' selector_path ( '(' arg_list? ')' )?
-                 | "recover" ( '(' identifier ')' )? '{' statement* '}'
-                 | postfix_expr ;
-(* ':' 直後の '.' は常に明示修飾名前空間 (ADR-002) として解釈する。
- * メッセージ戻り値への '.' アクセスが必要な場合は () を明示する (obj:msg().field)。 *)
-selector_path   := ( identifier '.' )* ( identifier | type_keyword ) ;
+(* 順方向パイプライン (左結合): 左辺の評価結果 val を右辺へ渡す *)
+pipe_expr := shift_expr ( ">>" pipe_rhs )* ;
+pipe_rhs  := ':' selector_path ( '(' arg_list? ')' )?
+           | "recover" ( '(' identifier ')' )? '{' statement* '}'
+           | postfix_expr ;
 
-(* 整数ビットシフト (左結合): ストリーム / パイプラインと分離された 3 文字演算子 *)
-shift_expr      := add_expr ( ( "<<<" | ">>>" ) add_expr )* ;
+(* ':' 直後の '.' は常に明示修飾名前空間 (ADR-002) として解釈する *)
+selector_path := ( identifier '.' )* ( identifier | type_keyword ) ;
 
-add_expr        := mul_expr ( ( '+' | '-' ) mul_expr )* ;
-mul_expr        := unary_expr ( ( '*' | '/' | '%' ) unary_expr )* ;
+(* 整数ビットシフト (左結合) *)
+shift_expr := add_expr ( ( "<<<" | ">>>" ) add_expr )* ;
+add_expr   := mul_expr ( ( '+' | '-' ) mul_expr )* ;
+mul_expr   := unary_expr ( ( '*' | '/' | '%' ) unary_expr )* ;
 
-(* '++' / '--' の対象は lvalue (identifier / member / index) のみ許可 *)
-unary_expr      := "++" unary_expr
-                 | "--" unary_expr
-                 | ( '+' | '-' | '!' | '~' ) unary_expr
-                 | postfix_expr ;
+(* ADR-013: 単項 '~' および '++' / '--' を廃止し、副作用のない単純な式構造へ統一 *)
+unary_expr   := ( '+' | '-' | '!' ) unary_expr | postfix_expr ;
+postfix_expr := primary_expr postfix_op* ;
+postfix_op   := '[' expr ']'
+              | '(' arg_list? ')'
+              | '.' identifier
+              | ':' selector_path ( '(' arg_list? ')' )? ;
 
-postfix_expr    := primary_expr postfix_op* ;
-postfix_op      := '[' expr ']'
-                 | '(' arg_list? ')'
-                 | '.' identifier
-                 | ':' selector_path ( '(' arg_list? ')' )?
-                 | "++"
-                 | "--" ;
-
-arg_list        := expr ( ',' expr )* ','? ;
-
-primary_expr    := identifier
-                 | literal
-                 | '(' expr ')'
-                 | '[' arg_list? ']' ;
+arg_list     := expr ( ',' expr )* ','? ;
+primary_expr := identifier | literal | '(' expr ')' | '[' arg_list? ']' ;
