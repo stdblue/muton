@@ -1,4 +1,4 @@
-# スクリプト言語 MuTON (`version 0.1.2`)
+# スクリプト言語 MuTON (`version 0.1.3`)
 
 **MuTON : The Multi-Threaded Object Notation**
 
@@ -71,7 +71,7 @@ stdout << user:to_json << " @ " << config_host << endl;
 # 開発ビルド
 cargo build --workspace
 
-# 配布パッケージ（dist/muton-0.1.2-windows-x86_64/ および .zip）の生成
+# 配布パッケージ（dist/muton-0.1.3-windows-x86_64/ および .zip）の生成
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
@@ -221,7 +221,7 @@ muton[node_b]> room.count = 20;
 
 ---
 
-## 基本機能セット（v0.1.2）
+## 基本機能セット（v0.1.3）
 
 | カテゴリ | 内容 |
 | :--- | :--- |

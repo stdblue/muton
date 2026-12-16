@@ -3,6 +3,43 @@
 > [!WARNING]
 > **ver. 0.x 系は破壊的な変更を含みます。** 安定版（v1.0.0）到達までは仕様・API が変更される可能性があるため、常に最新バージョンをご利用ください。
 
+## v0.1.3 — 言語コア仕様刷新（`bail`・非 `null`・固定長引数・`switch` 拡張・`loop` 意味論・`contract` 拡張）
+
+### 破壊的変更（Breaking Changes）
+- **コア `null` の完全廃止と変数初期化の必須化（ADR-011 / #16）**:
+  - 言語コアから `null` リテラル・`null` 型を完全に削除し、プリミティブ型を 5 種類（`integer`, `float`, `string`, `bool`, `array`）に純化。`null` は通常識別子として利用可能。
+  - 未初期化変数宣言（`var x;` / `var x: T;`）を廃止し、すべての変数宣言で `= <初期値>` を必須化。
+  - 値を返さない `func` の内部結果を `Void` として分離し、変数初期化・代入へ使用した場合は `type.mismatch` で Fail-Fast 化。
+  - `stdin:read_line` の EOF 戻り値を `null` から空文字列 `""`（定数 `muton.str.EOF`）へ変更。
+  - 外部 JSON の `null` 値はコア `null` ではなく `muton.json.NULL` へ隔離（厳格 `:string` 制約では Fail-Fast、`muton.json:or_else(fallback)` / `muton.json:is_null` で境界変換）。
+- **`muton.time` の固定長引数統一（ADR-012 / #17）**:
+  - `iso(ts)`, `date(ts)`, `year(ts)`〜`weekday_name(ts)` のタイムスタンプ引数を必須 1 引数に統一（現在時刻の整形は `muton.time:now >> muton.time:iso` でパイプライン連結）。
+  - `make` を `make_date(y, m, d)`（3 引数）と `make(y, m, d, h, mi, s)`（6 引数）へ分離し、引数過不足は Fail-Fast 化。
+- **式中副作用演算子（`++` / `--`）・単項 `~` の廃止（ADR-013 / #18）**:
+  - 前置・後置の `++` / `--` および単項 `~` を字句レベルで廃止（`+= 1` / `-= 1` および `muton.math:bit_not` へ統一）。
+- **`loop` 内の `define` / `condition` 配置制限と Block IR 一本化（ADR-014 / #19）**:
+  - `define` は `loop` ブロック先頭限定（`public` / `protected` / `private` 禁止）、`condition` は `loop` 直下限定へ厳格化。
+  - Block IR から `before_loop_condition` / `after_loop_condition` を廃止し、`init` / `body` / `finish` の 3 ブロックへ一本化。
+- **未使用型キーワード `accessor` の廃止（ADR-016 / #20）**:
+  - `type_keyword` から `accessor` を削除し、通常の識別子として利用可能化。
+
+### 言語・評価系の改善・拡張
+- **緊急脱出構文 `bail` と構造化 `err` モデル（ADR-010 / #14）**:
+  - 4 形式の終端文 `bail;` / `bail "msg";` / `bail code;` / `bail code, "msg";` を導入（`func` 境界を越えて最も内側の `try` / `retry` / `>> recover` までロールバック伝播）。
+  - `recover (err)` を解除不可の読み取り専用バウンダリーへ構造化（`err.code`, `err.user_code`, `err.message`, `err.retryable`, `err.attempts`, `err.boundary`, `err.hint`）。
+  - `retry(N)` で `bail` や型・算術・契約エラー等の非一時障害（`err.retryable == false`）が発生した場合は 1 回で打ち切り・ロールバックして `recover` へ直行。
+- **ストリーム終端の拡充（ADR-011 / #16）**:
+  - `stdin:is_eof`（`ReadableStream` 契約へ `func is_eof;` を追加）、`stdin:lines`（`foreach (var line in stdin:lines)` 対応）、`muton.str.EOF` を追加。
+- **ビット論理演算と `switch` 文の拡張（ADR-013 / #18）**:
+  - `muton.math` に `bit_not`, `bit_and`, `bit_or`, `bit_xor` を追加。
+  - `switch` の `case` ラベルで `const` 定数パス（`qualified_ident`）およびカンマ区切り複数指定に対応し、可変 `var`・型不一致・重複ラベルを事前 Fail-Fast 検証。
+- **ループ脱糖・セーフポイント整備（ADR-014 / #19）**:
+  - `for` の `continue` 時に更新式（`step`）を自動実行、`do-while` 内の直接 `continue` にコンパイル時警告を出力、ループヘッダへ協調的セーフポイント（`yield`）を単一配置。
+- **契約（`contract`）システム拡張（ADR-016 / #20）**:
+  - オブジェクト宣言への直接契約付与（`obj : ContractA, ContractB { ... }`）と構築完了時の即時検証（L1・L5 限定）、実行中の必須フィールド `:delete` 禁止・型違反保護（`err.code = "contract.violation"`）を実装。
+  - `contract` 内の `const` / `var` 可変性厳格一致、`func` の引数型・戻り値型制約（`func_decl` の戻り値型注釈・実行時検証含む）、およびジェネリクス制約（L1〜L5）との探索範囲分離を実装。
+- **設計ドキュメント**: ADR-010〜ADR-016（`docs/design-decisions.md`）および v0.2 ベースライン EBNF（`docs/grammar.ebnf`）を整備。
+
 ## v0.1.2 — 構文・演算子優先順位・型変換メッセージ（`:type`）の刷新と厳格化
 
 ### 破壊的変更（Breaking Changes）
