@@ -1,5 +1,5 @@
 // 目的: ブロック内の for が外側変数を読み書きできること
-// 状態: FAIL (v0.1.3: undefined variable 'c')
+// 状態: PASS (4cfa6b1 で解消。v0.1.3: v0.1.3: undefined variable 'c')
 var c = 0;
 { for (var i = 0; i < 3; i += 1) { c += 1; } }
 stdout << c << endl;

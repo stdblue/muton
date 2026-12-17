@@ -18,6 +18,8 @@ pub mod serializer;
 pub mod stdio;
 pub mod value;
 pub mod wasm_plugin;
+#[cfg(test)]
+mod name_resolution_tests;
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};

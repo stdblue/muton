@@ -2,15 +2,21 @@
 
 障害対応の作業リストです。各障害に、再現できるスクリプトを対応付けています。
 
-- 確認対象: master `b1d66e5`（2026-12-17、#24 の RAW/WAW/WAR 依存構築を含む）。初回確認は `b285de9`（v0.1.3 と同じコード）。
+- 確認対象: master `63eabe4`（2026-12-17、#29 ファイル指定 :serialize / :restore の muton.fs 依存追跡を含む）。過去の確認: `b285de9`（v0.1.3 と同じコード）、`b1d66e5`、`4cfa6b1`、`d6e2644`。
 - 確認環境: Linux x86_64、4 コア、`cargo build --release -p muton-cli`
 - 「再現」欄の回数は、同じスクリプトを続けて実行したときの結果の内訳です。非決定的な障害は `tests/run.sh -n 20` で確認してください。
 - ★ は今回新しく追加した再現スクリプトです。
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 
-全体: `tests/` 111 件中 83 PASS / 28 FAIL（`b285de9` では 77 / 34）。28 件はすべて下表の未解消の障害に対応。
+全体: `tests/` 111 件中 92 PASS / 19 FAIL（`b285de9` 77 / 34、`b1d66e5` 83 / 28、`4cfa6b1` 90 / 21、`d6e2644` 91 / 20）。19 件はすべて下表の未解消の障害に対応。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。仕様書の記述は未修正）。下表の解消行は 100 回実行して全回一致を確認した結果です。
+
+`4cfa6b1` で解消: #3。再現スクリプト 8 本を各 50 回実行して全回一致。
+
+`d6e2644` で解消: #4。再現スクリプトを 50 回実行して全回一致。ただし `performance/fib25` が 0.30 秒 → 0.40 秒（約 1.3 倍）に遅くなった（`.limit` 1.0 秒以内なので PASS）。
+
+`63eabe4` で解消: #7。再現スクリプトを 50 回実行して全回一致（古いファイルが残っている状態でも 20 回中 20 回一致）。
 
 ## A. データ消失・非決定（並列の正しさ）
 
@@ -18,11 +24,11 @@
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 1 | func 経由の副作用がロック外で更新され、加算が消える | `tests/concept/seq_equiv_func_effect.mtn`<br>`examples/llm/pending/func_effect_in_blocks.mtn` | 20<br>5 | 100 回中 100 回 20<br>100 回中 100 回 5 | 解消（b1d66e5） |
 | 2 | WAR（読んでから書く）の順序が非決定 | `tests/concept/seq_equiv_war.mtn`<br>`examples/llm/pending/read_then_write_order.mtn` | 10 | 100 回中 100 回 10（両方） | 解消（b1d66e5） |
-| 3 | ブロック内 for/foreach・入れ子 var が外側変数を収集しない。単純名は `undefined variable`、修飾パスは書き込みが黙って消える | 単純名: `tests/functional/concurrency/block_for_outer_var.mtn`、`block_foreach_outer_var.mtn`、`nested_var_init_reads_outer.mtn`、`tests/concept/seq_equiv_mixed_blocks.mtn`、`examples/llm/pending/loop_in_block.mtn`<br>修飾パス: `tests/functional/concurrency/independent_boundary_loops.mtn`、`same_boundary_loops.mtn`、`tests/load/many_boundaries_200.mtn` | 外側変数に反映 | 単純名: 毎回 `undefined variable`<br>修飾パス: 毎回 0 | する |
-| 4 | func 本体の自由変数が [in] に入らない | `tests/functional/concurrency/func_free_var.mtn` | 外側変数を読める | 毎回 `undefined variable 'c'` | する |
+| 3 | ブロック内 for/foreach・入れ子 var が外側変数を収集しない。単純名は `undefined variable`、修飾パスは書き込みが黙って消える | 単純名: `tests/functional/concurrency/block_for_outer_var.mtn`、`block_foreach_outer_var.mtn`、`nested_var_init_reads_outer.mtn`、`tests/concept/seq_equiv_mixed_blocks.mtn`、`examples/llm/pending/loop_in_block.mtn`<br>修飾パス: `tests/functional/concurrency/independent_boundary_loops.mtn`、`same_boundary_loops.mtn`、`tests/load/many_boundaries_200.mtn` | 外側変数に反映 | 8 本とも 50 回中 50 回正しい値 | 解消（4cfa6b1） |
+| 4 | func 本体の自由変数が [in] に入らない | `tests/functional/concurrency/func_free_var.mtn` | 外側変数を読める | 50 回中 50 回 `6` | 解消（d6e2644） |
 | 5 | for/while 内の `:push` が消える | `tests/concept/seq_equiv_message_mutation.mtn`（1000 回）<br>`tests/functional/basic/array_push_in_loop.mtn`（2 万回）<br>`examples/llm/pending/push_in_for_loop.mtn`（4 回） | 1000 / 20000 / 4 | 100 回中 100 回正しい値（3 本とも） | 解消（b1d66e5） |
 | 6 | `freeze` 後も書き込みが通る | `tests/concept/freeze_blocks_write.mtn`<br>`examples/llm/pending/freeze.mtn` | `rejected` / `1 true` | 100 回中 100 回正しい結果（両方） | 解消（b1d66e5） |
-| 7 | serialize→restore の順序が不定（restore が書き出しより先に走る） | `tests/redundancy/serialize_file_roundtrip.mtn` | `5a` | 毎回 `restore argument is neither a recognized serialized payload ...` | する |
+| 7 | serialize→restore の順序が不定（restore が書き出しより先に走る） | `tests/redundancy/serialize_file_roundtrip.mtn` | `5a` | 50 回中 50 回 `5a` | 解消（63eabe4） |
 
 ## B. トランザクション / エラー処理
 
@@ -40,7 +46,7 @@
 | 12 | 深い再帰で stack overflow、プロセスが abort | `tests/functional/basic/recursion_depth_1000.mtn`<br>`tests/redundancy/recursion_overflow_catchable.mtn`<br>`tests/load/deep_recursion_10000.mtn` | 完走 / recover で捕捉 | 毎回 exit 134（`has overflowed its stack`） | する |
 | 13 | stdout がブロック終了まで出ず、bail 前の出力が消える | `tests/redundancy/stdout_before_bail.mtn`<br>`examples/llm/pending/stdout_before_bail.mtn` | `a` が出る | 毎回出力なし | する |
 | 14 | 整数オーバーフローが黙ってラップ | `tests/functional/basic/int_overflow_fail_fast.mtn` | `overflow` | 毎回 `-9223372036854775808` | する |
-| 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 毎回 `exceeded maximum iteration limit (1000000)`<br>同上<br>#3 が先に出て `undefined variable 's'` | する（3 本目は #3 を直すと #15 の検証になる） |
+| 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 毎回 `exceeded maximum iteration limit (1000000)`<br>同上<br>毎回 `nested for loop exceeded iteration limit` | する（#3 解消で 3 本目も #15 を直接検出するようになった） |
 
 ## D. 言語機能の未実装
 
@@ -65,6 +71,21 @@
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 22 | 未定義関数のエラーに AST の Debug 表現が出る | `tests/concept/failfast_undefined_function_message.mtn` | `nosuch` と行番号を含み `Expr {` を含まない | `undefined function 'Expr { kind: Ident("nosuch"), span: ...` | する |
+
+## 仕様適合チェックで見つかった障害（2026-12-17、`63eabe4`）
+
+`tests/run.sh` は 1 ファイル単位のため、複数スクリプトを同じエンジンで続けて実行する再現は Rust（`Engine::run_source` を 2 回呼ぶ）で行った。
+
+| # | 障害 | 再現手順 | 期待（ADR-015「1 ファイル＝1 バウンダリー」、仕様 5.4 内→外解決） | `63eabe4` での結果 | 再現 |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 23 | ファイル内で宣言したバウンダリーがファイルバウンダリーの下ではなくルートに置かれる | script_1: `var bonus = 1;` `bank { var balance = 0; func deposit(n) { balance += n + bonus; } }` | `script_1.bank.balance` | `bank.balance`（ルート）。script_2 で同名 `bank` を定義しても同じ `bank` に入る | する |
+| 24 | func の自由変数が定義元ファイルではなく呼び出し側スクリプトで解決される | 上の script_1 の後に script_2: `var bonus = 1000;` を実行し、(1) `handle_remote_call("bank", "deposit", [1])`、(2) script_2 内で `bank:deposit(1);`、(3) `bonus` の無い script_3 から `bank:deposit(1);` | 3 通りとも `script_1.bonus` を読み balance = 2 | (1) 1001、(2) 1001、(3) `undefined variable 'bonus'` | する。うぇね決定（2026-12-17）: 定義したファイルで静的に解決する |
+
+#23 の補足（うぇね決定 2026-12-17）: 複数ファイルで 1 つのメモリ空間を使うときは各ファイルで同じ `//! muton:boundary` を指定する。その中で名前が衝突したら、後から読み込んだスクリプトの読み込み時にエラーとする。`63eabe4` の現状: `//! muton:boundary my.app` の 2 本目で `var bonus = 1000;` を宣言すると、エラーにならず `my.app.bonus` が 1000 に上書きされる。同じ 2 本目で `bank { var balance = 9; }` も定義したが、エラーにならず、ルートの `bank.balance` は 0 のまま。
+
+#23 #24 の保証テスト: `crates/mutonse/src/name_resolution_tests.rs`（20 件）。仕様どおりに動く 9 件は通常の `cargo test` で実行し、未対応の 11 件は `#[ignore = "KNOWN_ISSUES #23/#24 ..."]` を付けている。全件の確認は `cargo test -p mutonse name_resolution -- --include-ignored`。直したら該当テストの `#[ignore]` を外す。
+
+#23 #24 の名前解決規則（うぇね決定 2026-12-17）: 短い名前は「現在のバウンダリー → ファイルバウンダリー → ローカルバウンダリー（兄弟のファイルバウンダリーを含む）」の順に探す。func の自由変数は定義した位置から辿る。複数のファイルが同名のバウンダリー（例: `bank`）を定義すること自体は許可。短い名前の参照が一意に決まらないときは、呼び出し時にエラーとし、完全修飾名（`mutonse.local.script_1.bank`）での指定を求める。
 
 ## 再確認の手順
 
