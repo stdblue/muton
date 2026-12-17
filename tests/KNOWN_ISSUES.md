@@ -81,6 +81,8 @@
 | 23 | ファイル内で宣言したバウンダリーがファイルバウンダリーの下ではなくルートに置かれる | script_1: `var bonus = 1;` `bank { var balance = 0; func deposit(n) { balance += n + bonus; } }` | `script_1.bank.balance` | `bank.balance`（ルート）。script_2 で同名 `bank` を定義しても同じ `bank` に入る | する |
 | 24 | func の自由変数が定義元ファイルではなく呼び出し側スクリプトで解決される | 上の script_1 の後に script_2: `var bonus = 1000;` を実行し、(1) `handle_remote_call("bank", "deposit", [1])`、(2) script_2 内で `bank:deposit(1);`、(3) `bonus` の無い script_3 から `bank:deposit(1);` | 3 通りとも `script_1.bonus` を読み balance = 2 | (1) 1001、(2) 1001、(3) `undefined variable 'bonus'` | する。うぇね決定（2026-12-17）: 定義したファイルで静的に解決する |
 
+#23 の補足（うぇね決定 2026-12-17）: 複数ファイルで 1 つのメモリ空間を使うときは各ファイルで同じ `//! muton:boundary` を指定する。その中で名前が衝突したら、後から読み込んだスクリプトの読み込み時にエラーとする。`63eabe4` の現状: `//! muton:boundary my.app` の 2 本目で `var bonus = 1000;` を宣言すると、エラーにならず `my.app.bonus` が 1000 に上書きされる。同じ 2 本目で `bank { var balance = 9; }` も定義したが、エラーにならず、ルートの `bank.balance` は 0 のまま。
+
 #23 #24 の名前解決規則（うぇね決定 2026-12-17）: 短い名前は「現在のバウンダリー → ファイルバウンダリー → ローカルバウンダリー（兄弟のファイルバウンダリーを含む）」の順に探す。func の自由変数は定義した位置から辿る。複数のファイルが同名のバウンダリー（例: `bank`）を定義すること自体は許可。短い名前の参照が一意に決まらないときは、呼び出し時にエラーとし、完全修飾名（`mutonse.local.script_1.bank`）での指定を求める。
 
 ## 再確認の手順
