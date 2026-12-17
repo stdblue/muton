@@ -1,0 +1,7 @@
+// 目的: toplevel_vars_parallel.mtn の比較基準。別バウンダリーを書く 2 ブロックは並列に走る
+// 状態: PASS (v0.1.3: 0.077s)
+a { var v = 0; }
+b { var v = 0; }
+{ var x = 0; for (var i = 0; i < 90000; i += 1) { x += i % 7; x += 1; } a.v = x; }
+{ var y = 0; for (var i = 0; i < 90000; i += 1) { y += i % 7; y += 1; } b.v = y; }
+stdout << a.v + b.v << endl;
