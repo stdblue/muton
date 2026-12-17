@@ -1,5 +1,5 @@
 // 目的: 凍結したオブジェクトへの書き込みが拒否されること
-// 状態: FAIL (v0.1.3: 書き込みが通り 2true)
+// 状態: PASS (b1d66e5 で解消。v0.1.3: v0.1.3: 書き込みが通り 2true)
 o { var n = 1; }
 o:freeze;
 try { o.n = 2; } recover (e) { stdout << "rejected" << endl; }

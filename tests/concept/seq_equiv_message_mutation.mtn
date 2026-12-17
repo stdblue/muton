@@ -1,5 +1,5 @@
 // 目的: ループ内の :push（メッセージ経由の変更）が反映されること
-// 状態: FAIL (v0.1.3: 0)
+// 状態: PASS (b1d66e5 で解消。v0.1.3: v0.1.3: 0)
 var a = [];
 for (var i = 0; i < 1000; i += 1) { a:push(i); }
 stdout << a:len << endl;
