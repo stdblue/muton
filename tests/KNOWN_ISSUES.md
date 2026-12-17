@@ -2,24 +2,26 @@
 
 障害対応の作業リストです。各障害に、再現できるスクリプトを対応付けています。
 
-- 確認対象: master `b285de9`（2026-12-17）。`crates/` は v0.1.3（`2da5678`）から変更なし。`develop/v0.2.0` ブランチは master の祖先（v0.1.1）で、新しい修正は含みません。
+- 確認対象: master `b1d66e5`（2026-12-17、#24 の RAW/WAW/WAR 依存構築を含む）。初回確認は `b285de9`（v0.1.3 と同じコード）。
 - 確認環境: Linux x86_64、4 コア、`cargo build --release -p muton-cli`
 - 「再現」欄の回数は、同じスクリプトを続けて実行したときの結果の内訳です。非決定的な障害は `tests/run.sh -n 20` で確認してください。
 - ★ は今回新しく追加した再現スクリプトです。
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 
-全体: `tests/` 111 件中 77 PASS / 34 FAIL（34 件はすべて下表のどれかに対応）。
+全体: `tests/` 111 件中 83 PASS / 28 FAIL（`b285de9` では 77 / 34）。28 件はすべて下表の未解消の障害に対応。
+
+`b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。仕様書の記述は未修正）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
 ## A. データ消失・非決定（並列の正しさ）
 
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 1 | func 経由の副作用がロック外で更新され、加算が消える | `tests/concept/seq_equiv_func_effect.mtn`<br>`examples/llm/pending/func_effect_in_blocks.mtn` | 20<br>5 | 13〜18 に分散（20 回中 20 回不一致）<br>1〜4 に分散（20 回中 20 回不一致） | する |
-| 2 | WAR（読んでから書く）の順序が非決定 | `tests/concept/seq_equiv_war.mtn`<br>`examples/llm/pending/read_then_write_order.mtn` | 10 | 10 が 11 回、20 が 9 回<br>10 が 16 回、20 が 4 回 | する（非決定） |
+| 1 | func 経由の副作用がロック外で更新され、加算が消える | `tests/concept/seq_equiv_func_effect.mtn`<br>`examples/llm/pending/func_effect_in_blocks.mtn` | 20<br>5 | 100 回中 100 回 20<br>100 回中 100 回 5 | 解消（b1d66e5） |
+| 2 | WAR（読んでから書く）の順序が非決定 | `tests/concept/seq_equiv_war.mtn`<br>`examples/llm/pending/read_then_write_order.mtn` | 10 | 100 回中 100 回 10（両方） | 解消（b1d66e5） |
 | 3 | ブロック内 for/foreach・入れ子 var が外側変数を収集しない。単純名は `undefined variable`、修飾パスは書き込みが黙って消える | 単純名: `tests/functional/concurrency/block_for_outer_var.mtn`、`block_foreach_outer_var.mtn`、`nested_var_init_reads_outer.mtn`、`tests/concept/seq_equiv_mixed_blocks.mtn`、`examples/llm/pending/loop_in_block.mtn`<br>修飾パス: `tests/functional/concurrency/independent_boundary_loops.mtn`、`same_boundary_loops.mtn`、`tests/load/many_boundaries_200.mtn` | 外側変数に反映 | 単純名: 毎回 `undefined variable`<br>修飾パス: 毎回 0 | する |
 | 4 | func 本体の自由変数が [in] に入らない | `tests/functional/concurrency/func_free_var.mtn` | 外側変数を読める | 毎回 `undefined variable 'c'` | する |
-| 5 | for/while 内の `:push` が消える | `tests/concept/seq_equiv_message_mutation.mtn`（1000 回）<br>`tests/functional/basic/array_push_in_loop.mtn`（2 万回）<br>`examples/llm/pending/push_in_for_loop.mtn`（4 回） | 1000 / 20000 / 4 | 20 回中 20 回 0<br>毎回 0<br>0 が 18 回、4 が 2 回 | する（回数が多いと常に 0） |
-| 6 | `freeze` 後も書き込みが通る | `tests/concept/freeze_blocks_write.mtn`<br>`examples/llm/pending/freeze.mtn` | `rejected` / `1 true` | 20 回中: `2 false` 11 回、`2 true` 4 回、正しい結果 5 回<br>20 回中: `2 false` 4 回、`2 true` 7 回、正しい結果 9 回 | する（非決定）。`is_frozen` が false になる場合もある |
+| 5 | for/while 内の `:push` が消える | `tests/concept/seq_equiv_message_mutation.mtn`（1000 回）<br>`tests/functional/basic/array_push_in_loop.mtn`（2 万回）<br>`examples/llm/pending/push_in_for_loop.mtn`（4 回） | 1000 / 20000 / 4 | 100 回中 100 回正しい値（3 本とも） | 解消（b1d66e5） |
+| 6 | `freeze` 後も書き込みが通る | `tests/concept/freeze_blocks_write.mtn`<br>`examples/llm/pending/freeze.mtn` | `rejected` / `1 true` | 100 回中 100 回正しい結果（両方） | 解消（b1d66e5） |
 | 7 | serialize→restore の順序が不定（restore が書き出しより先に走る） | `tests/redundancy/serialize_file_roundtrip.mtn` | `5a` | 毎回 `restore argument is neither a recognized serialized payload ...` | する |
 
 ## B. トランザクション / エラー処理
@@ -56,7 +58,7 @@
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 19 | トップレベル変数が一つの境界に乗り、別々の変数を書くブロックでも逐次になる | ★`tests/performance/toplevel_vars_parallel.mtn`（比較基準 ★`boundary_vars_parallel.mtn`） | 基準と同程度の時間 | 0.145 秒。基準（別バウンダリー）は 0.077 秒、1 ブロックだけなら 0.074 秒で、ちょうど 2 倍 | する（出力は正しいので時間を比べて判定） |
 | 20 | 2,000 ブロックで遅い（全量クローン、1 ブロック 1 OS スレッド、単一 Mutex） | `tests/load/many_blocks_2000.mtn` | 5 秒以内 | 30.2 秒 | する |
-| 21 | 「warding された変数に触れるブロックは逐次実行」の規則が未実装。`docs/mutonse.md` 4.1 は逆の記述（Read はロックしない） | ★`tests/concept/seq_equiv_raw.mtn`（書き→読み）<br>#1、#2 のスクリプトも同じ規則の違反 | `23` | `23` が 15 回、`33` が 15 回 | する（非決定）。仕様書の修正も必要 |
+| 21 | 「warding された変数に触れるブロックは逐次実行」の規則が未実装。`docs/mutonse.md` 4.1 は逆の記述（Read はロックしない） | `tests/concept/seq_equiv_raw.mtn`（書き→読み）<br>#1、#2 のスクリプトも同じ規則の違反 | `23` | 100 回中 100 回 `23` | 解消（b1d66e5）。`docs/mutonse.md` 4.1 は未修正 |
 
 ## 一覧に無かった障害
 

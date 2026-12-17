@@ -7,8 +7,8 @@
 
 | ディレクトリ | 分類 | 検証内容 | v0.1.3 |
 | :--- | :--- | :--- | :--- |
-| `concept/` | コンセプト保証 | 自動並列でもスクリプト順の逐次実行と同じ結果になること、リファレンス不在（値コピー）、try/retry の完全ロールバック、Fail-Fast、const・freeze・contract による保護 | 10 PASS / 8 FAIL |
-| `functional/basic/` | 機能試験：基本演算、ループ、呼出 | 演算と型変換、各ループ形式、switch、func・メッセージ・再帰、配列、serialize | 9 PASS / 7 FAIL |
+| `concept/` | コンセプト保証 | 自動並列でもスクリプト順の逐次実行と同じ結果になること、リファレンス不在（値コピー）、try/retry の完全ロールバック、Fail-Fast、const・freeze・contract による保護 | 15 PASS / 3 FAIL |
+| `functional/basic/` | 機能試験：基本演算、ループ、呼出 | 演算と型変換、各ループ形式、switch、func・メッセージ・再帰、配列、serialize | 10 PASS / 6 FAIL |
 | `functional/concurrency/` | 機能試験：スレッド管理、同時並行性 | ブロックの `[in]`/`[out]` 収集、warding/unwarded/strict、並列ブロック間の更新反映 | 5 PASS / 6 FAIL |
 | `functional/io_stdlib/` | 機能試験：外部I/O、標準ライブラリ | stdin・stderr・fs・str・math・time・env・json・collection・Streamable | 17 PASS |
 | `functional/error_handling/` | 機能試験：エラー処理、回復 | err の各フィールド、bail の 4 形式、関数境界を越える伝播、パイプライン recover | 9 PASS / 3 FAIL |
@@ -21,7 +21,7 @@
 | `security/` | セキュリティ試験 | トークン認証、公開レベル、リモート権限、プラグイン隔離 | 未着手（専用ランナーが必要） |
 | `distributed/` | 分散・相互接続試験 | エンジン間接続、public shared 同期、HLC・ETag、gRPC プラグイン | 未着手（専用ランナーが必要） |
 
-FAIL はすべて既知の不具合です（[v0.2.0 移行前レビュー](https://claude.ai/artifact/FMASyqQNNjhdxFAXdJ6b4C)）。障害ごとの再現スクリプトと master での再現結果は [KNOWN_ISSUES.md](KNOWN_ISSUES.md) にまとめています（111 件中 77 PASS / 34 FAIL）。
+FAIL はすべて既知の不具合です（[v0.2.0 移行前レビュー](https://claude.ai/artifact/FMASyqQNNjhdxFAXdJ6b4C)）。障害ごとの再現スクリプトと master での再現結果は [KNOWN_ISSUES.md](KNOWN_ISSUES.md) にまとめています（master b1d66e5 で 111 件中 83 PASS / 28 FAIL）。
 
 未着手の分類は、各フォルダーの README.md に対象を記載しています。冗長性試験のうちメッシュの死活監視・フェイルオーバー・分断回復（v0.8.0）は、`distributed/` 用ランナーで扱います。
 
