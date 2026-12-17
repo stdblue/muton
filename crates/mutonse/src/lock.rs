@@ -49,7 +49,9 @@ impl LockManager {
                 }
             }
             match t.mode {
-                LockMode::Write => requested.push(AcquiredKind::ExclusiveWrite(t.target_path.clone())),
+                LockMode::Write => {
+                    requested.push(AcquiredKind::ExclusiveWrite(t.target_path.clone()))
+                }
                 LockMode::Strict => requested.push(AcquiredKind::Strict(t.target_path.clone())),
             }
         }

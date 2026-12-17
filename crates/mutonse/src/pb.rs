@@ -325,8 +325,7 @@ pub mod mutonse_mesh_client {
                 tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
             })?;
             let codec = tonic::codec::ProstCodec::default();
-            let path =
-                http::uri::PathAndQuery::from_static("/mutonse.v1.MutonseMesh/CallMessage");
+            let path = http::uri::PathAndQuery::from_static("/mutonse.v1.MutonseMesh/CallMessage");
             self.inner.unary(request.into_request(), path, codec).await
         }
 
@@ -363,8 +362,7 @@ pub mod mutonse_mesh_client {
                 tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
             })?;
             let codec = tonic::codec::ProstCodec::default();
-            let path =
-                http::uri::PathAndQuery::from_static("/mutonse.v1.MutonseMesh/ExecSnippet");
+            let path = http::uri::PathAndQuery::from_static("/mutonse.v1.MutonseMesh/ExecSnippet");
             self.inner.unary(request.into_request(), path, codec).await
         }
 
@@ -376,8 +374,7 @@ pub mod mutonse_mesh_client {
                 tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
             })?;
             let codec = tonic::codec::ProstCodec::default();
-            let path =
-                http::uri::PathAndQuery::from_static("/mutonse.v1.MutonseMesh/ExecCommand");
+            let path = http::uri::PathAndQuery::from_static("/mutonse.v1.MutonseMesh/ExecCommand");
             self.inner.unary(request.into_request(), path, codec).await
         }
     }
@@ -404,9 +401,8 @@ pub mod mutonse_mesh_server {
             request: tonic::Request<super::PutObjectRequest>,
         ) -> Result<tonic::Response<super::PutObjectResponse>, tonic::Status>;
 
-        type JoinMeshStream: tonic::codegen::tokio_stream::Stream<
-                Item = Result<super::MeshEvent, tonic::Status>,
-            > + Send
+        type JoinMeshStream: tonic::codegen::tokio_stream::Stream<Item = Result<super::MeshEvent, tonic::Status>>
+            + Send
             + 'static;
 
         async fn join_mesh(
@@ -483,9 +479,7 @@ pub mod mutonse_mesh_server {
             match req.uri().path() {
                 "/mutonse.v1.MutonseMesh/Handshake" => {
                     struct HandshakeSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::HandshakeRequest>
-                        for HandshakeSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::HandshakeRequest> for HandshakeSvc<T> {
                         type Response = super::HandshakeResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -505,9 +499,7 @@ pub mod mutonse_mesh_server {
                 }
                 "/mutonse.v1.MutonseMesh/GetPublicObjects" => {
                     struct GetPublicSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::GetPublicRequest>
-                        for GetPublicSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::GetPublicRequest> for GetPublicSvc<T> {
                         type Response = super::ObjectSnapshot;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -527,9 +519,7 @@ pub mod mutonse_mesh_server {
                 }
                 "/mutonse.v1.MutonseMesh/PutObject" => {
                     struct PutObjectSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::PutObjectRequest>
-                        for PutObjectSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::PutObjectRequest> for PutObjectSvc<T> {
                         type Response = super::PutObjectResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -574,9 +564,7 @@ pub mod mutonse_mesh_server {
                 }
                 "/mutonse.v1.MutonseMesh/CallMessage" => {
                     struct CallMessageSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::CallMessageRequest>
-                        for CallMessageSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::CallMessageRequest> for CallMessageSvc<T> {
                         type Response = super::CallMessageResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -596,9 +584,7 @@ pub mod mutonse_mesh_server {
                 }
                 "/mutonse.v1.MutonseMesh/AnnounceService" => {
                     struct AnnounceSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::ServiceEntry>
-                        for AnnounceSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::ServiceEntry> for AnnounceSvc<T> {
                         type Response = super::PutObjectResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -618,9 +604,7 @@ pub mod mutonse_mesh_server {
                 }
                 "/mutonse.v1.MutonseMesh/LeavePeer" => {
                     struct LeavePeerSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::LeavePeerRequest>
-                        for LeavePeerSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::LeavePeerRequest> for LeavePeerSvc<T> {
                         type Response = super::PutObjectResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -640,9 +624,7 @@ pub mod mutonse_mesh_server {
                 }
                 "/mutonse.v1.MutonseMesh/ExecSnippet" => {
                     struct ExecSnippetSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::ExecSnippetRequest>
-                        for ExecSnippetSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::ExecSnippetRequest> for ExecSnippetSvc<T> {
                         type Response = super::ExecSnippetResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -662,9 +644,7 @@ pub mod mutonse_mesh_server {
                 }
                 "/mutonse.v1.MutonseMesh/ExecCommand" => {
                     struct ExecCommandSvc<T: MutonseMesh>(Arc<T>);
-                    impl<T: MutonseMesh> tonic::server::UnaryService<super::ExecCommandRequest>
-                        for ExecCommandSvc<T>
-                    {
+                    impl<T: MutonseMesh> tonic::server::UnaryService<super::ExecCommandRequest> for ExecCommandSvc<T> {
                         type Response = super::ExecCommandResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(
@@ -735,7 +715,8 @@ pub mod muton_plugin_client {
         pub async fn call_message(
             &mut self,
             request: impl tonic::IntoRequest<super::CallMessageRequest>,
-        ) -> std::result::Result<tonic::Response<super::CallMessageResponse>, tonic::Status> {
+        ) -> std::result::Result<tonic::Response<super::CallMessageResponse>, tonic::Status>
+        {
             self.inner.ready().await.map_err(|e| {
                 tonic::Status::new(
                     tonic::Code::Unknown,
@@ -743,8 +724,7 @@ pub mod muton_plugin_client {
                 )
             })?;
             let codec = tonic::codec::ProstCodec::default();
-            let path =
-                http::uri::PathAndQuery::from_static("/mutonse.v1.MutonPlugin/CallMessage");
+            let path = http::uri::PathAndQuery::from_static("/mutonse.v1.MutonPlugin/CallMessage");
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("mutonse.v1.MutonPlugin", "CallMessage"));
@@ -810,9 +790,7 @@ pub mod muton_plugin_server {
             match req.uri().path() {
                 "/mutonse.v1.MutonPlugin/CallMessage" => {
                     struct CallSvc<T: MutonPlugin>(Arc<T>);
-                    impl<T: MutonPlugin> tonic::server::UnaryService<super::CallMessageRequest>
-                        for CallSvc<T>
-                    {
+                    impl<T: MutonPlugin> tonic::server::UnaryService<super::CallMessageRequest> for CallSvc<T> {
                         type Response = super::CallMessageResponse;
                         type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
                         fn call(

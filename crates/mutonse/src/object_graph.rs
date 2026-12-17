@@ -246,7 +246,12 @@ impl ObjectGraph {
             }
             let mut frozen = self.current_node().frozen_paths.clone();
             frozen.retain(|p| p != prefix && !p.starts_with(&prefix_dot));
-            self.attach_full(format!("peer_leave:{prefix}"), BTreeMap::new(), deletes, frozen);
+            self.attach_full(
+                format!("peer_leave:{prefix}"),
+                BTreeMap::new(),
+                deletes,
+                frozen,
+            );
         }
         count
     }

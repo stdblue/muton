@@ -3,7 +3,7 @@ use std::fmt;
 
 use muton_lang::ast::*;
 use muton_lang::ir::{IrBlock, IrProgram};
-use muton_lang::uml::{generate_uml, UmlFormat, UmlKind};
+use muton_lang::uml::{UmlFormat, UmlKind, generate_uml};
 
 use crate::native::NativeRegistry;
 use crate::stdio::StdioContext;
@@ -95,15 +95,16 @@ impl FuncRegistry {
 
     pub fn has_any_global(&self, name: &str) -> bool {
         self.script_funcs.contains_key(name)
-            || self
-                .imported_funcs
-                .get(name)
-                .is_some_and(|m| !m.is_empty())
+            || self.imported_funcs.get(name).is_some_and(|m| !m.is_empty())
     }
 
     /// Resolve an unqualified standalone `func` following L3 (Script) > L4 (Imported).
     /// Fails fast with `AmbiguousMessage` if multiple sibling imported modules define `name`.
-    pub fn resolve_global(&self, name: &str, target_hint: &str) -> Result<Option<FuncDecl>, String> {
+    pub fn resolve_global(
+        &self,
+        name: &str,
+        target_hint: &str,
+    ) -> Result<Option<FuncDecl>, String> {
         if let Some(f) = self.script_funcs.get(name) {
             return Ok(Some(f.clone()));
         }
@@ -403,7 +404,10 @@ pub fn execute_block(
         for stmt in &block.body {
             match ctx.exec_stmt(stmt)? {
                 ControlFlow::Normal => {}
-                ControlFlow::Break | ControlFlow::Continue | ControlFlow::Eof | ControlFlow::Return(_) => break,
+                ControlFlow::Break
+                | ControlFlow::Continue
+                | ControlFlow::Eof
+                | ControlFlow::Return(_) => break,
             }
         }
     }
@@ -717,10 +721,7 @@ impl<'f> ExecContext<'f> {
                         if seen_labels.iter().any(|prev| prev == &case_val) {
                             return Err(RuntimeError::with_code(
                                 "type.mismatch",
-                                format!(
-                                    "duplicate switch case label {:?} (ADR-013)",
-                                    case_val
-                                ),
+                                format!("duplicate switch case label {:?} (ADR-013)", case_val),
                             ));
                         }
                         if matched_case_idx.is_none() && target == case_val {
@@ -760,42 +761,37 @@ impl<'f> ExecContext<'f> {
                 };
                 Ok(ControlFlow::Return(v))
             }
-            Stmt::Bail { args, .. } => {
-                match args.len() {
-                    0 => Err(RuntimeError::bailed(-1, "")),
-                    1 => match self.eval_expr(&args[0])? {
-                        Value::Int(code) => Err(RuntimeError::bailed(code, "")),
-                        Value::String(msg) => Err(RuntimeError::bailed(-1, msg)),
-                        other => Err(RuntimeError::with_code(
+            Stmt::Bail { args, .. } => match args.len() {
+                0 => Err(RuntimeError::bailed(-1, "")),
+                1 => match self.eval_expr(&args[0])? {
+                    Value::Int(code) => Err(RuntimeError::bailed(code, "")),
+                    Value::String(msg) => Err(RuntimeError::bailed(-1, msg)),
+                    other => Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!("bail argument must be integer or string, got {:?}", other),
+                    )),
+                },
+                2 => {
+                    let first = self.eval_expr(&args[0])?;
+                    let second = self.eval_expr(&args[1])?;
+                    match (first, second) {
+                        (Value::Int(code), Value::String(msg)) => {
+                            Err(RuntimeError::bailed(code, msg))
+                        }
+                        (a, b) => Err(RuntimeError::with_code(
                             "type.mismatch",
                             format!(
-                                "bail argument must be integer or string, got {:?}",
-                                other
+                                "bail with 2 arguments requires (integer, string), got ({:?}, {:?})",
+                                a, b
                             ),
                         )),
-                    },
-                    2 => {
-                        let first = self.eval_expr(&args[0])?;
-                        let second = self.eval_expr(&args[1])?;
-                        match (first, second) {
-                            (Value::Int(code), Value::String(msg)) => {
-                                Err(RuntimeError::bailed(code, msg))
-                            }
-                            (a, b) => Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!(
-                                    "bail with 2 arguments requires (integer, string), got ({:?}, {:?})",
-                                    a, b
-                                ),
-                            )),
-                        }
                     }
-                    n => Err(RuntimeError::with_code(
-                        "type.mismatch",
-                        format!("bail takes at most 2 arguments, got {n}"),
-                    )),
                 }
-            }
+                n => Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("bail takes at most 2 arguments, got {n}"),
+                )),
+            },
             Stmt::Empty(_) => Ok(ControlFlow::Normal),
             Stmt::Condition { expr, .. } => {
                 let val = self.eval_expr(expr)?;
@@ -853,7 +849,9 @@ impl<'f> ExecContext<'f> {
                     }
                     iters += 1;
                     if iters > MAX_NESTED {
-                        return Err(RuntimeError::new("nested while loop exceeded iteration limit"));
+                        return Err(RuntimeError::new(
+                            "nested while loop exceeded iteration limit",
+                        ));
                     }
                     let mut should_break = false;
                     for s in body {
@@ -946,7 +944,9 @@ impl<'f> ExecContext<'f> {
                     }
                     iters += 1;
                     if iters > MAX_NESTED {
-                        return Err(RuntimeError::new("nested for loop exceeded iteration limit"));
+                        return Err(RuntimeError::new(
+                            "nested for loop exceeded iteration limit",
+                        ));
                     }
                     let mut should_break = false;
                     for s in body {
@@ -981,7 +981,7 @@ impl<'f> ExecContext<'f> {
                     other => {
                         return Err(RuntimeError::new(format!(
                             "foreach expects an array, found {other:?}"
-                        )))
+                        )));
                     }
                 };
                 let item_key = format!("__arg.{ident}");
@@ -1029,12 +1029,12 @@ impl<'f> ExecContext<'f> {
                         Value::Int(n) => {
                             return Err(RuntimeError::new(format!(
                                 "retry count must be >= 1, got {n}"
-                            )))
+                            )));
                         }
                         other => {
                             return Err(RuntimeError::new(format!(
                                 "retry count must be an integer, got {other:?}"
-                            )))
+                            )));
                         }
                     },
                     None => 1,
@@ -1092,12 +1092,9 @@ impl<'f> ExecContext<'f> {
 
                 let final_err = last_err.expect("at least one attempt ran");
                 match recover_body {
-                    Some(rbody) => self.run_recover_body(
-                        err_var.as_deref(),
-                        &final_err,
-                        attempts_done,
-                        rbody,
-                    ),
+                    Some(rbody) => {
+                        self.run_recover_body(err_var.as_deref(), &final_err, attempts_done, rbody)
+                    }
                     None => Err(final_err),
                 }
             }
@@ -1127,10 +1124,9 @@ impl<'f> ExecContext<'f> {
                     };
                 }
                 let path = self.resolve_path(expr)?;
-                self.memory
-                    .get(&path)
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::new(format!("undefined variable '{name}' ({path})")))
+                self.memory.get(&path).cloned().ok_or_else(|| {
+                    RuntimeError::new(format!("undefined variable '{name}' ({path})"))
+                })
             }
             ExprKind::Member { .. } => {
                 let path = self.resolve_path(expr)?;
@@ -1172,7 +1168,7 @@ impl<'f> ExecContext<'f> {
                             other => {
                                 return Err(RuntimeError::new(format!(
                                     "dynamic object key assignment expects string key, found {other:?}"
-                                )))
+                                )));
                             }
                         };
                         format!("{base}.{key}")
@@ -1193,11 +1189,9 @@ impl<'f> ExecContext<'f> {
                 let new_val = match op {
                     AssignOp::Assign => rhs,
                     _ => {
-                        let cur = self
-                            .memory
-                            .get(&path)
-                            .cloned()
-                            .ok_or_else(|| RuntimeError::new(format!("undefined variable '{path}'")))?;
+                        let cur = self.memory.get(&path).cloned().ok_or_else(|| {
+                            RuntimeError::new(format!("undefined variable '{path}'"))
+                        })?;
                         let bin_op = match op {
                             AssignOp::AddAssign => BinaryOp::Add,
                             AssignOp::SubAssign => BinaryOp::Sub,
@@ -1313,8 +1307,11 @@ impl<'f> ExecContext<'f> {
                             if self.eof_hit {
                                 return Ok(Value::Void);
                             }
-                            let target_path =
-                                self.resolve_message_target(target, qualifier.as_deref(), selector)?;
+                            let target_path = self.resolve_message_target(
+                                target,
+                                qualifier.as_deref(),
+                                selector,
+                            )?;
                             let eval_args = self.eval_pipe_args(args, piped)?;
                             return self.dispatch_message(
                                 &target_path,
@@ -1339,9 +1336,7 @@ impl<'f> ExecContext<'f> {
                                 }
                             }
                         }
-                        ExprKind::Ident(func_name)
-                            if self.funcs.has_any_global(func_name) =>
-                        {
+                        ExprKind::Ident(func_name) if self.funcs.has_any_global(func_name) => {
                             let piped = self.eval_expr(left)?;
                             if self.eof_hit {
                                 return Ok(Value::Void);
@@ -1415,13 +1410,9 @@ impl<'f> ExecContext<'f> {
                 if let Value::String(key) = idx {
                     let base = self.resolve_object_base(target)?;
                     if base == "muton.env" {
-                        return std::env::var(&key)
-                            .map(Value::String)
-                            .map_err(|_| {
-                                RuntimeError::new(format!(
-                                    "environment variable '{key}' is not set"
-                                ))
-                            });
+                        return std::env::var(&key).map(Value::String).map_err(|_| {
+                            RuntimeError::new(format!("environment variable '{key}' is not set"))
+                        });
                     }
                     let full_path = format!("{base}.{key}");
                     return self.memory.get(&full_path).cloned().ok_or_else(|| {
@@ -1430,7 +1421,9 @@ impl<'f> ExecContext<'f> {
                 }
                 let arr = self.eval_expr(target)?;
                 match (arr, idx) {
-                    (Value::Array(elems), Value::Int(i)) if i >= 0 && (i as usize) < elems.len() => {
+                    (Value::Array(elems), Value::Int(i))
+                        if i >= 0 && (i as usize) < elems.len() =>
+                    {
                         Ok(elems[i as usize].clone())
                     }
                     _ => Err(RuntimeError::new("invalid array index operation")),
@@ -1519,12 +1512,8 @@ impl<'f> ExecContext<'f> {
                         self.stderr = snap_err;
 
                         let prev_last = self.last_expr_value.take();
-                        let cf = self.run_recover_body(
-                            err_var.as_deref(),
-                            &err,
-                            1,
-                            recover_body,
-                        )?;
+                        let cf =
+                            self.run_recover_body(err_var.as_deref(), &err, 1, recover_body)?;
                         let result = if let ControlFlow::Return(v) = cf {
                             v
                         } else {
@@ -1538,11 +1527,7 @@ impl<'f> ExecContext<'f> {
         }
     }
 
-    fn eval_pipe_args(
-        &mut self,
-        args: &[Expr],
-        piped: Value,
-    ) -> Result<Vec<Value>, RuntimeError> {
+    fn eval_pipe_args(&mut self, args: &[Expr], piped: Value) -> Result<Vec<Value>, RuntimeError> {
         let mut eval_args = Vec::with_capacity(args.len() + 1);
         eval_args.push(piped);
         for a in args {
@@ -1570,14 +1555,18 @@ impl<'f> ExecContext<'f> {
                 .insert(format!("{base}.code"), Value::String(err.code.clone()));
             self.memory
                 .insert(format!("{base}.user_code"), Value::Int(err.user_code));
-            self.memory
-                .insert(format!("{base}.message"), Value::String(err.message.clone()));
+            self.memory.insert(
+                format!("{base}.message"),
+                Value::String(err.message.clone()),
+            );
             self.memory
                 .insert(format!("{base}.retryable"), Value::Bool(err.retryable));
             self.memory
                 .insert(format!("{base}.attempts"), Value::Int(attempts));
-            self.memory
-                .insert(format!("{base}.boundary"), Value::String(err.boundary.clone()));
+            self.memory.insert(
+                format!("{base}.boundary"),
+                Value::String(err.boundary.clone()),
+            );
             self.memory
                 .insert(format!("{base}.hint"), Value::String(err.hint.clone()));
             // ADR-010: err is an immutable read-only boundary (cannot be modified or unfrozen)
@@ -1870,11 +1859,7 @@ impl<'f> ExecContext<'f> {
                 }
                 let key = match args.first() {
                     Some(Value::String(s)) => s.as_str(),
-                    _ => {
-                        return Err(RuntimeError::new(
-                            ":delete expects a string key argument",
-                        ))
-                    }
+                    _ => return Err(RuntimeError::new(":delete expects a string key argument")),
                 };
                 let full_key = format!("{prefix}.{key}");
                 self.check_writable(&full_key)?;
@@ -1926,8 +1911,8 @@ impl<'f> ExecContext<'f> {
                 .map_err(RuntimeError::new),
             "restore" => {
                 self.check_writable(&prefix)?;
-                let restored = crate::serializer::restore_object(&prefix, args)
-                    .map_err(RuntimeError::new)?;
+                let restored =
+                    crate::serializer::restore_object(&prefix, args).map_err(RuntimeError::new)?;
                 let count = restored.len() as i64;
                 for (full_path, val) in restored {
                     self.check_writable(&full_path)?;
@@ -1977,7 +1962,9 @@ impl<'f> ExecContext<'f> {
                             format,
                         ) {
                             Ok(Value::String(diagram))
-                        } else if let Some(ir) = self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
+                        } else if let Some(ir) =
+                            self.funcs.ir_for_boundary(&prefix, &self.engine_id)
+                        {
                             Ok(Value::String(generate_uml(&ir, kind, format)))
                         } else if is_engine_target(&prefix, &self.engine_id) {
                             Ok(Value::String("(no objects or IR yet)".to_string()))
@@ -2004,9 +1991,7 @@ impl<'f> ExecContext<'f> {
             "id" if is_engine_target(&prefix, &self.engine_id) => {
                 Ok(Value::String(self.engine_id.clone()))
             }
-            "integer" | "float" | "string" | "bool" | "array" | "accessor"
-                if args.is_empty() =>
-            {
+            "integer" | "float" | "string" | "bool" | "array" | "accessor" if args.is_empty() => {
                 if let Some(val) = self.memory.get(&prefix) {
                     val.cast_to(selector).map_err(RuntimeError::new)
                 } else {
@@ -2371,14 +2356,18 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 - b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - b as f64)),
-            (l, r) => Err(RuntimeError::new(format!("cannot subtract {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::new(format!(
+                "cannot subtract {l:?} and {r:?}"
+            ))),
         },
         BinaryOp::Mul => match (left, right) {
             (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 * b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * b as f64)),
-            (l, r) => Err(RuntimeError::new(format!("cannot multiply {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::new(format!(
+                "cannot multiply {l:?} and {r:?}"
+            ))),
         },
         BinaryOp::Div => match (left, right) {
             (Value::Int(_), Value::Int(0)) => Err(RuntimeError::new("division by zero")),
@@ -2395,11 +2384,15 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
         },
         BinaryOp::Shl => match (left, right) {
             (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a << b)),
-            (l, r) => Err(RuntimeError::new(format!("cannot shift-left {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::new(format!(
+                "cannot shift-left {l:?} and {r:?}"
+            ))),
         },
         BinaryOp::Shr => match (left, right) {
             (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a >> b)),
-            (l, r) => Err(RuntimeError::new(format!("cannot shift-right {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::new(format!(
+                "cannot shift-right {l:?} and {r:?}"
+            ))),
         },
         BinaryOp::Eq => Ok(Value::Bool(values_equal(&left, &right))),
         BinaryOp::Ne => Ok(Value::Bool(!values_equal(&left, &right))),
@@ -2417,9 +2410,9 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             let r = expect_bool(&right, "operator '||'")?;
             Ok(Value::Bool(l || r))
         }
-        BinaryOp::StreamOut | BinaryOp::Pipe => {
-            Err(RuntimeError::new("stream/pipeline operator must be evaluated directly"))
-        }
+        BinaryOp::StreamOut | BinaryOp::Pipe => Err(RuntimeError::new(
+            "stream/pipeline operator must be evaluated directly",
+        )),
     }
 }
 
@@ -2460,11 +2453,7 @@ fn compare_ord<F: FnOnce(std::cmp::Ordering) -> bool>(
             .partial_cmp(&(b as f64))
             .ok_or_else(|| RuntimeError::new("cannot compare NaN"))?,
         (Value::String(a), Value::String(b)) => a.cmp(&b),
-        (l, r) => {
-            return Err(RuntimeError::new(format!(
-                "cannot compare {l:?} and {r:?}"
-            )))
-        }
+        (l, r) => return Err(RuntimeError::new(format!("cannot compare {l:?} and {r:?}"))),
     };
     Ok(Value::Bool(pred(ord)))
 }
@@ -2511,13 +2500,13 @@ fn parse_uml_args(args: &[Value]) -> Result<(UmlKind, UmlFormat), RuntimeError> 
             other => {
                 return Err(RuntimeError::new(format!(
                     "unknown UML kind '{other}' (expected object|sequence|dag)"
-                )))
+                )));
             }
         },
         Some(other) => {
             return Err(RuntimeError::new(format!(
                 ":uml kind argument must be a string, got {other}"
-            )))
+            )));
         }
     };
     let format = match args.get(1) {
@@ -2528,13 +2517,13 @@ fn parse_uml_args(args: &[Value]) -> Result<(UmlKind, UmlFormat), RuntimeError> 
             other => {
                 return Err(RuntimeError::new(format!(
                     "unknown UML format '{other}' (expected mermaid|plantuml)"
-                )))
+                )));
             }
         },
         Some(other) => {
             return Err(RuntimeError::new(format!(
                 ":uml format argument must be a string, got {other}"
-            )))
+            )));
         }
     };
     Ok((kind, format))

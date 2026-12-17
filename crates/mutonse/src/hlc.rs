@@ -148,9 +148,5 @@ pub fn compute_etag(value: Option<&Value>, is_frozen: bool) -> u64 {
         }
         None => feed(&mut h, &[0]),
     }
-    if h == 0 {
-        1
-    } else {
-        h
-    }
+    if h == 0 { 1 } else { h }
 }

@@ -7,7 +7,7 @@ use muton_lang::ast::{Literal, Visibility};
 use muton_lang::ir::IrProgram;
 
 use crate::executor::{FuncRegistry, RuntimeError};
-use crate::jit::{execute_block_with_mode, ExecutionMode};
+use crate::jit::{ExecutionMode, execute_block_with_mode};
 use crate::lock::LockManager;
 use crate::object_graph::ObjectGraph;
 use crate::stdio::StdioContext;
@@ -153,8 +153,9 @@ pub fn run_program(
                     let cname = contract_path.join(".");
                     if let Some(c) = reg.contracts.get(&cname).cloned() {
                         for member in &c.members {
-                            if let muton_lang::ast::ContractMember::Var { name, type_hint, .. } =
-                                member
+                            if let muton_lang::ast::ContractMember::Var {
+                                name, type_hint, ..
+                            } = member
                             {
                                 let full_field = format!("{ns}.{name}");
                                 let expected = type_hint.as_ref().map(|t| t.join("."));
@@ -227,8 +228,7 @@ pub fn run_program(
     let first_error: Arc<Mutex<Option<RuntimeError>>> = Arc::new(Mutex::new(None));
     let block_stdouts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
     let block_stderrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
-    let block_anons: Arc<Mutex<Vec<Option<(String, Value)>>>> =
-        Arc::new(Mutex::new(vec![None; n]));
+    let block_anons: Arc<Mutex<Vec<Option<(String, Value)>>>> = Arc::new(Mutex::new(vec![None; n]));
     let block_changes: Arc<Mutex<Vec<Vec<(String, Value)>>>> =
         Arc::new(Mutex::new(vec![Vec::new(); n]));
     let block_deletes: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![Vec::new(); n]));
@@ -296,7 +296,8 @@ pub fn run_program(
                     Ok(mut res) => {
                         // If a bare expression produced a value without explicit outputs/stdout,
                         // store it as an anonymous object in the Object Graph.
-                        if res.changes.is_empty() && res.stdout.is_empty() && res.stderr.is_empty() {
+                        if res.changes.is_empty() && res.stdout.is_empty() && res.stderr.is_empty()
+                        {
                             if let Some(val) = res.last_expr_value.take() {
                                 let seq = anon_counter.fetch_add(1, Ordering::Relaxed);
                                 let anon_path = format!(

@@ -10,6 +10,8 @@ pub mod hlc;
 pub mod jit;
 pub mod lock;
 pub mod mesh;
+#[cfg(test)]
+mod name_resolution_tests;
 pub mod native;
 pub mod object_graph;
 pub mod pb;
@@ -30,8 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use muton_lang::ir::IrProgram;
 use muton_lang::CompileError;
+use muton_lang::ir::IrProgram;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -146,7 +148,11 @@ impl Engine {
 
     pub fn with_mode(id: impl Into<String>, mode: ExecutionMode) -> Self {
         let id = id.into();
-        let mut default_paths = vec![PathBuf::from("."), PathBuf::from("std"), PathBuf::from("lib")];
+        let mut default_paths = vec![
+            PathBuf::from("."),
+            PathBuf::from("std"),
+            PathBuf::from("lib"),
+        ];
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 for rel in ["std", "lib"] {
@@ -421,10 +427,7 @@ impl Engine {
             )))
         })?;
         let (header, source) = muton_lang::header::parse_header_bytes(&bytes).map_err(|e| {
-            EngineError::Runtime(RuntimeError::new(format!(
-                "{}: {e}",
-                path.display()
-            )))
+            EngineError::Runtime(RuntimeError::new(format!("{}: {e}", path.display())))
         })?;
         if let Some(ref req_ver) = header.version {
             muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION).map_err(
@@ -461,9 +464,12 @@ impl Engine {
         header: muton_lang::header::FileHeader,
     ) -> Result<RunOutput, EngineError> {
         let program = muton_lang::parse(source)?;
-        let sid = header
-            .boundary
-            .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)));
+        let sid = header.boundary.unwrap_or_else(|| {
+            format!(
+                "script_{}",
+                self.script_counter.fetch_add(1, Ordering::Relaxed)
+            )
+        });
         let ir = muton_lang::ir::lower_to_ir(&program, &self.id, &sid);
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, base_dir, &mut loading)?;
@@ -588,10 +594,10 @@ impl Engine {
                         &self.anon_counter,
                     )?;
                     self.propagate_changes(
-            &res.attached_changes,
-            &res.attached_deletes,
-            &res.attached_freezes,
-        );
+                        &res.attached_changes,
+                        &res.attached_deletes,
+                        &res.attached_freezes,
+                    );
                     self.loaded_imports
                         .lock()
                         .expect("loaded_imports poisoned")
@@ -703,7 +709,10 @@ impl Engine {
 
     /// Connect to another `mutonse` gRPC server, mounting its `public` objects under
     /// `mutonse.<remote_engine_id>.*` and subscribing to live mesh updates.
-    pub async fn connect_peer(self: &Arc<Self>, endpoint: impl Into<String>) -> Result<PeerInfo, String> {
+    pub async fn connect_peer(
+        self: &Arc<Self>,
+        endpoint: impl Into<String>,
+    ) -> Result<PeerInfo, String> {
         mesh::connect_peer(Arc::clone(self), endpoint.into()).await
     }
 
@@ -1071,7 +1080,10 @@ impl Engine {
                     .or_else(|| self.state_file_path())
                     .unwrap_or_else(|| auth::default_state_file_path(&self.id));
                 let n = self.save_state(&target)?;
-                out.push_str(&format!("saved {n} root object(s) to {}\n", target.display()));
+                out.push_str(&format!(
+                    "saved {n} root object(s) to {}\n",
+                    target.display()
+                ));
             }
             "load" => {
                 let target = parts
@@ -1080,7 +1092,10 @@ impl Engine {
                     .or_else(|| self.state_file_path())
                     .unwrap_or_else(|| auth::default_state_file_path(&self.id));
                 let n = self.load_state(&target)?;
-                out.push_str(&format!("loaded {n} root object(s) from {}\n", target.display()));
+                out.push_str(&format!(
+                    "loaded {n} root object(s) from {}\n",
+                    target.display()
+                ));
             }
             "peers" => {
                 let peers = self.peers();
@@ -1202,8 +1217,10 @@ impl Engine {
                 )
                 .map_err(|e| e.to_string())?;
                 if !changes.is_empty() {
-                    let attached: Vec<(String, Value)> =
-                        changes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let attached: Vec<(String, Value)> = changes
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
                     self.graph
                         .write()
                         .expect("object graph poisoned")
@@ -1237,7 +1254,9 @@ impl Engine {
                 "eval" => {
                     let source = match args.first() {
                         Some(Value::String(s)) => s.as_str(),
-                        _ => return Err("mutonse:eval expects a string source argument".to_string()),
+                        _ => {
+                            return Err("mutonse:eval expects a string source argument".to_string());
+                        }
                     };
                     let out = self.run_interactive(source).map_err(|e| e.to_string())?;
                     if !out.stdout.is_empty() {
@@ -1313,10 +1332,7 @@ impl Engine {
 
     /// Return the 64-bit content hash (ETag) for `path`.
     pub fn etag(&self, path: &str) -> u64 {
-        self.graph
-            .read()
-            .expect("object graph poisoned")
-            .etag(path)
+        self.graph.read().expect("object graph poisoned").etag(path)
     }
 
     /// Return the latest HLC timestamp recorded for `path`, or 0.
@@ -1395,11 +1411,21 @@ impl Engine {
         if is_delete {
             let mut del = BTreeSet::new();
             del.insert(target_path);
-            g.attach_full(format!("mesh_del:{origin_id}"), BTreeMap::new(), del, frozen);
+            g.attach_full(
+                format!("mesh_del:{origin_id}"),
+                BTreeMap::new(),
+                del,
+                frozen,
+            );
         } else if let Some(v) = value {
             let mut changes = BTreeMap::new();
             changes.insert(target_path, v);
-            g.attach_full(format!("mesh:{origin_id}"), changes, BTreeSet::new(), frozen);
+            g.attach_full(
+                format!("mesh:{origin_id}"),
+                changes,
+                BTreeSet::new(),
+                frozen,
+            );
         } else if freeze_op != 0 {
             g.attach_full(
                 format!("mesh_freeze:{origin_id}"),
@@ -1470,7 +1496,12 @@ impl Engine {
             if is_delete {
                 let mut del = BTreeSet::new();
                 del.insert(path.to_string());
-                g.attach_full(format!("remote_del:{sender_id}"), BTreeMap::new(), del, frozen);
+                g.attach_full(
+                    format!("remote_del:{sender_id}"),
+                    BTreeMap::new(),
+                    del,
+                    frozen,
+                );
             } else if let Some(v) = value.clone() {
                 let mut changes = BTreeMap::new();
                 changes.insert(path.to_string(), v);
@@ -1648,10 +1679,7 @@ impl Engine {
 
     /// Return all objects currently visible in the Object Graph.
     pub fn snapshot(&self) -> BTreeMap<String, Value> {
-        self.graph
-            .read()
-            .expect("object graph poisoned")
-            .snapshot()
+        self.graph.read().expect("object graph poisoned").snapshot()
     }
 
     /// Check whether an object path is marked `public`.
@@ -1842,13 +1870,12 @@ impl Engine {
                 _ => muton_lang::ast::Visibility::Private,
             };
             // Remap previous session's REPL-scoped variables to this engine's ID
-            let remapped_path = if !snap.engine_id.is_empty()
-                && entry.path.starts_with(&old_repl_prefix)
-            {
-                format!("{new_repl_prefix}{}", &entry.path[old_repl_prefix.len()..])
-            } else {
-                entry.path
-            };
+            let remapped_path =
+                if !snap.engine_id.is_empty() && entry.path.starts_with(&old_repl_prefix) {
+                    format!("{new_repl_prefix}{}", &entry.path[old_repl_prefix.len()..])
+                } else {
+                    entry.path
+                };
             restored_objects.push((remapped_path, val, vis));
         }
 
@@ -2246,18 +2273,30 @@ mod tests {
             .unwrap();
 
         // Satisfies contract
-        let ok = engine.run_interactive("stdout << GoodObj:ReadCount;").unwrap();
+        let ok = engine
+            .run_interactive("stdout << GoodObj:ReadCount;")
+            .unwrap();
         assert_eq!(ok.stdout, "99");
 
         // Wrong field type -> ContractViolation
         let err_type = engine.run_interactive("WrongTypeObj:ReadCount;");
         assert!(err_type.is_err());
-        assert!(err_type.unwrap_err().to_string().contains("ContractViolation"));
+        assert!(
+            err_type
+                .unwrap_err()
+                .to_string()
+                .contains("ContractViolation")
+        );
 
         // Missing field -> ContractViolation
         let err_missing = engine.run_interactive("MissingFieldObj:ReadCount;");
         assert!(err_missing.is_err());
-        assert!(err_missing.unwrap_err().to_string().contains("ContractViolation"));
+        assert!(
+            err_missing
+                .unwrap_err()
+                .to_string()
+                .contains("ContractViolation")
+        );
     }
 
     #[test]
@@ -2632,8 +2671,8 @@ mod tests {
 
     #[test]
     fn root_state_serialization_persists_on_drop_and_restores_on_startup() {
-        let state_path = std::env::temp_dir()
-            .join(format!("muton_state_test_{}.bin", Engine::generate_id()));
+        let state_path =
+            std::env::temp_dir().join(format!("muton_state_test_{}.bin", Engine::generate_id()));
         let _ = fs::remove_file(&state_path);
 
         // Session 1: starts with non-existent state file -> creates objects -> drops (auto-saves)
@@ -2695,8 +2734,7 @@ mod tests {
     #[test]
     fn object_builtin_serialize_and_restore_text_binary_file_and_pipeline() {
         let engine = Engine::new("local");
-        let tmp_dir =
-            std::env::temp_dir().join(format!("muton_obj_ser_{}", Engine::generate_id()));
+        let tmp_dir = std::env::temp_dir().join(format!("muton_obj_ser_{}", Engine::generate_id()));
         fs::create_dir_all(&tmp_dir).unwrap();
         let txt_file = tmp_dir.join("sample.txt");
         let bin_file = tmp_dir.join("sample.bin");
@@ -3933,7 +3971,11 @@ stdout << c << "|" << d << "|" << e << endl;
             .run_interactive("stdout << SharedCfg:is_frozen;")
             .unwrap();
         assert_eq!(frozen_on_b.stdout, "true");
-        assert!(node_b.run_interactive(r#"SharedCfg.host = "blocked";"#).is_err());
+        assert!(
+            node_b
+                .run_interactive(r#"SharedCfg.host = "blocked";"#)
+                .is_err()
+        );
 
         node_a.run_interactive("SharedCfg:unfreeze;").unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -4092,10 +4134,7 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(out2.stdout, "1");
 
         // 4. `run_file` decodes raw bytes according to `//! muton:encoding` (latin1 & UTF-8 BOM)
-        let tmp = std::env::temp_dir().join(format!(
-            "muton_header_test_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("muton_header_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -4163,7 +4202,10 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(id_out.trim(), "srv_attach");
 
         let ls_out = client.exec_command("ls").await.unwrap();
-        assert!(ls_out.contains("[public] app.count = 42"), "ls_out={ls_out}");
+        assert!(
+            ls_out.contains("[public] app.count = 42"),
+            "ls_out={ls_out}"
+        );
 
         // 4. `:undo` over gRPC rolls back the remote Object Graph cleanly
         let undo_out = client.exec_command("undo").await.unwrap();
@@ -4209,7 +4251,10 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(client.endpoint, default_ep);
 
         let out = client
-            .exec_snippet("public pipe_obj { var msg = \"via-pipe\"; } stdout << pipe_obj.msg;", true)
+            .exec_snippet(
+                "public pipe_obj { var msg = \"via-pipe\"; } stdout << pipe_obj.msg;",
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(out.stdout, "via-pipe");
@@ -4672,16 +4717,18 @@ stdout << c << "|" << d << "|" << e << endl;
         assert!(engine.run_source("var x = 16 >> 2;").is_err());
 
         // 7. `out <<` is removed and must fail fast
-        assert!(engine
-            .run_source(
-                r#"
+        assert!(
+            engine
+                .run_source(
+                    r#"
                 func legacy {
                     out << 42;
                 }
                 legacy();
                 "#
-            )
-            .is_err());
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -4691,20 +4738,26 @@ stdout << c << "|" << d << "|" << e << endl;
         // 1. Implicit conversion at declaration / parameter / reassignment must Fail-Fast
         assert!(engine.run_source(r#"var a:integer = "123";"#).is_err());
         assert!(engine.run_source(r#"var f:float = 1;"#).is_err());
-        assert!(engine
-            .run_source(r#"var a:integer = 10; a = "20";"#)
-            .is_err());
-        assert!(engine
-            .run_source(
-                r#"
+        assert!(
+            engine
+                .run_source(r#"var a:integer = 10; a = "20";"#)
+                .is_err()
+        );
+        assert!(
+            engine
+                .run_source(
+                    r#"
                 func take_int(x:integer) { return x; }
                 take_int("42");
                 "#
-            )
-            .is_err());
-        assert!(engine
-            .run_source(r#"box { var count:integer = "nope"; }"#)
-            .is_err());
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .run_source(r#"box { var count:integer = "nope"; }"#)
+                .is_err()
+        );
 
         // 2. C-style prefix cast is removed
         assert!(engine.run_source(r#"var x = (integer)"123";"#).is_err());
@@ -4744,7 +4797,10 @@ stdout << c << "|" << d << "|" << e << endl;
                 "#,
             )
             .unwrap();
-        assert_eq!(out.stdout, "123|456|-1|3|3|true|false|User(Alice)|User(Alice)");
+        assert_eq!(
+            out.stdout,
+            "123|456|-1|3|3|true|false|User(Alice)|User(Alice)"
+        );
 
         // 5. Numeric promotion in arithmetic & comparison (`1 == 1.0` and `1 < 1.5` are true)
         let num_out = engine
@@ -4843,7 +4899,12 @@ stdout << c << "|" << d << "|" << e << endl;
             "#,
         );
         assert!(leak_res.is_err());
-        assert!(leak_res.unwrap_err().to_string().contains("undefined variable 'secret'"));
+        assert!(
+            leak_res
+                .unwrap_err()
+                .to_string()
+                .contains("undefined variable 'secret'")
+        );
     }
 
     #[test]
