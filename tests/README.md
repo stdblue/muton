@@ -15,13 +15,13 @@
 | `syntax/` | 構文試験 | 廃止・制限した構文が構文エラーになること、有効な書き方が通ること（`muton_cli parse` で判定） | 19 PASS / 3 FAIL |
 | `performance/` | 性能試験 | 再帰・ループ・文字列連結・ブロック実行の速度。`.limit` は v0.1.3 実測の約 3 倍で、性能劣化（リグレッション）の検出用 | 6 PASS |
 | `load/` | 負荷試験 | ブロック 2,000 個、独立バウンダリー 200 個、1,000 万回ループ、再帰 1 万段。`.limit` は達成目標 | 1 PASS / 3 FAIL |
-| `redundancy/` | 冗長性試験 | 障害時に状態が壊れないこと、障害後の継続、プロセスを落とさないこと、永続化の往復 | 2 PASS / 3 FAIL |
+| `redundancy/` | 冗長性試験 | 障害時に状態が壊れないこと、障害後の継続、プロセスを落とさないこと、永続化の往復 | 3 PASS / 2 FAIL |
 | `regression/` | 回帰・互換性試験 | examples/ と仕様書のコード例、`//! muton:version` | 未着手 |
 | `endurance/` | 長時間稼働（耐久）試験 | 常駐・REPL での資源の増加 | 未着手（専用ランナーが必要） |
 | `security/` | セキュリティ試験 | トークン認証、公開レベル、リモート権限、プラグイン隔離 | 未着手（専用ランナーが必要） |
 | `distributed/` | 分散・相互接続試験 | エンジン間接続、public shared 同期、HLC・ETag、gRPC プラグイン | 未着手（専用ランナーが必要） |
 
-FAIL はすべて既知の不具合です（[v0.2.0 移行前レビュー](https://claude.ai/artifact/FMASyqQNNjhdxFAXdJ6b4C)）。障害ごとの再現スクリプトと master での再現結果は [KNOWN_ISSUES.md](KNOWN_ISSUES.md) にまとめています（master d6e2644 で 111 件中 91 PASS / 20 FAIL）。
+FAIL はすべて既知の不具合です（[v0.2.0 移行前レビュー](https://claude.ai/artifact/FMASyqQNNjhdxFAXdJ6b4C)）。障害ごとの再現スクリプトと master での再現結果は [KNOWN_ISSUES.md](KNOWN_ISSUES.md) にまとめています（master 63eabe4 で 111 件中 92 PASS / 19 FAIL）。
 
 未着手の分類は、各フォルダーの README.md に対象を記載しています。冗長性試験のうちメッシュの死活監視・フェイルオーバー・分断回復（v0.8.0）は、`distributed/` 用ランナーで扱います。
 

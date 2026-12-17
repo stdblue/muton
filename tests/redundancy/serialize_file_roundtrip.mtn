@@ -1,5 +1,5 @@
 // 目的: バイナリ形式でファイルに保存したオブジェクトを復元できること
-// 状態: FAIL (v0.1.3: 書き出し前に restore が走り「ファイルなし」になる。古いファイルが残っていると "empty serialized text payload" など結果が変わる)
+// 状態: PASS (63eabe4 で解消。v0.1.3: v0.1.3: 書き出し前に restore が走り「ファイルなし」になる。古いファイルが残っていると "empty serialized text payload" など結果が変わる)
 import muton.serializable;
 o { var n = 5; var s = "a"; }
 o:serialize("binary", "target/muton-tests-o.bin");
