@@ -3560,6 +3560,42 @@ mod tests {
     }
 
     #[test]
+    fn sequential_equivalence_func_message_effects_no_lost_update_issue24() {
+        let src = r#"
+bank {
+    var balance = 0;
+    func deposit(n) { balance = balance + n; }
+}
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+stdout << bank.balance << endl;
+"#;
+        for _ in 0..5 {
+            let engine = Engine::new("local");
+            let out = engine.run_source(src).unwrap();
+            assert_eq!(out.stdout.trim(), "20");
+        }
+    }
+
+    #[test]
     fn muton_math_native_library_scalar_stats_and_pipeline_recover() {
         let engine = Engine::new("local");
         let out = engine

@@ -626,4 +626,50 @@ public user : UserSchema, Serializable {
         )
         .is_ok());
     }
+
+    #[test]
+    fn ir_tracks_func_message_effects_canonical_paths_and_war_dependencies() {
+        let src = r#"
+bank {
+    var balance = 0;
+    func deposit(n) { balance = balance + n; }
+    func read() { return balance; }
+}
+other_bank {
+    var balance = 0;
+    func deposit(n) { balance = balance + n; }
+}
+{ bank:deposit(1); }
+{ bank:deposit(1); }
+{ other_bank:deposit(1); }
+{ var r = bank:read(); }
+{ var r2 = bank:read(); }
+{ bank:deposit(1); }
+stdout << bank.balance << endl;
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s_fx");
+        assert_eq!(ir.blocks.len(), 7);
+
+        // Block 0 & 1: `bank:deposit(1)` writes `bank.balance`, locking `bank` -> serialized (1 depends on 0)
+        assert!(ir.blocks[0].outputs.contains(&"bank.balance".to_string()));
+        assert_eq!(ir.blocks[0].lock_targets[0].target_path, "bank");
+        assert_eq!(ir.blocks[1].depends_on, vec![0]);
+
+        // Block 2: `other_bank:deposit(1)` touches independent boundary -> parallel (no deps)
+        assert!(ir.blocks[2].depends_on.is_empty());
+
+        // Block 3 & 4: `bank:read()` is statically read-only -> both depend on Block 1, NOT on each other (parallel reads!)
+        assert!(ir.blocks[3].outputs.is_empty());
+        assert_eq!(ir.blocks[3].depends_on, vec![1]);
+        assert!(ir.blocks[4].outputs.is_empty());
+        assert_eq!(ir.blocks[4].depends_on, vec![1]);
+
+        // Block 5: `bank:deposit(1)` after two parallel readers -> WAR dependency on BOTH Block 3 and Block 4 (and WAW on 1)
+        assert!(ir.blocks[5].depends_on.contains(&3));
+        assert!(ir.blocks[5].depends_on.contains(&4));
+
+        // Block 6: `stdout << bank.balance` -> RAW dependency on Block 5
+        assert!(ir.blocks[6].depends_on.contains(&5));
+    }
 }

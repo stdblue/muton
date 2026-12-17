@@ -206,8 +206,17 @@ struct IrBuilder {
     script_vars: BTreeMap<String, String>,
     /// Namespaces declared with `unwarded` (per-variable locking instead of boundary `warding`)
     per_var_spaces: BTreeSet<String>,
-    /// Last block ID that produced/wrote a given object path (for Promise DAG)
+    /// Declared root/full boundary names (from `Item::Module`) so single-ident references
+    /// like `bank` resolve canonically to `"bank"` instead of `mutonse.<eng>.<script>.bank`.
+    declared_boundaries: BTreeSet<String>,
+    /// L1 module-scoped `func` definitions in this script: `(module_path, func_name) -> FuncDecl`
+    module_funcs: BTreeMap<(String, String), FuncDecl>,
+    /// L2/L3 standalone `func` definitions in this script: `func_name -> FuncDecl`
+    script_funcs: BTreeMap<String, FuncDecl>,
+    /// Last block ID that produced/wrote a given object path (for Promise DAG RAW/WAW)
     last_writer: BTreeMap<String, usize>,
+    /// Block IDs that read a given object path since its last write (for Promise DAG WAR)
+    last_reader: BTreeMap<String, BTreeSet<usize>>,
     /// Last block ID that strict-locked a given target path
     last_strict: BTreeMap<String, usize>,
 }
@@ -225,7 +234,11 @@ impl IrBuilder {
             warnings: Vec::new(),
             script_vars: BTreeMap::new(),
             per_var_spaces: BTreeSet::new(),
+            declared_boundaries: BTreeSet::new(),
+            module_funcs: BTreeMap::new(),
+            script_funcs: BTreeMap::new(),
             last_writer: BTreeMap::new(),
+            last_reader: BTreeMap::new(),
             last_strict: BTreeMap::new(),
         }
     }
@@ -249,6 +262,10 @@ impl IrBuilder {
     }
 
     fn lower_program(&mut self, program: &Program) {
+        // Pre-pass: register declared boundaries and func definitions so canonical path
+        // resolution and static side-effect analysis work regardless of declaration order.
+        self.precollect_items(&[], &program.items);
+
         let mut pending_stmts: Vec<Stmt> = Vec::new();
 
         for item in &program.items {
@@ -298,6 +315,37 @@ impl IrBuilder {
         }
 
         self.flush_pending(&mut pending_stmts);
+    }
+
+    fn precollect_items(&mut self, parent_path: &[String], items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Module {
+                    path,
+                    items: nested,
+                    ..
+                } => {
+                    let mut full_path = parent_path.to_vec();
+                    full_path.extend_from_slice(path);
+                    let full_name = full_path.join(".");
+                    self.declared_boundaries.insert(full_name.clone());
+                    if let Some(root) = full_path.first() {
+                        self.declared_boundaries.insert(root.clone());
+                    }
+                    for sub in nested {
+                        if let Item::Func(f) = sub {
+                            self.module_funcs
+                                .insert((full_name.clone(), f.name.clone()), f.clone());
+                        }
+                    }
+                    self.precollect_items(&full_path, nested);
+                }
+                Item::Func(f) if parent_path.is_empty() => {
+                    self.script_funcs.insert(f.name.clone(), f.clone());
+                }
+                _ => {}
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1135,6 +1183,18 @@ impl IrBuilder {
                         writes.insert(stream_target);
                     }
                 }
+                // Pipeline `val >> stream` mutates a streamable target (e.g. `stdout`, `stderr`, or a boundary)
+                if *op == BinaryOp::Pipe {
+                    if let ExprKind::Ident(name) = &right.kind {
+                        if matches!(name.as_str(), "stdout" | "stderr")
+                            || self.declared_boundaries.contains(name)
+                        {
+                            if let Some(p) = self.resolve_lvalue(right, local_names) {
+                                writes.insert(p);
+                            }
+                        }
+                    }
+                }
                 self.collect_expr_io(left, local_names, reads, writes);
                 self.collect_expr_io(right, local_names, reads, writes);
             }
@@ -1150,11 +1210,35 @@ impl IrBuilder {
                 for arg in args {
                     self.collect_expr_io(arg, local_names, reads, writes);
                 }
+                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if !local_names.contains(fn_name) {
+                        if let Some(func) = self.script_funcs.get(fn_name).cloned() {
+                            let mut visited = BTreeSet::new();
+                            visited.insert(format!("fn:{fn_name}"));
+                            self.collect_func_body_io(&func, None, None, reads, writes, &mut visited);
+                        }
+                    }
+                }
             }
-            ExprKind::Message { target, args, .. } => {
+            ExprKind::Message {
+                target,
+                qualifier,
+                selector,
+                args,
+            } => {
                 self.collect_expr_io(target, local_names, reads, writes);
                 for arg in args {
                     self.collect_expr_io(arg, local_names, reads, writes);
+                }
+                if let Some(target_path) = self.resolve_lvalue(target, local_names) {
+                    self.collect_message_effect(
+                        &target_path,
+                        qualifier.as_deref(),
+                        selector,
+                        reads,
+                        writes,
+                        &mut BTreeSet::new(),
+                    );
                 }
             }
             ExprKind::Array(elems) => {
@@ -1237,11 +1321,712 @@ impl IrBuilder {
         if let Some(path) = self.script_vars.get(name) {
             return path.clone();
         }
+        if self.declared_boundaries.contains(name) {
+            return name.to_string();
+        }
         // If there is an import, associate unqualified external symbols with the most recent import namespace
         if let Some(imp) = self.imports.last() {
             return format!("{}.{}", imp.join("."), name);
         }
         format!("{}.{name}", self.script_prefix())
+    }
+
+    fn collect_message_effect(
+        &self,
+        target_path: &str,
+        qualifier: Option<&[String]>,
+        selector: &str,
+        reads: &mut BTreeSet<String>,
+        writes: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+    ) {
+        // Layer B: Static body analysis for L1 module-scoped funcs defined in this script
+        if qualifier.is_none() {
+            if let Some(func) = self
+                .module_funcs
+                .get(&(target_path.to_string(), selector.to_string()))
+                .cloned()
+            {
+                let key = format!("L1:{target_path}:{selector}");
+                if visited.insert(key) {
+                    self.collect_func_body_io(
+                        &func,
+                        Some(target_path),
+                        None,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                return;
+            }
+            // Layer B: Static body analysis for L2/L3 standalone generic `func<T>` in this script
+            if let Some(func) = self.script_funcs.get(selector).cloned() {
+                if let Some(alias) = func.target_param.clone() {
+                    let key = format!("L3:{target_path}:{selector}");
+                    if visited.insert(key) {
+                        self.collect_func_body_io(
+                            &func,
+                            None,
+                            Some((&alias, target_path)),
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Layer A: Conservative default for external / imported / L5 / plugin messages.
+        // Known pure read-only L5 primitives and pure native namespaces stay read-only to preserve parallelism.
+        if is_pure_readonly_message(target_path, qualifier, selector) {
+            reads.insert(target_path.to_string());
+        } else {
+            reads.insert(target_path.to_string());
+            writes.insert(target_path.to_string());
+        }
+    }
+
+    fn collect_func_body_io(
+        &self,
+        func: &FuncDecl,
+        module_scope: Option<&str>,
+        target_alias: Option<(&str, &str)>,
+        reads: &mut BTreeSet<String>,
+        writes: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+    ) {
+        let mut local_names: BTreeSet<String> =
+            func.params.iter().map(|p| p.name.clone()).collect();
+        for stmt in &func.body {
+            self.collect_func_stmt_io(
+                stmt,
+                module_scope,
+                target_alias,
+                &mut local_names,
+                reads,
+                writes,
+                visited,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_func_stmt_io(
+        &self,
+        stmt: &Stmt,
+        module_scope: Option<&str>,
+        target_alias: Option<(&str, &str)>,
+        local_names: &mut BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+        writes: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+    ) {
+        match stmt {
+            Stmt::VarDecl(decl) | Stmt::Define(decl) => {
+                for b in &decl.bindings {
+                    if let Some(init) = &b.init {
+                        self.collect_func_expr_io(
+                            init,
+                            module_scope,
+                            target_alias,
+                            local_names,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                    if !b.name.contains('.') {
+                        local_names.insert(b.name.clone());
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } | Stmt::Condition { expr, .. } => {
+                self.collect_func_expr_io(
+                    expr,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+            }
+            Stmt::Return {
+                value: Some(expr), ..
+            } => {
+                self.collect_func_expr_io(
+                    expr,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+            }
+            Stmt::Bail { args, .. } => {
+                for e in args {
+                    self.collect_func_expr_io(
+                        e,
+                        module_scope,
+                        target_alias,
+                        local_names,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            Stmt::Block { stmts, .. } | Stmt::Loop { body: stmts, .. } => {
+                let mut inner_locals = local_names.clone();
+                for s in stmts {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut inner_locals,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                self.collect_func_expr_io(
+                    condition,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+                let mut tl = local_names.clone();
+                for s in then_body {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut tl,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                for (c, b) in else_ifs {
+                    self.collect_func_expr_io(
+                        c,
+                        module_scope,
+                        target_alias,
+                        local_names,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                    let mut el = local_names.clone();
+                    for s in b {
+                        self.collect_func_stmt_io(
+                            s,
+                            module_scope,
+                            target_alias,
+                            &mut el,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                }
+                if let Some(eb) = else_body {
+                    let mut el = local_names.clone();
+                    for s in eb {
+                        self.collect_func_stmt_io(
+                            s,
+                            module_scope,
+                            target_alias,
+                            &mut el,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            }
+            | Stmt::DoWhile {
+                condition, body, ..
+            } => {
+                self.collect_func_expr_io(
+                    condition,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+                let mut il = local_names.clone();
+                for s in body {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut il,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            Stmt::For {
+                init,
+                condition,
+                post,
+                body,
+                ..
+            } => {
+                let mut il = local_names.clone();
+                match init {
+                    ForInit::VarDecl(vd) => {
+                        self.collect_func_stmt_io(
+                            &Stmt::VarDecl(vd.clone()),
+                            module_scope,
+                            target_alias,
+                            &mut il,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                    ForInit::Expr(e) => {
+                        self.collect_func_expr_io(
+                            e,
+                            module_scope,
+                            target_alias,
+                            &il,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                    ForInit::Empty => {}
+                }
+                if let Some(c) = condition {
+                    self.collect_func_expr_io(
+                        c,
+                        module_scope,
+                        target_alias,
+                        &il,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                if let Some(p) = post {
+                    self.collect_func_expr_io(
+                        p,
+                        module_scope,
+                        target_alias,
+                        &il,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                for s in body {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut il,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            Stmt::ForEach {
+                ident,
+                iterable,
+                body,
+                ..
+            } => {
+                self.collect_func_expr_io(
+                    iterable,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+                let mut il = local_names.clone();
+                il.insert(ident.clone());
+                for s in body {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut il,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            Stmt::Switch {
+                expr,
+                cases,
+                default,
+                ..
+            } => {
+                self.collect_func_expr_io(
+                    expr,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+                for case in cases {
+                    let mut il = local_names.clone();
+                    for s in &case.body {
+                        self.collect_func_stmt_io(
+                            s,
+                            module_scope,
+                            target_alias,
+                            &mut il,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                }
+                if let Some(def) = default {
+                    let mut il = local_names.clone();
+                    for s in def {
+                        self.collect_func_stmt_io(
+                            s,
+                            module_scope,
+                            target_alias,
+                            &mut il,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            Stmt::TryRecover {
+                retries,
+                body,
+                err_var,
+                recover_body,
+                ..
+            } => {
+                if let Some(r) = retries {
+                    self.collect_func_expr_io(
+                        r,
+                        module_scope,
+                        target_alias,
+                        local_names,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                let mut bl = local_names.clone();
+                for s in body {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut bl,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                if let Some(rb) = recover_body {
+                    let mut rl = local_names.clone();
+                    if let Some(ev) = err_var {
+                        rl.insert(ev.clone());
+                    }
+                    for s in rb {
+                        self.collect_func_stmt_io(
+                            s,
+                            module_scope,
+                            target_alias,
+                            &mut rl,
+                            reads,
+                            writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_func_lvalue(
+        &self,
+        expr: &Expr,
+        module_scope: Option<&str>,
+        target_alias: Option<(&str, &str)>,
+        local_names: &BTreeSet<String>,
+    ) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if local_names.contains(name) {
+                    return None;
+                }
+                if let Some((alias, bound)) = target_alias {
+                    if name == alias {
+                        return Some(bound.to_string());
+                    }
+                }
+                if self.declared_boundaries.contains(name) {
+                    return Some(name.clone());
+                }
+                if let Some(scope) = module_scope {
+                    return Some(format!("{scope}.{name}"));
+                }
+                Some(self.resolve_symbol(name))
+            }
+            ExprKind::Member { .. } => {
+                let parts = extract_member_chain(expr)?;
+                if local_names.contains(&parts[0]) {
+                    return None;
+                }
+                if let Some((alias, bound)) = target_alias {
+                    if parts[0] == alias {
+                        return if parts.len() == 1 {
+                            Some(bound.to_string())
+                        } else {
+                            Some(format!("{bound}.{}", parts[1..].join(".")))
+                        };
+                    }
+                }
+                if !self.declared_boundaries.contains(&parts[0]) {
+                    if let Some(scope) = module_scope {
+                        return Some(format!("{scope}.{}", parts.join(".")));
+                    }
+                }
+                Some(self.expand_this_path(&parts.join(".")))
+            }
+            ExprKind::Index { target, .. } => {
+                self.resolve_func_lvalue(target, module_scope, target_alias, local_names)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_func_expr_io(
+        &self,
+        expr: &Expr,
+        module_scope: Option<&str>,
+        target_alias: Option<(&str, &str)>,
+        local_names: &BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+        writes: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+    ) {
+        match &expr.kind {
+            ExprKind::Literal(_) => {}
+            ExprKind::Ident(_) | ExprKind::Member { .. } => {
+                if let Some(p) =
+                    self.resolve_func_lvalue(expr, module_scope, target_alias, local_names)
+                {
+                    reads.insert(p);
+                }
+            }
+            ExprKind::Assign { op, target, value } => {
+                if let Some(p) =
+                    self.resolve_func_lvalue(target, module_scope, target_alias, local_names)
+                {
+                    writes.insert(p.clone());
+                    if *op != AssignOp::Assign {
+                        reads.insert(p);
+                    }
+                }
+                self.collect_func_expr_io(
+                    value,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+            }
+            ExprKind::Binary { op, left, right } => {
+                if *op == BinaryOp::StreamOut {
+                    if let Some(p) =
+                        self.resolve_func_lvalue(left, module_scope, target_alias, local_names)
+                    {
+                        writes.insert(p);
+                    }
+                }
+                self.collect_func_expr_io(
+                    left,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+                self.collect_func_expr_io(
+                    right,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+            }
+            ExprKind::Unary { expr: inner, .. } => {
+                self.collect_func_expr_io(
+                    inner,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+            }
+            ExprKind::Index { target, index } => {
+                self.collect_func_expr_io(
+                    target,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+                self.collect_func_expr_io(
+                    index,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+            }
+            ExprKind::Call { callee, args } => {
+                for a in args {
+                    self.collect_func_expr_io(
+                        a,
+                        module_scope,
+                        target_alias,
+                        local_names,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if !local_names.contains(fn_name) {
+                        if let Some(f) = self.script_funcs.get(fn_name).cloned() {
+                            let key = format!("fn:{fn_name}");
+                            if visited.insert(key) {
+                                self.collect_func_body_io(&f, None, None, reads, writes, visited);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Message {
+                target,
+                qualifier,
+                selector,
+                args,
+            } => {
+                for a in args {
+                    self.collect_func_expr_io(
+                        a,
+                        module_scope,
+                        target_alias,
+                        local_names,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+                if let Some(tp) =
+                    self.resolve_func_lvalue(target, module_scope, target_alias, local_names)
+                {
+                    self.collect_message_effect(
+                        &tp,
+                        qualifier.as_deref(),
+                        selector,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            ExprKind::Array(elems) => {
+                for e in elems {
+                    self.collect_func_expr_io(
+                        e,
+                        module_scope,
+                        target_alias,
+                        local_names,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            ExprKind::PipeRecover {
+                expr,
+                err_var,
+                recover_body,
+            } => {
+                self.collect_func_expr_io(
+                    expr,
+                    module_scope,
+                    target_alias,
+                    local_names,
+                    reads,
+                    writes,
+                    visited,
+                );
+                let mut rl = local_names.clone();
+                if let Some(ev) = err_var {
+                    rl.insert(ev.clone());
+                }
+                for s in recover_body {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut rl,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1293,29 +2078,54 @@ impl IrBuilder {
             })
             .collect();
 
-        // Build Promise DAG dependencies from prior writers / strict locks
+        // Build Promise DAG dependencies from prior writers (RAW/WAW), prior readers (WAR),
+        // and strict locks, accounting for parent/child boundary containment (`paths_overlap`).
         let mut deps = BTreeSet::new();
         for p in reads.iter().chain(writes.iter()) {
-            if let Some(&prev) = self.last_writer.get(p) {
-                if prev != id {
+            for (writer_path, &prev) in &self.last_writer {
+                if prev != id && paths_overlap(p, writer_path) {
                     deps.insert(prev);
                 }
             }
             let boundary = parent_boundary(p);
-            if let Some(&prev) = self.last_strict.get(&boundary) {
-                if prev != id {
+            for (strict_path, &prev) in &self.last_strict {
+                if prev != id
+                    && (paths_overlap(p, strict_path) || paths_overlap(&boundary, strict_path))
+                {
                     deps.insert(prev);
                 }
             }
-            if let Some(&prev) = self.last_strict.get(p) {
-                if prev != id {
-                    deps.insert(prev);
+        }
+        // WAR (Write-After-Read): writers must wait for all overlapping prior readers to complete
+        for p in &writes {
+            for (reader_path, reader_ids) in &self.last_reader {
+                if paths_overlap(p, reader_path) {
+                    for &prev in reader_ids {
+                        if prev != id {
+                            deps.insert(prev);
+                        }
+                    }
                 }
             }
         }
 
         for p in &writes {
+            // Clear reader sets subsumed by this new write
+            let overlapped_readers: Vec<String> = self
+                .last_reader
+                .keys()
+                .filter(|rp| paths_overlap(p, rp))
+                .cloned()
+                .collect();
+            for rp in overlapped_readers {
+                self.last_reader.remove(&rp);
+            }
             self.last_writer.insert(p.clone(), id);
+        }
+        for p in &reads {
+            if !writes.contains(p) {
+                self.last_reader.entry(p.clone()).or_default().insert(id);
+            }
         }
         if modifiers.strict {
             for lock in &lock_targets {
@@ -1524,6 +2334,55 @@ fn parent_boundary(path: &str) -> String {
         Some((parent, _)) if !parent.is_empty() => parent.to_string(),
         _ => path.to_string(),
     }
+}
+
+/// Returns true if two canonical boundary/variable paths are identical or one is an ancestor of the other.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Known pure read-only L5 built-ins and pure native namespaces that do not mutate `target_path`.
+fn is_pure_readonly_message(
+    target_path: &str,
+    qualifier: Option<&[String]>,
+    selector: &str,
+) -> bool {
+    if matches!(
+        target_path,
+        "muton.math" | "muton.str" | "muton.time" | "muton.env"
+    ) {
+        return true;
+    }
+    if target_path == "muton.json"
+        && matches!(selector, "from_text" | "to_text" | "is_null" | "or_else" | "NULL")
+    {
+        return true;
+    }
+    if qualifier.is_none()
+        && matches!(
+            selector,
+            "ls" | "objects"
+                | "count"
+                | "keys"
+                | "len"
+                | "is_frozen"
+                | "serialize"
+                | "uml"
+                | "ir"
+                | "integer"
+                | "float"
+                | "string"
+                | "bool"
+                | "array"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 fn extract_member_chain(expr: &Expr) -> Option<Vec<String>> {
