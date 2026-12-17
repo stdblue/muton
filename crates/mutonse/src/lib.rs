@@ -4845,4 +4845,35 @@ stdout << c << "|" << d << "|" << e << endl;
         assert!(leak_res.is_err());
         assert!(leak_res.unwrap_err().to_string().contains("undefined variable 'secret'"));
     }
+
+    #[test]
+    fn issue_29_serialize_file_roundtrip_respects_fs_dependency_order() {
+        let tmp = std::env::temp_dir().join(format!(
+            "muton_issue29_roundtrip_{}.bin",
+            Engine::generate_id()
+        ));
+        let path_str = tmp.to_string_lossy().replace('\\', "/");
+
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        // Run multiple times from a clean non-existent file to verify zero race condition
+        for _ in 0..5 {
+            let _ = fs::remove_file(&tmp);
+            let engine = Engine::new("local");
+            engine.add_search_path(&std_dir);
+            let out = engine
+                .run_source(&format!(
+                    r#"
+                    import muton.serializable;
+                    o {{ var n = 5; var s = "a"; }}
+                    o:serialize("binary", "{path_str}");
+                    p {{ var n = 0; var s = ""; }}
+                    p:restore("{path_str}");
+                    stdout << p.n << p.s;
+                    "#
+                ))
+                .unwrap();
+            assert_eq!(out.stdout, "5a");
+        }
+        let _ = fs::remove_file(&tmp);
+    }
 }
