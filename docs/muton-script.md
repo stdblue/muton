@@ -85,7 +85,6 @@ stdout << count;
 ## 3. 変数宣言とスコープ規則
 
 - **`var` 宣言**: 現在のブロック（メモリバウンダリー）上に新しい変数を作成する。
-  - トップレベルの一時変数は `mutonse.<engine_id>.<anonymous_script_GUID>.<var>` として生成され、スクリプト実行後に解放される。
   - ブロック内で `var` 宣言した変数は `...<anonymous_object_id>.<var>` としてそのブロック固有の変数となる。
   - **非 `null` 保証と初期化必須（[ADR-011](design-decisions.md)）**: 言語コアには `null` リテラル・`null` 型・Nullable 注釈（`T?`）・`?.` 演算子が存在しない。プリミティブ型は `integer`, `float`, `string`, `bool`, `array` の 5 種類に純化され、`var` / `const` / `define` の変数宣言では常に `= <初期値>` の指定が必須となる。また、値を返さない `func` の戻り値を変数代入や式評価に使用すると Fail-Fast となる。
   - 変数宣言（`var` / `const` / `define`）の初期化演算子は **`=` のみ** とし、ストリーム演算子（`<<` / `>>`）は宣言構文には適用されない（例: `var buff = stdin;` は可、`var buff << stdin;` は構文エラー）。
