@@ -72,6 +72,15 @@
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 22 | 未定義関数のエラーに AST の Debug 表現が出る | `tests/concept/failfast_undefined_function_message.mtn` | `nosuch` と行番号を含み `Expr {` を含まない | `undefined function 'Expr { kind: Ident("nosuch"), span: ...` | する |
 
+## 仕様適合チェックで見つかった障害（2026-12-17、`63eabe4`）
+
+`tests/run.sh` は 1 ファイル単位のため、複数スクリプトを同じエンジンで続けて実行する再現は Rust（`Engine::run_source` を 2 回呼ぶ）で行った。
+
+| # | 障害 | 再現手順 | 期待（ADR-015「1 ファイル＝1 バウンダリー」、仕様 5.4 内→外解決） | `63eabe4` での結果 | 再現 |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 23 | ファイル内で宣言したバウンダリーがファイルバウンダリーの下ではなくルートに置かれる | script_1: `var bonus = 1;` `bank { var balance = 0; func deposit(n) { balance += n + bonus; } }` | `script_1.bank.balance` | `bank.balance`（ルート）。script_2 で同名 `bank` を定義しても同じ `bank` に入る | する |
+| 24 | func の自由変数が定義元ファイルではなく呼び出し側スクリプトで解決される | 上の script_1 の後に script_2: `var bonus = 1000;` を実行し、(1) `handle_remote_call("bank", "deposit", [1])`、(2) script_2 内で `bank:deposit(1);`、(3) `bonus` の無い script_3 から `bank:deposit(1);` | 3 通りとも `script_1.bonus` を読み balance = 2 | (1) 1001、(2) 1001、(3) `undefined variable 'bonus'` | する。うぇね決定（2026-12-17）: 定義したファイルで静的に解決する |
+
 ## 再確認の手順
 
 ```sh
