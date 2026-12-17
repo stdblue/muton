@@ -4778,4 +4778,71 @@ stdout << c << "|" << d << "|" << e << endl;
             .unwrap();
         assert_eq!(sc_out.stdout, "false|true");
     }
+
+    #[test]
+    fn issue_28_func_free_var_resolution_shadowing_and_isolation() {
+        // 1. Free variable read inside a `{ ... }` block (tests/functional/concurrency/func_free_var.mtn)
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                var c = 5;
+                func f(n) { return n + c; }
+                { stdout << f(1); }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "6");
+
+        // 2. Free variable mutation across blocks, parameter shadowing, and func-local var shadowing
+        let engine2 = Engine::new("local");
+        let out2 = engine2
+            .run_source(
+                r#"
+                var c = 10;
+                func bump(d) { c += d; return c; }
+                func shadow_param(c) { return c * 2; }
+                func shadow_local() { var c = 99; return c; }
+                { bump(5); }
+                { bump(3); }
+                { stdout << c << "|" << shadow_param(4) << "|" << shadow_local() << "|" << c; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out2.stdout, "18|8|99|18");
+
+        // 3. Module method prefers its own member over same-named script var, and falls back to script free var
+        let engine3 = Engine::new("local");
+        let out3 = engine3
+            .run_source(
+                r#"
+                var balance = 100;
+                var bonus = 7;
+                bank {
+                    var balance = 10;
+                    func deposit(n) {
+                        balance += n + bonus;
+                    }
+                }
+                { bank:deposit(3); }
+                { stdout << bank.balance << "|" << balance; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out3.stdout, "20|100");
+
+        // 4. Caller-block local variable must not leak into `func` body
+        let engine4 = Engine::new("local");
+        let leak_res = engine4.run_source(
+            r#"
+            func read_secret() { return secret; }
+            {
+                var secret = 42;
+                stdout << read_secret();
+            }
+            "#,
+        );
+        assert!(leak_res.is_err());
+        assert!(leak_res.unwrap_err().to_string().contains("undefined variable 'secret'"));
+    }
 }

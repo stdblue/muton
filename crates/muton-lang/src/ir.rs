@@ -209,6 +209,9 @@ struct IrBuilder {
     /// Declared root/full boundary names (from `Item::Module`) so single-ident references
     /// like `bank` resolve canonically to `"bank"` instead of `mutonse.<eng>.<script>.bank`.
     declared_boundaries: BTreeSet<String>,
+    /// Declared member paths inside modules (e.g. `"bank.balance"`) so module-scoped `func`s
+    /// distinguish own members from script-scope free variables (Issue #28).
+    module_members: BTreeSet<String>,
     /// L1 module-scoped `func` definitions in this script: `(module_path, func_name) -> FuncDecl`
     module_funcs: BTreeMap<(String, String), FuncDecl>,
     /// L2/L3 standalone `func` definitions in this script: `func_name -> FuncDecl`
@@ -235,6 +238,7 @@ impl IrBuilder {
             script_vars: BTreeMap::new(),
             per_var_spaces: BTreeSet::new(),
             declared_boundaries: BTreeSet::new(),
+            module_members: BTreeSet::new(),
             module_funcs: BTreeMap::new(),
             script_funcs: BTreeMap::new(),
             last_writer: BTreeMap::new(),
@@ -333,9 +337,17 @@ impl IrBuilder {
                         self.declared_boundaries.insert(root.clone());
                     }
                     for sub in nested {
-                        if let Item::Func(f) = sub {
-                            self.module_funcs
-                                .insert((full_name.clone(), f.name.clone()), f.clone());
+                        match sub {
+                            Item::Func(f) => {
+                                self.module_funcs
+                                    .insert((full_name.clone(), f.name.clone()), f.clone());
+                            }
+                            Item::Stmt(Stmt::VarDecl(decl)) | Item::Stmt(Stmt::Define(decl)) => {
+                                for b in &decl.bindings {
+                                    self.module_members.insert(format!("{full_name}.{}", b.name));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     self.precollect_items(&full_path, nested);
@@ -1863,7 +1875,12 @@ impl IrBuilder {
                     return Some(name.clone());
                 }
                 if let Some(scope) = module_scope {
-                    return Some(format!("{scope}.{name}"));
+                    let member_path = format!("{scope}.{name}");
+                    if self.module_members.contains(&member_path)
+                        || !self.script_vars.contains_key(name)
+                    {
+                        return Some(member_path);
+                    }
                 }
                 Some(self.resolve_symbol(name))
             }
