@@ -43,7 +43,7 @@ unwarded fast.pool
 
 ### 1.1 ファイルヘッダディレクティブ（`//! muton:...`）
 
-スクリプトファイルの**先頭**（空行・1 行目の `#!` シバンを除くコード本体開始前）に `//! muton:<key> <value>` 形式でファイル属性を宣言できます。コード本体が始まった後に現れる `//!` は通常の行コメントとして無視されます。
+スクリプトファイルの**先頭**（空行・1 行目の `#!` シバンを除くコード本体開始前）に `//! muton:<key> <value>` 形式でファイル属性を宣言できます。値を取らないフラグ（`//! muton:warding` / `//! muton:unwarded`）は `//! muton:<key>` だけで書きます。コード本体が始まった後に現れる `//!` は通常の行コメントとして無視されます。
 
 ```mutons
 //! muton:version 0.1.0
@@ -59,6 +59,7 @@ stdout << count;
 | `//! muton:version <MAJOR.MINOR.PATCH>` | スクリプトが要求する muton エンジンバージョン | 実行中の `mutonse` とメジャーバージョンが異なる、または要求バージョンの方が新しい場合は実行前に `VersionMismatch` で Fail-Fast します |
 | `//! muton:encoding <enc>`（別名: `codepage`） | ソースファイルの文字エンコーディング | `utf-8`（既定・BOM 自動除去）、`ascii`、`latin1`（`iso-8859-1`）をサポート。未対応エンコーディングは Fail-Fast します |
 | `//! muton:boundary <dotted.name>` | スクリプトファイル自身のメモリバウンダリー名 | 省略時は匿名 `script_<n>`。指定するとトップレベル変数が `mutonse.<engine_id>.<boundary>.<var>` に配置されます |
+| `//! muton:warding` / `//! muton:unwarded`（値なし） | ファイルバウンダリー自身のロック粒度 | 省略時は `warding`（親バウンダリー全体を一体として保護し、トップレベル変数に触れるブロックはソース順に実行）。`unwarded` を指定すると、バウンダリー宣言の `unwarded name { }` と同じく変数ごとのロックになり、別々のトップレベル変数だけに触れるブロックは並列に実行できる（[mutonse.md 4.2](mutonse.md)）。両方を指定すると Fail-Fast。同じ `//! muton:boundary` を共有するファイル同士で指定が食い違う場合は、後から読み込んだスクリプトの読み込み時にエラーとする |
 
 未知の `//! muton:*` ディレクティブや不正なバウンダリー名は構文解析前にエラー（Fail-Fast）となります。
 
