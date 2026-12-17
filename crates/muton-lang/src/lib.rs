@@ -672,4 +672,37 @@ stdout << bank.balance << endl;
         // Block 6: `stdout << bank.balance` -> RAW dependency on Block 5
         assert!(ir.blocks[6].depends_on.contains(&5));
     }
+
+    #[test]
+    fn ir_collects_io_inside_nested_for_foreach_dowhile_and_var_issue26() {
+        let src = r#"
+var c = 0;
+var arr = [1, 2, 3];
+{ for (var i = 0; i < 3; i += 1) { c += 1; } }
+{ foreach (var x in arr) { var tmp = c; c = tmp + x; } }
+{ do { c += 1; } while (c < 10); }
+stdout << c << endl;
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s26");
+        assert_eq!(ir.blocks.len(), 5);
+        // Block 1 (`{ for ... }`) reads & writes `c`, depends on Block 0, does NOT leak loop var `i`
+        assert!(ir.blocks[1].inputs.contains(&"mutonse.eng0.s26.c".to_string()));
+        assert!(ir.blocks[1].outputs.contains(&"mutonse.eng0.s26.c".to_string()));
+        assert!(!ir.blocks[1].inputs.iter().any(|p| p.ends_with(".i")));
+        assert_eq!(ir.blocks[1].depends_on, vec![0]);
+
+        // Block 2 (`{ foreach ... }`) reads `arr` and reads/writes `c`, does NOT leak `x` or `tmp`
+        assert!(ir.blocks[2].inputs.contains(&"mutonse.eng0.s26.arr".to_string()));
+        assert!(ir.blocks[2].outputs.contains(&"mutonse.eng0.s26.c".to_string()));
+        assert!(!ir.blocks[2].inputs.iter().any(|p| p.ends_with(".x") || p.ends_with(".tmp")));
+        assert!(ir.blocks[2].depends_on.contains(&1));
+
+        // Block 3 (`{ do ... while ... }`) reads/writes `c`, depends on Block 2
+        assert!(ir.blocks[3].outputs.contains(&"mutonse.eng0.s26.c".to_string()));
+        assert!(ir.blocks[3].depends_on.contains(&2));
+
+        // Block 4 (`stdout << c`) depends on Block 3
+        assert!(ir.blocks[4].depends_on.contains(&3));
+    }
 }

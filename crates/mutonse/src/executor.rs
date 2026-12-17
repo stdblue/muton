@@ -830,6 +830,51 @@ impl<'f> ExecContext<'f> {
                 }
                 Ok(ControlFlow::Normal)
             }
+            Stmt::DoWhile {
+                body, condition, ..
+            } => {
+                const MAX_NESTED: usize = 100_000;
+                let mut iters = 0;
+                loop {
+                    std::thread::yield_now();
+                    iters += 1;
+                    if iters > MAX_NESTED {
+                        return Err(RuntimeError::with_code(
+                            "runtime.loop_limit",
+                            "nested do-while loop exceeded iteration limit",
+                        ));
+                    }
+                    let mut should_break = false;
+                    let mut continued = false;
+                    for s in body {
+                        match self.exec_stmt(s)? {
+                            ControlFlow::Normal => {}
+                            ControlFlow::Continue => {
+                                continued = true;
+                                break;
+                            }
+                            ControlFlow::Break | ControlFlow::Eof => {
+                                should_break = true;
+                                break;
+                            }
+                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                        }
+                    }
+                    if should_break {
+                        break;
+                    }
+                    // ADR-014: `do-while` is sugar for `loop { body condition cond; }`,
+                    // so `continue` skips trailing condition and jumps to the loop header.
+                    if continued {
+                        continue;
+                    }
+                    let cond_val = self.eval_expr(condition)?;
+                    if !expect_bool(&cond_val, "do-while condition")? {
+                        break;
+                    }
+                }
+                Ok(ControlFlow::Normal)
+            }
             Stmt::For {
                 init,
                 condition,
@@ -1013,9 +1058,6 @@ impl<'f> ExecContext<'f> {
                     None => Err(final_err),
                 }
             }
-            other => Err(RuntimeError::new(format!(
-                "nested statement not yet supported inside block body: {other:?}"
-            ))),
         }
     }
 

@@ -3596,6 +3596,26 @@ stdout << bank.balance << endl;
     }
 
     #[test]
+    fn nested_for_foreach_dowhile_and_var_outer_io_issue26() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+var c = 0;
+var d = 0;
+var e = 0;
+var arr = [1, 2, 3];
+{ for (var i = 0; i < 3; i += 1) { c += 1; } }
+{ foreach (var x in arr) { var tmp = d; d = tmp + x; } }
+{ do { e += 1; } while (e < 4); }
+stdout << c << "|" << d << "|" << e << endl;
+"#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout.trim(), "3|6|4");
+    }
+
+    #[test]
     fn muton_math_native_library_scalar_stats_and_pipeline_recover() {
         let engine = Engine::new("local");
         let out = engine

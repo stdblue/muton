@@ -1041,14 +1041,51 @@ impl IrBuilder {
         reads: &mut BTreeSet<String>,
         writes: &mut BTreeSet<String>,
     ) {
+        let mut scoped_locals = local_names.clone();
+        self.collect_stmt_io_scoped(stmt, &mut scoped_locals, reads, writes);
+    }
+
+    fn collect_stmt_list_io(
+        &self,
+        stmts: &[Stmt],
+        parent_locals: &BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+        writes: &mut BTreeSet<String>,
+    ) {
+        let mut scoped_locals = parent_locals.clone();
+        for s in stmts {
+            self.collect_stmt_io_scoped(s, &mut scoped_locals, reads, writes);
+        }
+    }
+
+    /// Exhaustively collects external `[in]` / `[out]` paths for any nested statement,
+    /// maintaining child-scope `local_names` so inner `var` / `define` / `for` / `foreach`
+    /// bindings are tracked accurately (Issue #26).
+    fn collect_stmt_io_scoped(
+        &self,
+        stmt: &Stmt,
+        local_names: &mut BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+        writes: &mut BTreeSet<String>,
+    ) {
         match stmt {
+            Stmt::VarDecl(decl) | Stmt::Define(decl) => {
+                for b in &decl.bindings {
+                    if let Some(init_expr) = &b.init {
+                        self.collect_expr_io(init_expr, local_names, reads, writes);
+                    }
+                    if !b.name.contains('.') {
+                        local_names.insert(b.name.clone());
+                    }
+                }
+            }
             Stmt::Expr { expr, .. } | Stmt::Condition { expr, .. } => {
                 self.collect_expr_io(expr, local_names, reads, writes);
             }
-            Stmt::Return {
-                value: Some(expr), ..
-            } => {
-                self.collect_expr_io(expr, local_names, reads, writes);
+            Stmt::Return { value, .. } => {
+                if let Some(expr) = value {
+                    self.collect_expr_io(expr, local_names, reads, writes);
+                }
             }
             Stmt::Bail { args, .. } => {
                 for expr in args {
@@ -1070,20 +1107,14 @@ impl IrBuilder {
                             }
                         }
                     }
-                    for s in &case.body {
-                        self.collect_stmt_io(s, local_names, reads, writes);
-                    }
+                    self.collect_stmt_list_io(&case.body, local_names, reads, writes);
                 }
                 if let Some(def) = default {
-                    for s in def {
-                        self.collect_stmt_io(s, local_names, reads, writes);
-                    }
+                    self.collect_stmt_list_io(def, local_names, reads, writes);
                 }
             }
             Stmt::Block { stmts, .. } | Stmt::Loop { body: stmts, .. } => {
-                for s in stmts {
-                    self.collect_stmt_io(s, local_names, reads, writes);
-                }
+                self.collect_stmt_list_io(stmts, local_names, reads, writes);
             }
             Stmt::TryRecover {
                 retries,
@@ -1095,17 +1126,13 @@ impl IrBuilder {
                 if let Some(r) = retries {
                     self.collect_expr_io(r, local_names, reads, writes);
                 }
-                for s in body {
-                    self.collect_stmt_io(s, local_names, reads, writes);
-                }
+                self.collect_stmt_list_io(body, local_names, reads, writes);
                 if let Some(rbody) = recover_body {
                     let mut r_locals = local_names.clone();
                     if let Some(ev) = err_var {
                         r_locals.insert(ev.clone());
                     }
-                    for s in rbody {
-                        self.collect_stmt_io(s, &r_locals, reads, writes);
-                    }
+                    self.collect_stmt_list_io(rbody, &r_locals, reads, writes);
                 }
             }
             Stmt::While {
@@ -1115,9 +1142,50 @@ impl IrBuilder {
                 condition, body, ..
             } => {
                 self.collect_expr_io(condition, local_names, reads, writes);
-                for s in body {
-                    self.collect_stmt_io(s, local_names, reads, writes);
+                self.collect_stmt_list_io(body, local_names, reads, writes);
+            }
+            Stmt::For {
+                init,
+                condition,
+                post,
+                body,
+                ..
+            } => {
+                let mut for_locals = local_names.clone();
+                match init {
+                    ForInit::VarDecl(decl) => {
+                        for b in &decl.bindings {
+                            if let Some(init_expr) = &b.init {
+                                self.collect_expr_io(init_expr, &for_locals, reads, writes);
+                            }
+                            if !b.name.contains('.') {
+                                for_locals.insert(b.name.clone());
+                            }
+                        }
+                    }
+                    ForInit::Expr(expr) => {
+                        self.collect_expr_io(expr, &for_locals, reads, writes);
+                    }
+                    ForInit::Empty => {}
                 }
+                if let Some(cond) = condition {
+                    self.collect_expr_io(cond, &for_locals, reads, writes);
+                }
+                if let Some(p) = post {
+                    self.collect_expr_io(p, &for_locals, reads, writes);
+                }
+                self.collect_stmt_list_io(body, &for_locals, reads, writes);
+            }
+            Stmt::ForEach {
+                ident,
+                iterable,
+                body,
+                ..
+            } => {
+                self.collect_expr_io(iterable, local_names, reads, writes);
+                let mut fe_locals = local_names.clone();
+                fe_locals.insert(ident.clone());
+                self.collect_stmt_list_io(body, &fe_locals, reads, writes);
             }
             Stmt::If {
                 condition,
@@ -1127,22 +1195,16 @@ impl IrBuilder {
                 ..
             } => {
                 self.collect_expr_io(condition, local_names, reads, writes);
-                for s in then_body {
-                    self.collect_stmt_io(s, local_names, reads, writes);
-                }
+                self.collect_stmt_list_io(then_body, local_names, reads, writes);
                 for (c, b) in else_ifs {
                     self.collect_expr_io(c, local_names, reads, writes);
-                    for s in b {
-                        self.collect_stmt_io(s, local_names, reads, writes);
-                    }
+                    self.collect_stmt_list_io(b, local_names, reads, writes);
                 }
                 if let Some(eb) = else_body {
-                    for s in eb {
-                        self.collect_stmt_io(s, local_names, reads, writes);
-                    }
+                    self.collect_stmt_list_io(eb, local_names, reads, writes);
                 }
             }
-            _ => {}
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Empty(_) => {}
         }
     }
 
