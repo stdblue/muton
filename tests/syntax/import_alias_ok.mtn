@@ -1,0 +1,3 @@
+// 目的: import ... as（ADR-003）が構文として受理されること
+// 状態: FAIL (v0.1.3: expected ';', found 'as')
+import muton.str as s;

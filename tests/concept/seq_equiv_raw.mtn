@@ -1,0 +1,9 @@
+// 目的: 書き→読み（RAW）を交互に行うブロックがスクリプト順に逐次実行されること（BoC 規則、warding 変数）
+// 状態: FAIL (v0.1.3: "23" と "33" が約半々で混在)
+var x = 1;
+var log = "";
+{ x = 2; }
+{ log = log + x:string; }
+{ x = 3; }
+{ log = log + x:string; }
+stdout << log << endl;

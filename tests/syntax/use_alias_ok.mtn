@@ -1,0 +1,3 @@
+// 目的: use ... as（ADR-003）が構文として受理されること
+// 状態: FAIL (v0.1.3: expected ';', found 'muton')
+use muton.str as s;
