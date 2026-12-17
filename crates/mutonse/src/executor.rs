@@ -243,9 +243,24 @@ pub fn execute_direct_message(
     funcs: &FuncRegistry,
     stdio: &StdioContext,
 ) -> Result<(Value, BTreeMap<String, Value>), RuntimeError> {
+    let engine_ns_prefix = format!("mutonse.{engine_id}.");
+    let mut external_name_map: HashMap<String, String> = HashMap::new();
+    for path in working_copy.keys() {
+        if let Some(after_engine) = path.strip_prefix(&engine_ns_prefix) {
+            if let Some((_, short)) = after_engine.split_once('.') {
+                if !short.contains('.') {
+                    external_name_map.insert(short.to_string(), path.clone());
+                }
+            }
+        } else if !path.contains('.') {
+            external_name_map.insert(path.clone(), path.clone());
+        }
+    }
     let mut ctx = ExecContext {
         memory: working_copy,
         name_map: HashMap::new(),
+        external_name_map,
+        in_func: false,
         target_alias: None,
         module_scope: None,
         funcs,
@@ -283,11 +298,22 @@ pub fn execute_block(
     funcs: &FuncRegistry,
     stdio: &StdioContext,
 ) -> Result<BlockExecResult, RuntimeError> {
+    let engine_ns_prefix = format!("mutonse.{engine_id}.");
+    let mut external_name_map: HashMap<String, String> = HashMap::new();
     let mut name_map: HashMap<String, String> = HashMap::new();
     let mut pending_consts: BTreeSet<String> = BTreeSet::new();
 
     // Map short names of [in] / [out] external paths first
     for path in block.inputs.iter().chain(block.outputs.iter()) {
+        if let Some(after_engine) = path.strip_prefix(&engine_ns_prefix) {
+            if let Some((_, short)) = after_engine.split_once('.') {
+                if !short.contains('.') {
+                    external_name_map.insert(short.to_string(), path.clone());
+                }
+            }
+        } else if !path.contains('.') {
+            external_name_map.insert(path.clone(), path.clone());
+        }
         if let Some((_, short)) = path.rsplit_once('.') {
             name_map.insert(short.to_string(), path.clone());
         } else {
@@ -311,6 +337,8 @@ pub fn execute_block(
     let mut ctx = ExecContext {
         memory: working_copy,
         name_map,
+        external_name_map,
+        in_func: false,
         target_alias: None,
         module_scope: None,
         funcs,
@@ -409,6 +437,10 @@ pub fn execute_block(
 struct ExecContext<'f> {
     memory: BTreeMap<String, Value>,
     name_map: HashMap<String, String>,
+    /// Script-scope / external short-name mappings inherited by `func` invocations (Issue #28)
+    external_name_map: HashMap<String, String>,
+    /// True while executing inside a `func` frame so `var` declarations always bind function-locally
+    in_func: bool,
     /// Generic `<T>` target binding inside a standalone `func Name<T>` (e.g. `("T", "SampleB")`)
     target_alias: Option<(String, String)>,
     /// Module scope inside a module-scoped `func` (e.g. `Some("SampleA")`)
@@ -453,13 +485,18 @@ impl<'f> ExecContext<'f> {
                     }
                 }
                 if let Some(mapped) = self.name_map.get(name) {
-                    return Ok(mapped.clone());
+                    if mapped.starts_with("__arg.") {
+                        return Ok(mapped.clone());
+                    }
                 }
                 if let Some(mod_ns) = &self.module_scope {
                     let candidate = format!("{mod_ns}.{name}");
                     if self.memory.contains_key(&candidate) {
                         return Ok(candidate);
                     }
+                }
+                if let Some(mapped) = self.name_map.get(name) {
+                    return Ok(mapped.clone());
                 }
                 Ok(name.clone())
             }
@@ -513,12 +550,18 @@ impl<'f> ExecContext<'f> {
                             ),
                         ));
                     }
-                    let path = match self.name_map.get(&b.name) {
-                        Some(p) => p.clone(),
-                        None => {
-                            let local = format!("__arg.{}", b.name);
-                            self.name_map.insert(b.name.clone(), local.clone());
-                            local
+                    let path = if self.in_func {
+                        let local = format!("__arg.{}", b.name);
+                        self.name_map.insert(b.name.clone(), local.clone());
+                        local
+                    } else {
+                        match self.name_map.get(&b.name) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let local = format!("__arg.{}", b.name);
+                                self.name_map.insert(b.name.clone(), local.clone());
+                                local
+                            }
                         }
                     };
                     if let Some(hint) = &b.type_hint {
@@ -2023,7 +2066,7 @@ impl<'f> ExecContext<'f> {
         }
 
         let mut child_memory = self.memory.clone();
-        let mut child_name_map = HashMap::new();
+        let mut child_name_map = self.external_name_map.clone();
         let mut child_type_constraints = HashMap::new();
         for (param, val) in func.params.iter().zip(args.iter()) {
             let local_key = format!("__arg.{}", param.name);
@@ -2050,6 +2093,8 @@ impl<'f> ExecContext<'f> {
         let mut child = ExecContext {
             memory: child_memory,
             name_map: child_name_map,
+            external_name_map: self.external_name_map.clone(),
+            in_func: true,
             target_alias,
             module_scope,
             funcs: self.funcs,
