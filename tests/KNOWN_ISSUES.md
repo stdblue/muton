@@ -2,15 +2,17 @@
 
 障害対応の作業リストです。各障害に、再現できるスクリプトを対応付けています。
 
-- 確認対象: master `b1d66e5`（2026-12-17、#24 の RAW/WAW/WAR 依存構築を含む）。初回確認は `b285de9`（v0.1.3 と同じコード）。
+- 確認対象: master `4cfa6b1`（2026-12-17、#26 ネスト for/foreach/var の I/O 収集を含む）。過去の確認: `b285de9`（v0.1.3 と同じコード）、`b1d66e5`。
 - 確認環境: Linux x86_64、4 コア、`cargo build --release -p muton-cli`
 - 「再現」欄の回数は、同じスクリプトを続けて実行したときの結果の内訳です。非決定的な障害は `tests/run.sh -n 20` で確認してください。
 - ★ は今回新しく追加した再現スクリプトです。
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 
-全体: `tests/` 111 件中 83 PASS / 28 FAIL（`b285de9` では 77 / 34）。28 件はすべて下表の未解消の障害に対応。
+全体: `tests/` 111 件中 90 PASS / 21 FAIL（`b285de9` 77 / 34、`b1d66e5` 83 / 28）。21 件はすべて下表の未解消の障害に対応。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。仕様書の記述は未修正）。下表の解消行は 100 回実行して全回一致を確認した結果です。
+
+`4cfa6b1` で解消: #3。再現スクリプト 8 本を各 50 回実行して全回一致。
 
 ## A. データ消失・非決定（並列の正しさ）
 
@@ -18,7 +20,7 @@
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 1 | func 経由の副作用がロック外で更新され、加算が消える | `tests/concept/seq_equiv_func_effect.mtn`<br>`examples/llm/pending/func_effect_in_blocks.mtn` | 20<br>5 | 100 回中 100 回 20<br>100 回中 100 回 5 | 解消（b1d66e5） |
 | 2 | WAR（読んでから書く）の順序が非決定 | `tests/concept/seq_equiv_war.mtn`<br>`examples/llm/pending/read_then_write_order.mtn` | 10 | 100 回中 100 回 10（両方） | 解消（b1d66e5） |
-| 3 | ブロック内 for/foreach・入れ子 var が外側変数を収集しない。単純名は `undefined variable`、修飾パスは書き込みが黙って消える | 単純名: `tests/functional/concurrency/block_for_outer_var.mtn`、`block_foreach_outer_var.mtn`、`nested_var_init_reads_outer.mtn`、`tests/concept/seq_equiv_mixed_blocks.mtn`、`examples/llm/pending/loop_in_block.mtn`<br>修飾パス: `tests/functional/concurrency/independent_boundary_loops.mtn`、`same_boundary_loops.mtn`、`tests/load/many_boundaries_200.mtn` | 外側変数に反映 | 単純名: 毎回 `undefined variable`<br>修飾パス: 毎回 0 | する |
+| 3 | ブロック内 for/foreach・入れ子 var が外側変数を収集しない。単純名は `undefined variable`、修飾パスは書き込みが黙って消える | 単純名: `tests/functional/concurrency/block_for_outer_var.mtn`、`block_foreach_outer_var.mtn`、`nested_var_init_reads_outer.mtn`、`tests/concept/seq_equiv_mixed_blocks.mtn`、`examples/llm/pending/loop_in_block.mtn`<br>修飾パス: `tests/functional/concurrency/independent_boundary_loops.mtn`、`same_boundary_loops.mtn`、`tests/load/many_boundaries_200.mtn` | 外側変数に反映 | 8 本とも 50 回中 50 回正しい値 | 解消（4cfa6b1） |
 | 4 | func 本体の自由変数が [in] に入らない | `tests/functional/concurrency/func_free_var.mtn` | 外側変数を読める | 毎回 `undefined variable 'c'` | する |
 | 5 | for/while 内の `:push` が消える | `tests/concept/seq_equiv_message_mutation.mtn`（1000 回）<br>`tests/functional/basic/array_push_in_loop.mtn`（2 万回）<br>`examples/llm/pending/push_in_for_loop.mtn`（4 回） | 1000 / 20000 / 4 | 100 回中 100 回正しい値（3 本とも） | 解消（b1d66e5） |
 | 6 | `freeze` 後も書き込みが通る | `tests/concept/freeze_blocks_write.mtn`<br>`examples/llm/pending/freeze.mtn` | `rejected` / `1 true` | 100 回中 100 回正しい結果（両方） | 解消（b1d66e5） |
@@ -40,7 +42,7 @@
 | 12 | 深い再帰で stack overflow、プロセスが abort | `tests/functional/basic/recursion_depth_1000.mtn`<br>`tests/redundancy/recursion_overflow_catchable.mtn`<br>`tests/load/deep_recursion_10000.mtn` | 完走 / recover で捕捉 | 毎回 exit 134（`has overflowed its stack`） | する |
 | 13 | stdout がブロック終了まで出ず、bail 前の出力が消える | `tests/redundancy/stdout_before_bail.mtn`<br>`examples/llm/pending/stdout_before_bail.mtn` | `a` が出る | 毎回出力なし | する |
 | 14 | 整数オーバーフローが黙ってラップ | `tests/functional/basic/int_overflow_fail_fast.mtn` | `overflow` | 毎回 `-9223372036854775808` | する |
-| 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 毎回 `exceeded maximum iteration limit (1000000)`<br>同上<br>#3 が先に出て `undefined variable 's'` | する（3 本目は #3 を直すと #15 の検証になる） |
+| 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 毎回 `exceeded maximum iteration limit (1000000)`<br>同上<br>毎回 `nested for loop exceeded iteration limit` | する（#3 解消で 3 本目も #15 を直接検出するようになった） |
 
 ## D. 言語機能の未実装
 

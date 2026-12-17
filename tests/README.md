@@ -7,21 +7,21 @@
 
 | ディレクトリ | 分類 | 検証内容 | v0.1.3 |
 | :--- | :--- | :--- | :--- |
-| `concept/` | コンセプト保証 | 自動並列でもスクリプト順の逐次実行と同じ結果になること、リファレンス不在（値コピー）、try/retry の完全ロールバック、Fail-Fast、const・freeze・contract による保護 | 15 PASS / 3 FAIL |
+| `concept/` | コンセプト保証 | 自動並列でもスクリプト順の逐次実行と同じ結果になること、リファレンス不在（値コピー）、try/retry の完全ロールバック、Fail-Fast、const・freeze・contract による保護 | 16 PASS / 2 FAIL |
 | `functional/basic/` | 機能試験：基本演算、ループ、呼出 | 演算と型変換、各ループ形式、switch、func・メッセージ・再帰、配列、serialize | 10 PASS / 6 FAIL |
-| `functional/concurrency/` | 機能試験：スレッド管理、同時並行性 | ブロックの `[in]`/`[out]` 収集、warding/unwarded/strict、並列ブロック間の更新反映 | 5 PASS / 6 FAIL |
+| `functional/concurrency/` | 機能試験：スレッド管理、同時並行性 | ブロックの `[in]`/`[out]` 収集、warding/unwarded/strict、並列ブロック間の更新反映 | 10 PASS / 1 FAIL |
 | `functional/io_stdlib/` | 機能試験：外部I/O、標準ライブラリ | stdin・stderr・fs・str・math・time・env・json・collection・Streamable | 17 PASS |
 | `functional/error_handling/` | 機能試験：エラー処理、回復 | err の各フィールド、bail の 4 形式、関数境界を越える伝播、パイプライン recover | 9 PASS / 3 FAIL |
 | `syntax/` | 構文試験 | 廃止・制限した構文が構文エラーになること、有効な書き方が通ること（`muton_cli parse` で判定） | 19 PASS / 3 FAIL |
 | `performance/` | 性能試験 | 再帰・ループ・文字列連結・ブロック実行の速度。`.limit` は v0.1.3 実測の約 3 倍で、性能劣化（リグレッション）の検出用 | 6 PASS |
-| `load/` | 負荷試験 | ブロック 2,000 個、独立バウンダリー 200 個、1,000 万回ループ、再帰 1 万段。`.limit` は達成目標 | 0 PASS / 4 FAIL |
+| `load/` | 負荷試験 | ブロック 2,000 個、独立バウンダリー 200 個、1,000 万回ループ、再帰 1 万段。`.limit` は達成目標 | 1 PASS / 3 FAIL |
 | `redundancy/` | 冗長性試験 | 障害時に状態が壊れないこと、障害後の継続、プロセスを落とさないこと、永続化の往復 | 2 PASS / 3 FAIL |
 | `regression/` | 回帰・互換性試験 | examples/ と仕様書のコード例、`//! muton:version` | 未着手 |
 | `endurance/` | 長時間稼働（耐久）試験 | 常駐・REPL での資源の増加 | 未着手（専用ランナーが必要） |
 | `security/` | セキュリティ試験 | トークン認証、公開レベル、リモート権限、プラグイン隔離 | 未着手（専用ランナーが必要） |
 | `distributed/` | 分散・相互接続試験 | エンジン間接続、public shared 同期、HLC・ETag、gRPC プラグイン | 未着手（専用ランナーが必要） |
 
-FAIL はすべて既知の不具合です（[v0.2.0 移行前レビュー](https://claude.ai/artifact/FMASyqQNNjhdxFAXdJ6b4C)）。障害ごとの再現スクリプトと master での再現結果は [KNOWN_ISSUES.md](KNOWN_ISSUES.md) にまとめています（master b1d66e5 で 111 件中 83 PASS / 28 FAIL）。
+FAIL はすべて既知の不具合です（[v0.2.0 移行前レビュー](https://claude.ai/artifact/FMASyqQNNjhdxFAXdJ6b4C)）。障害ごとの再現スクリプトと master での再現結果は [KNOWN_ISSUES.md](KNOWN_ISSUES.md) にまとめています（master 4cfa6b1 で 111 件中 90 PASS / 21 FAIL）。
 
 未着手の分類は、各フォルダーの README.md に対象を記載しています。冗長性試験のうちメッシュの死活監視・フェイルオーバー・分断回復（v0.8.0）は、`distributed/` 用ランナーで扱います。
 
