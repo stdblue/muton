@@ -71,14 +71,9 @@ impl WasmPlugin {
             .start(&mut store)
             .map_err(|e| RuntimeError::new(format!("Wasm start trap: {e}")))?;
 
-        if let Some(res) = try_call_protobuf_abi(
-            &mut store,
-            &instance,
-            engine_id,
-            target_path,
-            func_name,
-            args,
-        )? {
+        if let Some(res) =
+            try_call_protobuf_abi(&mut store, &instance, engine_id, target_path, func_name, args)?
+        {
             return Ok(res);
         }
 

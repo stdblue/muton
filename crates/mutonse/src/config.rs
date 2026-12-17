@@ -205,7 +205,9 @@ impl RuntimeConfig {
                     }
                 }
                 other => {
-                    return Err(format!("config line {line_no}: unknown setting '{other}'"));
+                    return Err(format!(
+                        "config line {line_no}: unknown setting '{other}'"
+                    ));
                 }
             }
         }
@@ -474,10 +476,7 @@ mod tests {
         assert_eq!(cfg2.engine_id.as_deref(), Some(id.as_str()));
 
         assert!(auth::list_profiles().contains(&unique));
-        assert_eq!(
-            find_profile_by_engine_id(&id).as_deref(),
-            Some(unique.as_str())
-        );
+        assert_eq!(find_profile_by_engine_id(&id).as_deref(), Some(unique.as_str()));
 
         let _ = fs::remove_file(&path);
     }

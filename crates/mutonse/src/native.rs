@@ -113,12 +113,12 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
 
     // muton.json:or_else(val, fallback) -> val (or fallback if val is muton.json.NULL)
     reg.register("muton.json", "or_else", |args| {
-        let val = args.first().ok_or_else(|| {
-            RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)")
-        })?;
-        let fallback = args.get(1).ok_or_else(|| {
-            RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)")
-        })?;
+        let val = args
+            .first()
+            .ok_or_else(|| RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)"))?;
+        let fallback = args
+            .get(1)
+            .ok_or_else(|| RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)"))?;
         if matches!(val, Value::String(s) if s == JSON_NULL_SENTINEL) {
             Ok(fallback.clone())
         } else {
@@ -304,10 +304,7 @@ fn parse_json_node(input: &str) -> Result<JsonNode, String> {
     let val = p.parse_value()?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
-        return Err(format!(
-            "invalid JSON: unexpected trailing chars at byte {}",
-            p.pos
-        ));
+        return Err(format!("invalid JSON: unexpected trailing chars at byte {}", p.pos));
     }
     Ok(val)
 }
@@ -339,16 +336,11 @@ impl<'a> JsonParser<'a> {
             ),
             Some(b't') => self.expect_lit(b"true", JsonNode::Scalar(Value::Bool(true))),
             Some(b'f') => self.expect_lit(b"false", JsonNode::Scalar(Value::Bool(false))),
-            Some(b'"') => self
-                .parse_string()
-                .map(|s| JsonNode::Scalar(Value::String(s))),
+            Some(b'"') => self.parse_string().map(|s| JsonNode::Scalar(Value::String(s))),
             Some(b'[') => self.parse_array(),
             Some(b'{') => self.parse_object(),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(format!(
-                "invalid JSON: unexpected '{}' at byte {}",
-                c as char, self.pos
-            )),
+            Some(c) => Err(format!("invalid JSON: unexpected '{}' at byte {}", c as char, self.pos)),
             None => Err("invalid JSON: unexpected EOF".to_string()),
         }
     }
@@ -405,10 +397,7 @@ impl<'a> JsonParser<'a> {
             } else {
                 let rest = std::str::from_utf8(&self.bytes[self.pos..])
                     .map_err(|e| format!("invalid UTF-8 in JSON: {e}"))?;
-                let ch = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| "unexpected EOF".to_string())?;
+                let ch = rest.chars().next().ok_or_else(|| "unexpected EOF".to_string())?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -473,12 +462,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return Ok(JsonNode::Array(items));
                 }
-                _ => {
-                    return Err(format!(
-                        "invalid JSON: expected ',' or ']' at byte {}",
-                        self.pos
-                    ));
-                }
+                _ => return Err(format!("invalid JSON: expected ',' or ']' at byte {}", self.pos)),
             }
         }
     }
@@ -494,10 +478,7 @@ impl<'a> JsonParser<'a> {
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err(format!(
-                    "invalid JSON: expected string key at byte {}",
-                    self.pos
-                ));
+                return Err(format!("invalid JSON: expected string key at byte {}", self.pos));
             }
             let k = self.parse_string()?;
             self.skip_ws();
@@ -514,12 +495,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return Ok(JsonNode::Object(map));
                 }
-                _ => {
-                    return Err(format!(
-                        "invalid JSON: expected ',' or '}}' at byte {}",
-                        self.pos
-                    ));
-                }
+                _ => return Err(format!("invalid JSON: expected ',' or '}}' at byte {}", self.pos)),
             }
         }
     }
@@ -574,7 +550,7 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
             Some(other) => {
                 return Err(RuntimeError::new(format!(
                     "muton.str:join: argument 1 must be array, got {other:?}"
-                )));
+                )))
             }
             None => return Err(RuntimeError::new("muton.str:join: missing argument 1")),
         };
@@ -647,7 +623,7 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
             other => {
                 return Err(RuntimeError::new(format!(
                     "muton.str:slice: argument 2 must be integer, got {other:?}"
-                )));
+                )))
             }
         };
         let end = match args.get(2) {
@@ -655,7 +631,7 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
             other => {
                 return Err(RuntimeError::new(format!(
                     "muton.str:slice: argument 3 must be integer, got {other:?}"
-                )));
+                )))
             }
         };
         Ok(Value::String(muton_str::slice(start, end, s)))
@@ -710,7 +686,7 @@ fn expect_num_array_arg(
                     other => {
                         return Err(RuntimeError::new(format!(
                             "{fn_name}: array element [{i}] must be numeric, got {other:?}"
-                        )));
+                        )))
                     }
                 }
             }
@@ -935,10 +911,7 @@ fn register_math_builtins(reg: &mut NativeRegistry) {
         if args.len() != 1 {
             return Err(RuntimeError::with_code(
                 "type.mismatch",
-                format!(
-                    "muton.math:bit_not expects 1 integer argument, got {}",
-                    args.len()
-                ),
+                format!("muton.math:bit_not expects 1 integer argument, got {}", args.len()),
             ));
         }
         let a = expect_int_arg("muton.math:bit_not", args, 0)?;
@@ -948,10 +921,7 @@ fn register_math_builtins(reg: &mut NativeRegistry) {
         if args.len() != 2 {
             return Err(RuntimeError::with_code(
                 "type.mismatch",
-                format!(
-                    "muton.math:bit_and expects 2 integer arguments, got {}",
-                    args.len()
-                ),
+                format!("muton.math:bit_and expects 2 integer arguments, got {}", args.len()),
             ));
         }
         let a = expect_int_arg("muton.math:bit_and", args, 0)?;
@@ -962,10 +932,7 @@ fn register_math_builtins(reg: &mut NativeRegistry) {
         if args.len() != 2 {
             return Err(RuntimeError::with_code(
                 "type.mismatch",
-                format!(
-                    "muton.math:bit_or expects 2 integer arguments, got {}",
-                    args.len()
-                ),
+                format!("muton.math:bit_or expects 2 integer arguments, got {}", args.len()),
             ));
         }
         let a = expect_int_arg("muton.math:bit_or", args, 0)?;
@@ -976,10 +943,7 @@ fn register_math_builtins(reg: &mut NativeRegistry) {
         if args.len() != 2 {
             return Err(RuntimeError::with_code(
                 "type.mismatch",
-                format!(
-                    "muton.math:bit_xor expects 2 integer arguments, got {}",
-                    args.len()
-                ),
+                format!("muton.math:bit_xor expects 2 integer arguments, got {}", args.len()),
             ));
         }
         let a = expect_int_arg("muton.math:bit_xor", args, 0)?;
@@ -1082,14 +1046,7 @@ fn civil_from_unix(ts: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
 }
 
 /// Convert UTC calendar components into Unix timestamp (seconds).
-fn unix_from_civil(
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
-    sec: u32,
-) -> Result<i64, String> {
+fn unix_from_civil(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Result<i64, String> {
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour >= 24
@@ -1119,9 +1076,7 @@ fn parse_iso_utc(s: &str) -> Result<i64, String> {
     };
     let d_parts: Vec<&str> = date_part.split('-').collect();
     if d_parts.len() != 3 {
-        return Err(format!(
-            "invalid ISO date '{s}' (expected YYYY-MM-DD[THH:MM:SSZ])"
-        ));
+        return Err(format!("invalid ISO date '{s}' (expected YYYY-MM-DD[THH:MM:SSZ])"));
     }
     let year: i64 = d_parts[0]
         .parse()
@@ -1255,7 +1210,9 @@ fn register_time_builtins(reg: &mut NativeRegistry) {
     });
     reg.register("muton.time", "parse_iso", |args| {
         let s = expect_str_arg("muton.time:parse_iso", args, 0)?;
-        parse_iso_utc(s).map(Value::Int).map_err(RuntimeError::new)
+        parse_iso_utc(s)
+            .map(Value::Int)
+            .map_err(RuntimeError::new)
     });
     // Thread-first pipeline-friendly arithmetic: `ts >> muton.time:add_days(7)`
     reg.register("muton.time", "add_days", |args| {
@@ -1326,7 +1283,9 @@ fn register_env_builtins(reg: &mut NativeRegistry) {
         Ok(Value::String(std::env::consts::ARCH.to_string()))
     });
     reg.register("muton.env", "args", |_| {
-        Ok(Value::Array(std::env::args().map(Value::String).collect()))
+        Ok(Value::Array(
+            std::env::args().map(Value::String).collect(),
+        ))
     });
     reg.register("muton.env", "pid", |_| {
         Ok(Value::Int(std::process::id() as i64))

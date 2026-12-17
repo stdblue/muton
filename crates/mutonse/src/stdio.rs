@@ -44,7 +44,11 @@ impl StdioContext {
                 .read_line(&mut buf)
                 .map_err(|e| RuntimeError::new(format!("stdin read failed: {e}")))?
         };
-        if n == 0 { Ok(None) } else { Ok(Some(buf)) }
+        if n == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(buf))
+        }
     }
 
     /// Check whether `stdin` has reached EOF without consuming buffered bytes (ADR-011).

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use muton_lang::ir::IrBlock;
 
 use crate::executor::{
-    BlockExecResult, FuncRegistry, RuntimeError, execute_block as execute_interpreter,
+    execute_block as execute_interpreter, BlockExecResult, FuncRegistry, RuntimeError,
 };
 use crate::stdio::StdioContext;
 use crate::value::Value;
@@ -460,9 +460,7 @@ mod llvm_impl {
     fn extract_member(expr: &Expr) -> Option<String> {
         match &expr.kind {
             ExprKind::Ident(s) => Some(s.clone()),
-            ExprKind::Member { target, field } => {
-                Some(format!("{}.{field}", extract_member(target)?))
-            }
+            ExprKind::Member { target, field } => Some(format!("{}.{field}", extract_member(target)?)),
             _ => None,
         }
     }

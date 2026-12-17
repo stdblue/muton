@@ -74,9 +74,9 @@ pub fn decode_text(input: &str) -> Result<Vec<(String, Value)>, String> {
         if line.is_empty() {
             continue;
         }
-        let (rel, val_str) = line
-            .split_once('=')
-            .ok_or_else(|| format!("invalid serialized line {}: missing '='", idx + 2))?;
+        let (rel, val_str) = line.split_once('=').ok_or_else(|| {
+            format!("invalid serialized line {}: missing '='", idx + 2)
+        })?;
         let mut cursor = TextCursor::new(val_str);
         let val = cursor.parse_value()?;
         cursor.skip_ws();
@@ -109,8 +109,7 @@ pub fn encode_binary(object_name: &str, entries: &[(String, Value)]) -> Vec<u8> 
     };
     let mut buf = Vec::with_capacity(BINARY_MAGIC.len() + snap.encoded_len());
     buf.extend_from_slice(BINARY_MAGIC);
-    snap.encode(&mut buf)
-        .expect("protobuf encode to Vec never fails");
+    snap.encode(&mut buf).expect("protobuf encode to Vec never fails");
     buf
 }
 
@@ -187,7 +186,10 @@ pub fn serialize_object(
 
 /// High-level handler for `<target>:restore(...)`.
 /// Returns `(full_path, Value)` pairs to write into memory and mark as mutated.
-pub fn restore_object(prefix: &str, args: &[Value]) -> Result<Vec<(String, Value)>, String> {
+pub fn restore_object(
+    prefix: &str,
+    args: &[Value],
+) -> Result<Vec<(String, Value)>, String> {
     let (explicit_fmt, source) = parse_restore_args(args)?;
 
     let entries = if let Some(fmt) = explicit_fmt {
@@ -196,8 +198,9 @@ pub fn restore_object(prefix: &str, args: &[Value]) -> Result<Vec<(String, Value
                 if source.starts_with(TEXT_HEADER) {
                     decode_text(&source)?
                 } else {
-                    let content = fs::read_to_string(&source)
-                        .map_err(|e| format!("failed to read text state file '{source}': {e}"))?;
+                    let content = fs::read_to_string(&source).map_err(|e| {
+                        format!("failed to read text state file '{source}': {e}")
+                    })?;
                     decode_text(&content)?
                 }
             }
@@ -205,8 +208,9 @@ pub fn restore_object(prefix: &str, args: &[Value]) -> Result<Vec<(String, Value
                 if source.starts_with(BINARY_HEX_PREFIX) {
                     decode_binary_hex(&source)?
                 } else {
-                    let bytes = fs::read(&source)
-                        .map_err(|e| format!("failed to read binary state file '{source}': {e}"))?;
+                    let bytes = fs::read(&source).map_err(|e| {
+                        format!("failed to read binary state file '{source}': {e}")
+                    })?;
                     decode_binary(&bytes)?
                 }
             }
@@ -221,9 +225,8 @@ pub fn restore_object(prefix: &str, args: &[Value]) -> Result<Vec<(String, Value
         if bytes.starts_with(BINARY_MAGIC) {
             decode_binary(&bytes)?
         } else {
-            let text = String::from_utf8(bytes).map_err(|e| {
-                format!("serialized file '{source}' is neither valid binary nor UTF-8 text: {e}")
-            })?;
+            let text = String::from_utf8(bytes)
+                .map_err(|e| format!("serialized file '{source}' is neither valid binary nor UTF-8 text: {e}"))?;
             decode_text(&text)?
         }
     } else {
@@ -277,9 +280,9 @@ fn parse_restore_args(args: &[Value]) -> Result<(Option<SerializeFormat>, String
             let fmt = parse_format_name(fmt_str)?;
             Ok((Some(fmt), src.clone()))
         }
-        _ => {
-            Err("restore expects (data_or_path) or (\"text\"|\"binary\", data_or_path)".to_string())
-        }
+        _ => Err(
+            "restore expects (data_or_path) or (\"text\"|\"binary\", data_or_path)".to_string(),
+        ),
     }
 }
 
@@ -461,10 +464,7 @@ impl<'a> TextCursor<'a> {
                     self.pos += 1;
                     return Ok(Value::Array(items));
                 } else {
-                    return Err(format!(
-                        "expected ',' or ']' in array near '{}'",
-                        self.rest()
-                    ));
+                    return Err(format!("expected ',' or ']' in array near '{}'", self.rest()));
                 }
             }
         }

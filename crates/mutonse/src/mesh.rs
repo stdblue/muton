@@ -16,7 +16,7 @@ use tonic::{Request, Response, Status};
 
 use crate::pb;
 use crate::value::Value;
-use crate::{ENGINE_VERSION, Engine};
+use crate::{Engine, ENGINE_VERSION};
 
 use pb::muton_plugin_client::MutonPluginClient;
 use pb::muton_plugin_server::{MutonPlugin, MutonPluginServer};
@@ -750,8 +750,7 @@ pub async fn serve_engine_pipe(
                         }
                     }
                 }
-                let next =
-                    tokio::net::windows::named_pipe::ServerOptions::new().create(&accept_path);
+                let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&accept_path);
                 if tx.send(Ok(PipeStream(server))).await.is_err() {
                     break;
                 }
@@ -1089,7 +1088,11 @@ pub async fn push_remote_put(
         .map_err(|e| format!("put_object RPC failed: {e}"))?
         .into_inner();
 
-    if resp.ok { Ok(()) } else { Err(resp.error) }
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error)
+    }
 }
 
 /// Invoke `CallMessage` RPC via the minimal `MutonPlugin` interface
@@ -1172,7 +1175,11 @@ pub async fn push_service_announcement(endpoint: String, info: ServiceInfo) -> R
         .await
         .map_err(|e| format!("announce_service RPC failed: {e}"))?
         .into_inner();
-    if resp.ok { Ok(()) } else { Err(resp.error) }
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error)
+    }
 }
 
 /// Notify a connected peer that `leaving_engine_id` is gracefully shutting down and
@@ -1185,7 +1192,11 @@ pub async fn push_peer_leave(endpoint: String, leaving_engine_id: String) -> Res
         .await
         .map_err(|e| format!("leave_peer RPC failed: {e}"))?
         .into_inner();
-    if resp.ok { Ok(()) } else { Err(resp.error) }
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error)
+    }
 }
 
 async fn wait_shutdown_rx(rx: &mut tokio::sync::watch::Receiver<bool>) {

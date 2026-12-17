@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use mutonse::config::RuntimeConfig;
 use mutonse::jit::ExecutionMode;
-use mutonse::{ENGINE_VERSION, Engine};
+use mutonse::{Engine, ENGINE_VERSION};
 
 fn print_usage() {
     eprintln!("muton_se v{ENGINE_VERSION} — muton script execution environment");
@@ -24,39 +24,25 @@ fn print_usage() {
     eprintln!("  muton_se --permanent [options] [--load <file.mtn>]");
     eprintln!();
     eprintln!("Options:");
-    eprintln!(
-        "  --load <file.mtn>      Execute a script file (positional <file> is shorthand for --load; repeatable)"
-    );
+    eprintln!("  --load <file.mtn>      Execute a script file (positional <file> is shorthand for --load; repeatable)");
     eprintln!("  --permanent            Stay running in gRPC server mode until Ctrl+C / :shutdown");
-    eprintln!(
-        "  --profile <name>       Load or create launch profile (default: 'default' in --permanent mode)"
-    );
+    eprintln!("  --profile <name>       Load or create launch profile (default: 'default' in --permanent mode)");
     eprintln!("  --engine-id <id>       Override mutonse engine ID");
-    eprintln!(
-        "  --listen <endpoint>    gRPC bind endpoint for --permanent mode (default: pipe://muton_se_<id>)"
-    );
-    eprintln!(
-        "                         Supports pipe://<name>, \\\\.\\pipe\\<name>, unix://<path>, or <host:port>"
-    );
+    eprintln!("  --listen <endpoint>    gRPC bind endpoint for --permanent mode (default: pipe://muton_se_<id>)");
+    eprintln!("                         Supports pipe://<name>, \\\\.\\pipe\\<name>, unix://<path>, or <host:port>");
     eprintln!("  --mode <interp|jit>    Execution mode (default: interpreter)");
     eprintln!("  --jit                  Shorthand for --mode jit");
     eprintln!("  --state <file>         Explicit root state snapshot file");
-    eprintln!(
-        "  --state-dir <dir>      Directory for per-engine state files (<dir>/<engine_id>.bin)"
-    );
+    eprintln!("  --state-dir <dir>      Directory for per-engine state files (<dir>/<engine_id>.bin)");
     eprintln!("                         (default: per-user muton state dir or MUTON_STATE_DIR)");
     eprintln!("  --no-state             Disable startup state restore and shutdown auto-save");
     eprintln!("  --search-path <dir>    Add a module search directory (repeatable)");
-    eprintln!(
-        "  --peer <url|id>        Connect to a peer muton_se in --permanent mode (repeatable)"
-    );
+    eprintln!("  --peer <url|id>        Connect to a peer muton_se in --permanent mode (repeatable)");
     eprintln!("  -v, --verbose          Enable verbose (debug) event logging and echo to stderr");
     eprintln!("  -vv                    Enable trace event logging and echo to stderr");
     eprintln!("  -q, --quiet            Disable event logging (log_level = off)");
     eprintln!("  --log-level <level>    Set log level (off|error|warn|info|debug|trace)");
-    eprintln!(
-        "  --log-file <path|none> Set event log file path (default: <user_data_dir>/logs/<id>.log)"
-    );
+    eprintln!("  --log-file <path|none> Set event log file path (default: <user_data_dir>/logs/<id>.log)");
     eprintln!("  -h, --help             Show this help message");
 }
 
@@ -155,9 +141,7 @@ async fn main() {
                     "interpreter" | "interp" => cfg.mode = ExecutionMode::Interpreter,
                     "jit" | "llvm" | "llvm-jit" => cfg.mode = ExecutionMode::LlvmJit,
                     other => {
-                        eprintln!(
-                            "error: unknown mode '{other}' (expected 'interpreter' or 'jit')"
-                        );
+                        eprintln!("error: unknown mode '{other}' (expected 'interpreter' or 'jit')");
                         process::exit(1);
                     }
                 }
@@ -329,7 +313,10 @@ async fn main() {
     if !cfg.permanent {
         if let Some(ref sf) = resolved_state_file {
             if let Err(err) = engine.save_state(sf) {
-                eprintln!("warning: failed to save state to '{}': {err}", sf.display());
+                eprintln!(
+                    "warning: failed to save state to '{}': {err}",
+                    sf.display()
+                );
             }
         }
         return;
@@ -369,10 +356,7 @@ async fn main() {
     } else {
         println!("Attach with: muton_cli attach {bound_endpoint}");
     }
-    println!(
-        "Press Ctrl+C or run 'muton_cli stop {}' to stop.",
-        engine.id
-    );
+    println!("Press Ctrl+C or run 'muton_cli stop {}' to stop.", engine.id);
 
     tokio::select! {
         res = tokio::signal::ctrl_c() => {
