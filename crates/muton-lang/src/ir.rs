@@ -1309,6 +1309,7 @@ impl IrBuilder {
                         &target_path,
                         qualifier.as_deref(),
                         selector,
+                        args,
                         reads,
                         writes,
                         &mut BTreeSet::new(),
@@ -1405,11 +1406,13 @@ impl IrBuilder {
         format!("{}.{name}", self.script_prefix())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_message_effect(
         &self,
         target_path: &str,
         qualifier: Option<&[String]>,
         selector: &str,
+        args: &[Expr],
         reads: &mut BTreeSet<String>,
         writes: &mut BTreeSet<String>,
         visited: &mut BTreeSet<String>,
@@ -1450,6 +1453,26 @@ impl IrBuilder {
                     }
                     return;
                 }
+            }
+        }
+
+        // Issue #29: Model filesystem side effects of `:serialize` (file output) and `:restore` (file input)
+        // on the shared `muton.fs` virtual boundary so Promise DAG tracks RAW/WAW/WAR dependencies.
+        let is_serializable_ns = qualifier.is_none()
+            || qualifier
+                .map(|q| q.len() == 2 && q[0] == "muton" && q[1] == "serializable")
+                .unwrap_or(false);
+        if is_serializable_ns {
+            if selector == "serialize" && serialize_may_write_file(args) {
+                reads.insert(target_path.to_string());
+                writes.insert("muton.fs".to_string());
+                return;
+            }
+            if selector == "restore" {
+                reads.insert(target_path.to_string());
+                writes.insert(target_path.to_string());
+                reads.insert("muton.fs".to_string());
+                return;
             }
         }
 
@@ -2056,6 +2079,7 @@ impl IrBuilder {
                         &tp,
                         qualifier.as_deref(),
                         selector,
+                        args,
                         reads,
                         writes,
                         visited,
@@ -2462,6 +2486,20 @@ fn is_pure_readonly_message(
         return true;
     }
     false
+}
+
+/// Returns true if `<target>:serialize(args...)` may write to a file on disk
+/// (matching `serializer::parse_serialize_args`: 0 args or 1 format keyword literal are in-memory only).
+fn serialize_may_write_file(args: &[Expr]) -> bool {
+    match args {
+        [] => false,
+        [arg] => !matches!(
+            &arg.kind,
+            ExprKind::Literal(Literal::String(s))
+                if matches!(s.as_str(), "text" | "txt" | "binary" | "bin")
+        ),
+        _ => true,
+    }
 }
 
 fn extract_member_chain(expr: &Expr) -> Option<Vec<String>> {

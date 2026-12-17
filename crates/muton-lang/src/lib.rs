@@ -705,4 +705,38 @@ stdout << c << endl;
         // Block 4 (`stdout << c`) depends on Block 3
         assert!(ir.blocks[4].depends_on.contains(&3));
     }
+
+    #[test]
+    fn ir_tracks_muton_fs_dependencies_for_serialize_and_restore_issue29() {
+        let src = r#"
+import muton.serializable;
+o { var n = 5; var s = "a"; }
+o:serialize("binary", "target/test.bin");
+p { var n = 0; var s = ""; }
+p:restore("target/test.bin");
+q { var n = 0; var s = ""; }
+q:restore("target/test.bin");
+{ var mem = o:serialize("text"); }
+"#;
+        let prog = parse(src).unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s29");
+        assert_eq!(ir.blocks.len(), 4);
+
+        // Block 0: `o:serialize("binary", "target/test.bin")` writes `muton.fs`
+        assert!(ir.blocks[0].outputs.contains(&"muton.fs".to_string()));
+
+        // Block 1: `p:restore(...)` reads `muton.fs` -> RAW dependency on Block 0
+        assert!(ir.blocks[1].inputs.contains(&"muton.fs".to_string()));
+        assert!(!ir.blocks[1].outputs.contains(&"muton.fs".to_string()));
+        assert_eq!(ir.blocks[1].depends_on, vec![0]);
+
+        // Block 2: `q:restore(...)` reads `muton.fs` -> depends on Block 0, NOT on Block 1 (parallel restore reads!)
+        assert!(ir.blocks[2].inputs.contains(&"muton.fs".to_string()));
+        assert_eq!(ir.blocks[2].depends_on, vec![0]);
+
+        // Block 3: in-memory `o:serialize("text")` does NOT touch `muton.fs`
+        assert!(!ir.blocks[3].inputs.contains(&"muton.fs".to_string()));
+        assert!(!ir.blocks[3].outputs.contains(&"muton.fs".to_string()));
+        assert!(ir.blocks[3].depends_on.is_empty());
+    }
 }
