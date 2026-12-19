@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体: `tests/` 118 件中 95 PASS / 23 FAIL（develop `834ba28` ＋ ADR-015 改訂。`import_path_ok` を `import_path_rejected` に変えて PASS、取り込み構文の試験 4 件を追加し受理の 2 件が #27 で FAIL）。その前は 114 件中 92 PASS / 22 FAIL（develop `babe603` ＋ ADR-019。#8 を仕様どおりに変更し、`rollback_external_fs` の期待値を「ファイルが残る」に変えて PASS）。`47421a2` 時点は 114 件中 91 PASS / 23 FAIL（#26 の 4 件を追加。旧 `strict_block` は `strict_var` に置き換え）。`63eabe4` 時点は 111 件中 92 PASS / 19 FAIL（`b285de9` 77 / 34、`b1d66e5` 83 / 28、`4cfa6b1` 90 / 21、`d6e2644` 91 / 20）。23 件はすべて下表の未解消の障害に対応。
+全体: `tests/` 122 件中 96 PASS / 26 FAIL（develop `834ba28` ＋ ADR-015 改訂。`import_path_ok` を `import_path_rejected` に変えて PASS、取り込み構文の試験 5 件を追加し受理の 3 件が #27 で FAIL）。その前は 114 件中 92 PASS / 22 FAIL（develop `babe603` ＋ ADR-019。#8 を仕様どおりに変更し、`rollback_external_fs` の期待値を「ファイルが残る」に変えて PASS）。`47421a2` 時点は 114 件中 91 PASS / 23 FAIL（#26 の 4 件を追加。旧 `strict_block` は `strict_var` に置き換え）。`63eabe4` 時点は 111 件中 92 PASS / 19 FAIL（`b285de9` 77 / 34、`b1d66e5` 83 / 28、`4cfa6b1` 90 / 21、`d6e2644` 91 / 20）。26 件はすべて下表の未解消の障害に対応。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -55,8 +55,8 @@
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 16 | バウンダリーを値として関数の引数に渡せない（ADR-012） | ★`tests/functional/basic/boundary_as_func_arg.mtn`<br>`examples/llm/pending/option_boundary_argument.mtn`（契約付き） | 9000 | 毎回 `undefined variable 'opt'` | する |
 | 17 | `obj.xs:push(v)` でバウンダリー内の配列に追加できない | ★`tests/functional/basic/boundary_array_push.mtn` | 2 | 毎回 `':push' target 'o.xs' is not an array` | する |
-| 18 | `import ... as`、`use ... as` が構文エラー（`import "path"` は ADR-015 改訂で廃止。#27 を参照） | ★`tests/syntax/import_alias_ok.mtn`<br>★`tests/syntax/use_alias_ok.mtn`<br>`examples/llm/pending/import_alias.mtn` | parse 成功 | `expected ';', found 'as'`<br>`expected ';', found 'muton'` | する |
-| 27 | スクリプトの取り込み構文 `warding` / `unwarded <name> "<path>";`（ADR-015 5 章、2026-12-19）が未実装 | `tests/syntax/include_warding_ok.mtn`、`tests/syntax/include_unwarded_ok.mtn`（受理）<br>`tests/syntax/import_path_rejected.mtn`、`include_requires_granularity.mtn`、`include_no_contract.mtn`（拒否。現状でも PASS） | 受理 / 拒否 | `block modifier must be followed by a block or control statement, found 'util'` | する（受理の 2 件が FAIL） |
+| 18 | `import ... as`、`use ... as` が構文エラー（`import "path"` は ADR-015 改訂で廃止。#27 を参照）。バウンダリー宣言の中の `import` が受理される（ADR-003 改訂でファイル直下だけ） | ★`tests/syntax/import_alias_ok.mtn`<br>★`tests/syntax/use_alias_ok.mtn`<br>`tests/syntax/use_in_block_ok.mtn`<br>`tests/syntax/import_in_boundary_rejected.mtn`<br>`examples/llm/pending/import_alias.mtn`<br>（`tests/syntax/import_in_block_rejected.mtn` は現状でも PASS） | parse 成功 / 拒否 | `expected ';', found 'as'`<br>`expected ';', found 'muton'`<br>同上<br>受理される | する |
+| 27 | スクリプトの取り込み構文 `warding` / `unwarded <name> "<path>";`（ADR-015 5 章、2026-12-19）が未実装 | `tests/syntax/include_warding_ok.mtn`、`tests/syntax/include_unwarded_ok.mtn`、`tests/syntax/include_in_block_ok.mtn`（受理）<br>`tests/syntax/import_path_rejected.mtn`、`include_requires_granularity.mtn`、`include_no_contract.mtn`（拒否。現状でも PASS） | 受理 / 拒否 | `block modifier must be followed by a block or control statement, found 'util'` | する（受理の 3 件が FAIL） |
 
 補足: 「foreach の対象にバウンダリーを渡すと `undefined variable`」は、仕様上 foreach は配列と `stdin:lines` だけが対象（`docs/llm/good-vs-bad.md` 4.2）なので障害ではありません。#16 は関数引数に絞っています。
 
@@ -106,7 +106,7 @@
 | # | 障害 | 根拠 |
 | :-- | :-- | :-- |
 | 23, 24 | バウンダリーの配置、func 自由変数の解決 | v0.2.0「セルの入力と変更の反映を定める」。名前の解決先が呼び出し側で変わると、同じスクリプトで結果が一致しない |
-| 27 | スクリプトの取り込み構文が未実装 | v0.2.0 に追加（うぇね決定 2026-12-19「破壊的な構文修正は初期に行う」）。`import "path"` の廃止を伴う破壊的変更。複数ファイルの名前解決（#23 #24）を Rust 以外のスクリプトから確かめる手段にもなる（P1 は 2026-12-19 の提案） |
+| 27 | スクリプトの取り込み構文が未実装 | v0.2.0 に追加（うぇね決定 2026-12-19「破壊的な構文修正は初期に行う」）。`import "path"` の廃止を伴う破壊的変更。複数ファイルの名前解決（#23 #24）を Rust 以外のスクリプトから確かめる手段にもなる（P1 はうぇね了承 2026-12-19） |
 | 13 | stdout がブロック終了まで出ず、bail で消える | v0.2.0「出力を観測できる時点、未回復エラーで停止した時点に残る状態を定める」 |
 | 9 | `err.code` が `runtime.error` に潰れる | v0.2.0「一時障害と再試行の安全性を定める」。種類を区別できないと再試行の可否を判断できない |
 | 12 | 深い再帰でプロセスが abort | v0.2.0「未回復エラーで停止した時点に残る状態」を定められない。v0.4.0 の常駐前提も崩す。まず捕捉可能なエラーにする（1 万段の達成は負荷目標として後でよい） |
@@ -122,7 +122,7 @@
 | 17 | `obj.xs:push` | v0.2.0「代表例に必要な JSON・配列・文字列操作を優先」。バウンダリー内の配列更新は代表例で使う |
 | 10 | bail のコードが終了コードにならない | v0.2.0「未回復エラーで停止した時点」を外から観測する手段。小さい |
 | 11, 22 | 行番号なし、AST の Debug 表現 | 診断（v1.0.0「利用者自身が … 調べられる」、基本診断は前段階から備える）。小さい |
-| 18 | `import ... as`、`use ... as` | 拡張トラックから v0.2.0 へ移した（うぇね決定 2026-12-19）。既存の書き方を壊さない追加の構文なので P2 とした（2026-12-19 の提案） |
+| 18 | `import ... as`、`use ... as`、`import` の位置制限 | 拡張トラックから v0.2.0 へ移した（うぇね決定 2026-12-19）。既存の書き方を壊さない追加の構文なので P2 とした（うぇね了承 2026-12-19） |
 | 26 | `strict var` 未実装、ブロック `strict` が残る | v0.2.0「strict は … 粒度指定とは区別する」。同一スクリプト内の結果は依存辺で既に一致するので、完了条件の比較には影響しない。効くのは別スクリプトとの並行時（write skew）のため P2（うぇね了承 2026-12-19） |
 
 ### 将来の版の対応で解決が見込まれるもの
