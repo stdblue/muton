@@ -18,5 +18,5 @@
 
 言語仕様と実行環境仕様を明確に分離して管理します：
 
-1. **[muton script 仕様書](muton-script.md)** — 言語構文、型システム、スコープ、`loop`/`strict`/`warding` 修飾子、ブロック IR 変換、UML 生成
+1. **[muton script 仕様書](muton-script.md)** — 言語構文、型システム、スコープ、`loop`/`warding` 修飾子と `strict` 変数、ブロック IR 変換、UML 生成
 2. **[muton script engine (`mutonse`) 仕様書](mutonse.md)** — オブジェクトの海、オブジェクトグラフ、Undo/Redo・`commit`、Promise スケジューラ、階層ロック、LLVM JIT、gRPC 相互通信

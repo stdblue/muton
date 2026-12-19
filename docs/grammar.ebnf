@@ -107,8 +107,8 @@ func_decl := visibility? block_modifier* "func" func_name
  * 3. 文・ブロック・修飾子 (Statements & Blocks)
  * ---------------------------------------------------------------------------- *)
 
-(* ブロック修飾子: 組み合わせ可能（warding と unwarded の同時指定は構文エラー） *)
-block_modifier := "strict" | "warding" | "unwarded" ;
+(* ブロック修飾子: warding と unwarded の同時指定は構文エラー *)
+block_modifier := "warding" | "unwarded" ;   (* ADR-018: ブロック修飾子の "strict" は廃止 *)
 block          := block_modifier* '{' statement* '}' ;
 
 (* ADR-014: define_stmt と condition_stmt は loop_stmt 直下専用のため一般 statement から除外 *)
@@ -132,7 +132,8 @@ statement := import_stmt
 (* 変数宣言: 動的型付け ＋ オプショナルな厳格型制約 ＋ ADR-011 初期化必須化 *)
 type_annotation := ':' ( type_keyword | qualified_ident ) ;
 var_binding     := qualified_ident type_annotation? '=' expr ;
-var_decl        := visibility? ( "var" | "const" ) var_binding ( ',' var_binding )* ';' ;
+(* ADR-018: strict は var にだけ付けられる（strict const は構文エラー） *)
+var_decl        := visibility? ( "strict"? "var" | "const" ) var_binding ( ',' var_binding )* ';' ;
 
 (* ADR-014: loop コア構文（define は先頭領域限定・公開修飾子なし、condition は loop 直下限定） *)
 define_stmt    := "define" ( "var" | "const" ) var_binding ( ',' var_binding )* ';' ;

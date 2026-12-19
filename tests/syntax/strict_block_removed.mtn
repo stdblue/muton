@@ -1,0 +1,4 @@
+// 目的: ブロック修飾子の strict（廃止、ADR-018）が構文エラーになること
+// 状態: FAIL (v0.1.3: 受理される。KNOWN_ISSUES #26)
+var c = 0;
+strict { c += 1; }

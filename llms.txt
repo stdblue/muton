@@ -131,13 +131,13 @@ user : Named, Serializable { var name = "A"; const id = "u1"; func greet : strin
 - 契約違反（型の違う代入、必須フィールドの `:delete`）は `err.code == "contract.violation"`。
 - 標準契約: `Streamable { func write(v); }`（`<<` と `>>` の受け手になれる）、`ReadableStream`、`Serializable`、`Freezable`、`Collection`、`Dictionary`。
 
-## 並行実行（ブロック・warding / unwarded / strict）
+## 並行実行（ブロック・warding / unwarded / strict 変数）
 
 - 名前の無い `{ ... }` は 1 つのブロック（処理機）。外側の変数への読み書きはコンパイラが `[in]` / `[out]` として自動収集し、依存のあるブロックは順に、無いブロックは並列に実行される。書き込みはブロック終了時に反映される。
 - 保証: 結果はスクリプト順の逐次実行と同じ。warding された変数に触れるブロックはスクリプト順に逐次化される。
 - `warding`（既定）: 親バウンダリー全体を 1 つのロックで守る。まずはこれで書く。
 - `unwarded 名前 { }`: 変数ごとのロック。同じバウンダリー内の別の変数を書くブロックが並行できる。`warding` と同時指定は構文エラー。
-- `strict { }`: ブロック終了まで読み書きすべてを排他。必要な所にだけ付ける。
+- `strict var x = 0;`（v0.2.0 仕様、未実装）: その変数に触るブロックは読みも書きも排他される。別スクリプトが読んで別の場所へ書く競合を防ぎたい変数にだけ付ける。`strict { }`（ブロック修飾子）は廃止。
 - ブロック内の `var` はそのブロック専用。
 
 ```muton
@@ -147,7 +147,6 @@ var a = 0;  var b = 0;
 unwarded stats { var hits = 0; var misses = 0; }
 { stats.hits += 1; }
 { stats.misses += 1; }
-strict { stats.hits += 1; }
 ```
 
 ## エラー処理（try / retry / recover / bail）

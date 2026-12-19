@@ -458,13 +458,16 @@ var b = 0;
 stdout << a + b << endl;
 ```
 
-### 5.2 最初から unwarded / strict を付けて回る
+### 5.2 最初から unwarded / strict var を付けて回る
 
 ```muton
-// ⚠️ AVOID: 動くが、根拠なく unwarded や strict を付けない（まずは既定の warding で書く）
-unwarded config { var host = "a"; var port = 1; }
-strict { config.port += 1; }
-strict { stdout << config.port << endl; }
+// ⚠️ AVOID: 動くが、根拠なく unwarded や strict var を付けない（まずは既定の warding で書く）
+// strict は読み取りまで排他するので、付けた変数に触るブロックはすべて待ち合う
+unwarded config { strict var host = "a"; strict var port = 1; }
+{ config.port += 1; }
+{ stdout << config.port << endl; }
+// ❌ BAD: ブロック修飾子の strict は廃止（ADR-018）。構文エラーになる
+// strict { config.port += 1; }
 ```
 
 ```muton
@@ -475,6 +478,14 @@ unwarded stats { var hits = 0; var misses = 0; }
 { stats.hits += 1; }
 { stats.misses += 1; }
 stdout << config.port << " " << stats.hits + stats.misses << endl;
+```
+
+```muton
+// ✅ GOOD（v0.2.0 仕様、v0.1.3 は未対応）: 読んだ値をもとに別のバウンダリーへ書く対象の変数だけを strict にする
+// 別スクリプトが同時に同じ判定をしても、stock を読むブロックは待ち合うので reserved が stock を超えない
+inventory { strict var stock = 1; }
+orders { var reserved = 0; }
+{ if (inventory.stock > orders.reserved) { orders.reserved += 1; } }
 ```
 
 ### 5.3 （v0.1.3 の既知不具合）ブロックの中のループ
