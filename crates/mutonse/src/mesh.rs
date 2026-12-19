@@ -999,7 +999,12 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
             if entry.is_shared {
                 shared_entries.insert(entry.path, proto_to_value(&v));
             } else {
-                let mounted_path = format!("mutonse.{remote_id}.{}", entry.path);
+                let remote_prefix = format!("mutonse.{remote_id}.");
+                let mounted_path = if entry.path.starts_with(&remote_prefix) {
+                    entry.path.clone()
+                } else {
+                    format!("{remote_prefix}{}", entry.path)
+                };
                 mounted.insert(mounted_path, proto_to_value(&v));
             }
         }
@@ -1036,7 +1041,12 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
                 let target_path = if is_shared {
                     event.path
                 } else {
-                    format!("mutonse.{remote_id_bg}.{}", event.path)
+                    let remote_prefix_bg = format!("mutonse.{remote_id_bg}.");
+                    if event.path.starts_with(&remote_prefix_bg) {
+                        event.path.clone()
+                    } else {
+                        format!("{remote_prefix_bg}{}", event.path)
+                    }
                 };
                 engine_bg.apply_mesh_replica_event(
                     &event.origin_engine_id,

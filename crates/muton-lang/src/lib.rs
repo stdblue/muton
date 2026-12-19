@@ -289,17 +289,29 @@ unwarded { Guarded.a = 4; }
         let prog = parse(src).unwrap();
         let ir = ir::lower_to_ir(&prog, "eng0", "s2");
         assert_eq!(ir.blocks.len(), 4);
-        // `warding` boundary -> boundary lock on `Guarded`
-        assert_eq!(ir.blocks[0].lock_targets[0].target_path, "Guarded");
+        // `warding` boundary -> boundary lock on `mutonse.eng0.s2.Guarded`
+        assert_eq!(
+            ir.blocks[0].lock_targets[0].target_path,
+            "mutonse.eng0.s2.Guarded"
+        );
         assert!(ir.blocks[0].lock_targets[0].warding);
-        // `unwarded` boundary -> per-variable lock on `OpenPool.b`
-        assert_eq!(ir.blocks[1].lock_targets[0].target_path, "OpenPool.b");
+        // `unwarded` boundary -> per-variable lock on `mutonse.eng0.s2.OpenPool.b`
+        assert_eq!(
+            ir.blocks[1].lock_targets[0].target_path,
+            "mutonse.eng0.s2.OpenPool.b"
+        );
         assert!(!ir.blocks[1].lock_targets[0].warding);
-        // Explicit `warding` block overrides `unwarded` boundary -> boundary lock on `OpenPool`
-        assert_eq!(ir.blocks[2].lock_targets[0].target_path, "OpenPool");
+        // Explicit `warding` block overrides `unwarded` boundary -> boundary lock on `mutonse.eng0.s2.OpenPool`
+        assert_eq!(
+            ir.blocks[2].lock_targets[0].target_path,
+            "mutonse.eng0.s2.OpenPool"
+        );
         assert!(ir.blocks[2].lock_targets[0].warding);
-        // Explicit `unwarded` block overrides `warding` boundary -> per-variable lock on `Guarded.a`
-        assert_eq!(ir.blocks[3].lock_targets[0].target_path, "Guarded.a");
+        // Explicit `unwarded` block overrides `warding` boundary -> per-variable lock on `mutonse.eng0.s2.Guarded.a`
+        assert_eq!(
+            ir.blocks[3].lock_targets[0].target_path,
+            "mutonse.eng0.s2.Guarded.a"
+        );
         assert!(!ir.blocks[3].lock_targets[0].warding);
     }
 
@@ -651,9 +663,14 @@ stdout << bank.balance << endl;
         let ir = ir::lower_to_ir(&prog, "eng0", "s_fx");
         assert_eq!(ir.blocks.len(), 7);
 
-        // Block 0 & 1: `bank:deposit(1)` writes `bank.balance`, locking `bank` -> serialized (1 depends on 0)
-        assert!(ir.blocks[0].outputs.contains(&"bank.balance".to_string()));
-        assert_eq!(ir.blocks[0].lock_targets[0].target_path, "bank");
+        // Block 0 & 1: `bank:deposit(1)` writes `mutonse.eng0.s_fx.bank.balance`, locking `mutonse.eng0.s_fx.bank` -> serialized (1 depends on 0)
+        assert!(ir.blocks[0]
+            .outputs
+            .contains(&"mutonse.eng0.s_fx.bank.balance".to_string()));
+        assert_eq!(
+            ir.blocks[0].lock_targets[0].target_path,
+            "mutonse.eng0.s_fx.bank"
+        );
         assert_eq!(ir.blocks[1].depends_on, vec![0]);
 
         // Block 2: `other_bank:deposit(1)` touches independent boundary -> parallel (no deps)

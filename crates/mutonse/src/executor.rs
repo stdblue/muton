@@ -15,10 +15,21 @@ use crate::wasm_plugin::WasmPlugin;
 pub struct FuncRegistry {
     /// L1: `(module_path, func_name) -> FuncDecl` (object/module-scoped)
     pub module_funcs: HashMap<(String, String), FuncDecl>,
+    /// Defining file boundary for L1 module-scoped funcs: `(module_path, func_name) -> "mutonse.<eng>.<sid>"` (Issue #24)
+    pub module_func_origins: HashMap<(String, String), String>,
     /// L3: `func_name -> FuncDecl` (defined in current script/REPL boundary)
     pub script_funcs: HashMap<String, FuncDecl>,
+    /// Defining file boundary for L3 script-level funcs: `func_name -> "mutonse.<eng>.<sid>"` (Issue #24)
+    pub script_func_origins: HashMap<String, String>,
     /// L4: `func_name -> (origin_module_path -> FuncDecl)` (imported libraries; sibling collisions fail fast)
     pub imported_funcs: HashMap<String, BTreeMap<String, FuncDecl>>,
+    /// Declared symbols per file boundary for shared-boundary collision detection (Issue #23):
+    /// `boundary_ns -> (symbol_name -> Option<canonical_file_path>)`
+    pub script_symbols: HashMap<String, HashMap<String, Option<String>>>,
+    /// `public` / `protected` boundary roots directly under `mutonse.<engine_id>.`
+    pub engine_roots: BTreeSet<String>,
+    /// `public shared` boundary roots directly under the cluster root
+    pub shared_roots: BTreeSet<String>,
     /// `contract_name -> ContractDecl`
     pub contracts: HashMap<String, ContractDecl>,
     /// L1 (native namespaces): Built-in Rust native functions (`muton.fs`, `muton.json`, etc.)
@@ -93,6 +104,19 @@ impl FuncRegistry {
         }
     }
 
+    /// Register a standalone `func` with its defining file boundary path for static free-var resolution (Issue #24).
+    pub fn register_standalone_with_origin(
+        &mut self,
+        engine_id: &str,
+        script_id: &str,
+        func: FuncDecl,
+    ) {
+        let origin_ns = format!("mutonse.{engine_id}.{script_id}");
+        self.script_func_origins
+            .insert(func.name.clone(), origin_ns);
+        self.register_standalone(script_id, func);
+    }
+
     pub fn has_any_global(&self, name: &str) -> bool {
         self.script_funcs.contains_key(name)
             || self
@@ -159,6 +183,11 @@ pub struct RuntimeError {
 }
 
 impl RuntimeError {
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
             code: "runtime.error".to_string(),
@@ -233,6 +262,54 @@ enum ControlFlow {
     Return(Value),
 }
 
+/// Build the static short-name map for a file boundary `origin_ns` (`mutonse.<engine_id>.<script_id>`):
+/// 2. File boundary: direct children (vars & boundaries) of `origin_ns`.
+/// 3. Local boundary: REPL vars (`mutonse.<engine_id>.repl.<var>`) and `public`/`protected` engine roots.
+/// Other scripts' private file boundaries are intentionally NOT searched (Issue #23 Option 2).
+fn build_static_name_map(
+    memory: &BTreeMap<String, Value>,
+    engine_id: &str,
+    origin_ns: &str,
+    engine_roots: &BTreeSet<String>,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let engine_prefix = format!("mutonse.{engine_id}.");
+    let repl_prefix = format!("{engine_prefix}repl.");
+    let origin_dot = format!("{origin_ns}.");
+
+    // Step 3 (lowest priority): engine-level public/protected roots
+    for root in engine_roots {
+        map.entry(root.clone())
+            .or_insert_with(|| format!("{engine_prefix}{root}"));
+    }
+
+    // Step 3: REPL variables (`mutonse.<engine_id>.repl.<var>`)
+    for path in memory.keys() {
+        if let Some(rest) = path.strip_prefix(&repl_prefix) {
+            if let Some((first, _)) = rest.split_once('.') {
+                map.entry(first.to_string())
+                    .or_insert_with(|| format!("{repl_prefix}{first}"));
+            } else if !rest.is_empty() {
+                map.entry(rest.to_string())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+    }
+
+    // Step 2 (higher priority): direct children of the defining file boundary
+    for path in memory.keys() {
+        if let Some(rest) = path.strip_prefix(&origin_dot) {
+            if let Some((first, _)) = rest.split_once('.') {
+                map.insert(first.to_string(), format!("{origin_dot}{first}"));
+            } else if !rest.is_empty() {
+                map.insert(rest.to_string(), path.clone());
+            }
+        }
+    }
+
+    map
+}
+
 /// Directly invoke a message (`target_path:selector(args...)`) on this engine (used by gRPC `CallMessage`).
 pub fn execute_direct_message(
     target_path: &str,
@@ -243,19 +320,13 @@ pub fn execute_direct_message(
     funcs: &FuncRegistry,
     stdio: &StdioContext,
 ) -> Result<(Value, BTreeMap<String, Value>), RuntimeError> {
-    let engine_ns_prefix = format!("mutonse.{engine_id}.");
-    let mut external_name_map: HashMap<String, String> = HashMap::new();
-    for path in working_copy.keys() {
-        if let Some(after_engine) = path.strip_prefix(&engine_ns_prefix) {
-            if let Some((_, short)) = after_engine.split_once('.') {
-                if !short.contains('.') {
-                    external_name_map.insert(short.to_string(), path.clone());
-                }
-            }
-        } else if !path.contains('.') {
-            external_name_map.insert(path.clone(), path.clone());
-        }
-    }
+    let origin_ns = funcs
+        .module_func_origins
+        .get(&(target_path.to_string(), selector.to_string()))
+        .cloned()
+        .unwrap_or_else(|| format!("mutonse.{engine_id}.repl"));
+    let external_name_map =
+        build_static_name_map(&working_copy, engine_id, &origin_ns, &funcs.engine_roots);
     let mut ctx = ExecContext {
         memory: working_copy,
         name_map: HashMap::new(),
@@ -298,26 +369,83 @@ pub fn execute_block(
     funcs: &FuncRegistry,
     stdio: &StdioContext,
 ) -> Result<BlockExecResult, RuntimeError> {
-    let engine_ns_prefix = format!("mutonse.{engine_id}.");
     let mut external_name_map: HashMap<String, String> = HashMap::new();
     let mut name_map: HashMap<String, String> = HashMap::new();
     let mut pending_consts: BTreeSet<String> = BTreeSet::new();
 
-    // Map short names of [in] / [out] external paths first
-    for path in block.inputs.iter().chain(block.outputs.iter()) {
-        if let Some(after_engine) = path.strip_prefix(&engine_ns_prefix) {
-            if let Some((_, short)) = after_engine.split_once('.') {
-                if !short.contains('.') {
-                    external_name_map.insert(short.to_string(), path.clone());
-                }
+    // Populate Step 3 (REPL vars + public/protected roots) and Step 2 (this file boundary)
+    let engine_prefix = format!("mutonse.{engine_id}.");
+    let repl_prefix = format!("{engine_prefix}repl.");
+    let origin_ns = block
+        .inputs
+        .iter()
+        .chain(block.outputs.iter())
+        .chain(block.init_vars.iter().map(|v| &v.path))
+        .find_map(|p| {
+            let after = p.strip_prefix(&engine_prefix)?;
+            let (seg, _) = after.split_once('.')?;
+            if funcs.engine_roots.contains(seg) {
+                None
+            } else {
+                Some(format!("{engine_prefix}{seg}"))
             }
-        } else if !path.contains('.') {
-            external_name_map.insert(path.clone(), path.clone());
+        });
+
+    for root in &funcs.engine_roots {
+        let full = format!("{engine_prefix}{root}");
+        name_map.entry(root.clone()).or_insert_with(|| full.clone());
+        external_name_map.entry(root.clone()).or_insert(full);
+    }
+    for path in working_copy.keys() {
+        if let Some(rest) = path.strip_prefix(&repl_prefix) {
+            if let Some((first, _)) = rest.split_once('.') {
+                let full = format!("{repl_prefix}{first}");
+                name_map
+                    .entry(first.to_string())
+                    .or_insert_with(|| full.clone());
+                external_name_map.entry(first.to_string()).or_insert(full);
+            } else if !rest.is_empty() {
+                name_map
+                    .entry(rest.to_string())
+                    .or_insert_with(|| path.clone());
+                external_name_map
+                    .entry(rest.to_string())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+    }
+
+    // Map direct children of this script's own [in] / [out] external paths (Step 2).
+    // Do NOT overwrite an existing Step 3 (REPL / public / protected) binding when the
+    // script-local placeholder path does not exist in `working_copy` (Issue #23).
+    for path in block.inputs.iter().chain(block.outputs.iter()) {
+        if let Some(orig) = &origin_ns {
+            let orig_dot = format!("{orig}.");
+            if let Some(rest) = path.strip_prefix(&orig_dot) {
+                let (short, full) = if let Some((first, _)) = rest.split_once('.') {
+                    (first.to_string(), format!("{orig_dot}{first}"))
+                } else if !rest.is_empty() {
+                    (rest.to_string(), path.clone())
+                } else {
+                    continue;
+                };
+                let full_dot = format!("{full}.");
+                let exists_in_mem = working_copy
+                    .keys()
+                    .any(|k| k == &full || k.starts_with(&full_dot));
+                if exists_in_mem || !name_map.contains_key(&short) {
+                    name_map.insert(short.clone(), full.clone());
+                    external_name_map.insert(short, full);
+                }
+                continue;
+            }
         }
         if let Some((_, short)) = path.rsplit_once('.') {
-            name_map.insert(short.to_string(), path.clone());
+            name_map
+                .entry(short.to_string())
+                .or_insert_with(|| path.clone());
         } else {
-            name_map.insert(path.clone(), path.clone());
+            name_map.entry(path.clone()).or_insert_with(|| path.clone());
         }
     }
 
@@ -463,6 +591,39 @@ struct ExecContext<'f> {
 }
 
 impl<'f> ExecContext<'f> {
+    /// Find same-named variables or boundaries in sibling file boundaries to emit helpful `err.hint` suggestions.
+    fn suggest_sibling_paths(&self, short_name: &str) -> Vec<String> {
+        let engine_prefix = format!("mutonse.{}.", self.engine_id);
+        let mut found = BTreeSet::new();
+        for k in self.memory.keys() {
+            if let Some(after_engine) = k.strip_prefix(&engine_prefix) {
+                if let Some((_, rest)) = after_engine.split_once('.') {
+                    let first = rest.split('.').next().unwrap_or("");
+                    if first == short_name {
+                        let ns = after_engine.split('.').next().unwrap_or("");
+                        found.insert(format!("{engine_prefix}{ns}.{short_name}"));
+                    }
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    fn undefined_var_error(&self, name: &str, path: &str) -> RuntimeError {
+        let candidates = self.suggest_sibling_paths(name);
+        let err = RuntimeError::new(format!("undefined variable '{name}' ({path})"));
+        if candidates.len() == 1 {
+            err.with_hint(format!("did you mean '{}'?", candidates[0]))
+        } else if candidates.len() > 1 {
+            err.with_hint(format!(
+                "found in other namespace(s): {} — specify a fully qualified name",
+                candidates.join(", ")
+            ))
+        } else {
+            err
+        }
+    }
+
     fn check_writable(&self, path: &str) -> Result<(), RuntimeError> {
         if crate::object_graph::path_or_ancestor_in(&self.const_paths, path) {
             return Err(RuntimeError::new(format!(
@@ -517,9 +678,10 @@ impl<'f> ExecContext<'f> {
                 }
                 if let Some(first) = parts.first() {
                     if let Some(mapped) = self.name_map.get(first) {
-                        if mapped.starts_with("__arg.") && parts.len() > 1 {
+                        if parts.len() > 1 {
                             return Ok(format!("{mapped}.{}", parts[1..].join(".")));
                         }
+                        return Ok(mapped.clone());
                     }
                 }
                 Ok(raw)
@@ -1130,7 +1292,7 @@ impl<'f> ExecContext<'f> {
                 self.memory
                     .get(&path)
                     .cloned()
-                    .ok_or_else(|| RuntimeError::new(format!("undefined variable '{name}' ({path})")))
+                    .ok_or_else(|| self.undefined_var_error(name, &path))
             }
             ExprKind::Member { .. } => {
                 let path = self.resolve_path(expr)?;
@@ -1335,7 +1497,12 @@ impl<'f> ExecContext<'f> {
                                         return Ok(Value::Void);
                                     }
                                     let eval_args = self.eval_pipe_args(args, piped)?;
-                                    return self.invoke_func(&func, None, &eval_args);
+                                    let origin = self
+                                        .funcs
+                                        .script_func_origins
+                                        .get(&func.name)
+                                        .map(|s| s.as_str());
+                                    return self.invoke_func(&func, None, origin, &eval_args);
                                 }
                             }
                         }
@@ -1353,7 +1520,12 @@ impl<'f> ExecContext<'f> {
                                 .ok_or_else(|| {
                                     RuntimeError::new(format!("undefined function '{func_name}'"))
                                 })?;
-                            return self.invoke_func(&func, None, &[piped]);
+                            let origin = self
+                                .funcs
+                                .script_func_origins
+                                .get(&func.name)
+                                .map(|s| s.as_str());
+                            return self.invoke_func(&func, None, origin, &[piped]);
                         }
                         // User-defined `Streamable` object sink: `expr >> target` -> `target:write(expr)` and tee `expr`
                         ExprKind::Ident(_) | ExprKind::Member { .. } => {
@@ -1447,7 +1619,12 @@ impl<'f> ExecContext<'f> {
                         for a in args {
                             eval_args.push(self.eval_expr(a)?);
                         }
-                        return self.invoke_func(&func, None, &eval_args);
+                        let origin = self
+                            .funcs
+                            .script_func_origins
+                            .get(&func.name)
+                            .map(|s| s.as_str());
+                        return self.invoke_func(&func, None, origin, &eval_args);
                     }
                 }
                 Err(RuntimeError::new(format!(
@@ -1679,7 +1856,12 @@ impl<'f> ExecContext<'f> {
             }
             // If not a local variable in memory, treat raw namespace as the object base
             let resolved = self.resolve_path(target)?;
-            if !self.memory.contains_key(&resolved) {
+            let resolved_dot = format!("{resolved}.");
+            if !self
+                .memory
+                .keys()
+                .any(|k| k == &resolved || k.starts_with(&resolved_dot))
+            {
                 return Ok(raw);
             }
             return Ok(resolved);
@@ -1712,6 +1894,28 @@ impl<'f> ExecContext<'f> {
             if raw == self.engine_id && !self.memory.contains_key(&resolved_path) {
                 return Ok(format!("mutonse.{}", self.engine_id));
             }
+        let resolved_dot = format!("{resolved_path}.");
+        let is_file_boundary_target = resolved_path != raw
+            && self
+                .engine_prefix
+                .as_ref()
+                .is_some_and(|p| resolved_path.starts_with(&format!("{p}.")));
+        let resolved_exists = resolved_path != raw
+            && (self
+                .memory
+                .keys()
+                .any(|k| k == &resolved_path || k.starts_with(&resolved_dot))
+                || self
+                    .funcs
+                    .module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &resolved_path));
+        if resolved_exists
+            || (is_file_boundary_target
+                && (selector == "restore" || self.funcs.has_any_global(selector)))
+        {
+            return Ok(resolved_path);
+        }
             if raw == "mutonse"
                 || raw == "this"
                 || self.engine_prefix.as_deref() == Some(raw.as_str())
@@ -1757,7 +1961,13 @@ impl<'f> ExecContext<'f> {
                     self.verify_contract(&prefix, contract_path)?;
                 }
                 let alias = func.target_param.clone();
-                return self.invoke_func(&func, Some((alias, prefix)), args);
+                let origin = self
+                    .funcs
+                    .module_func_origins
+                    .get(&(qual_ns.clone(), selector.to_string()))
+                    .or_else(|| self.funcs.script_func_origins.get(selector))
+                    .map(|s| s.as_str());
+                return self.invoke_func(&func, Some((alias, prefix)), origin, args);
             }
             if let Some(native_fn) = self.funcs.natives.get(&qual_ns, selector) {
                 return native_fn(args);
@@ -1787,7 +1997,12 @@ impl<'f> ExecContext<'f> {
             .get(&(prefix.clone(), selector.to_string()))
             .cloned()
         {
-            return self.invoke_func(&func, Some((None, prefix)), args);
+            let origin = self
+                .funcs
+                .module_func_origins
+                .get(&(prefix.clone(), selector.to_string()))
+                .map(|s| s.as_str());
+            return self.invoke_func(&func, Some((None, prefix)), origin, args);
         }
         if let Some(native_fn) = self.funcs.natives.get(&prefix, selector) {
             return native_fn(args);
@@ -1816,7 +2031,12 @@ impl<'f> ExecContext<'f> {
                 self.verify_contract(&prefix, contract_path)?;
             }
             let alias = func.target_param.clone();
-            return self.invoke_func(&func, Some((alias, prefix)), args);
+            let origin = self
+                .funcs
+                .script_func_origins
+                .get(selector)
+                .map(|s| s.as_str());
+            return self.invoke_func(&func, Some((alias, prefix)), origin, args);
         }
 
         // L5: Universal built-in object primitives & stdio messages
@@ -2015,9 +2235,26 @@ impl<'f> ExecContext<'f> {
                     )))
                 }
             }
-            other => Err(RuntimeError::new(format!(
-                "unknown message ':{other}' for memory space '{target_path}'"
-            ))),
+            other => {
+                let short = target_path.rsplit('.').next().unwrap_or(target_path);
+                let candidates = self.suggest_sibling_paths(short);
+                let err = RuntimeError::new(format!(
+                    "unknown message ':{other}' for memory space '{target_path}'"
+                ));
+                if candidates.len() == 1 {
+                    Err(err.with_hint(format!(
+                        "did you mean '{}:{other}'?",
+                        candidates[0]
+                    )))
+                } else if candidates.len() > 1 {
+                    Err(err.with_hint(format!(
+                        "found in other namespace(s): {} — specify a fully qualified name",
+                        candidates.join(", ")
+                    )))
+                } else {
+                    Err(err)
+                }
+            }
         }
     }
 
@@ -2054,6 +2291,7 @@ impl<'f> ExecContext<'f> {
         &mut self,
         func: &FuncDecl,
         target_binding: Option<(Option<String>, String)>,
+        origin_boundary: Option<&str>,
         args: &[Value],
     ) -> Result<Value, RuntimeError> {
         if args.len() != func.params.len() {
@@ -2066,7 +2304,17 @@ impl<'f> ExecContext<'f> {
         }
 
         let mut child_memory = self.memory.clone();
-        let mut child_name_map = self.external_name_map.clone();
+        let child_external_name_map = if let Some(origin) = origin_boundary {
+            build_static_name_map(
+                &self.memory,
+                &self.engine_id,
+                origin,
+                &self.funcs.engine_roots,
+            )
+        } else {
+            self.external_name_map.clone()
+        };
+        let mut child_name_map = child_external_name_map.clone();
         let mut child_type_constraints = HashMap::new();
         for (param, val) in func.params.iter().zip(args.iter()) {
             let local_key = format!("__arg.{}", param.name);
@@ -2093,7 +2341,7 @@ impl<'f> ExecContext<'f> {
         let mut child = ExecContext {
             memory: child_memory,
             name_map: child_name_map,
-            external_name_map: self.external_name_map.clone(),
+            external_name_map: child_external_name_map,
             in_func: true,
             target_alias,
             module_scope,

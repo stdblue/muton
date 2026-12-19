@@ -435,7 +435,28 @@ impl Engine {
             )?;
         }
         let base_dir = path.parent().map(Path::to_path_buf);
-        self.run_source_with_header(&source, base_dir.as_deref(), header)
+        let canonical = fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        let default_sid = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|stem| {
+                let cleaned: String = stem
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                cleaned
+            })
+            .filter(|s| !s.is_empty());
+        self.run_source_with_header_and_origin(
+            &source,
+            base_dir.as_deref(),
+            header,
+            Some(&canonical),
+            default_sid,
+        )
     }
 
     /// Parse, lower to Block IR, and execute a muton script across the multi-threaded scheduler.
@@ -454,23 +475,26 @@ impl Engine {
             muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
                 .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
         }
-        self.run_source_with_header(source, base_dir, header)
+        self.run_source_with_header_and_origin(source, base_dir, header, None, None)
     }
 
-    fn run_source_with_header(
+    fn run_source_with_header_and_origin(
         &self,
         source: &str,
         base_dir: Option<&Path>,
         header: muton_lang::header::FileHeader,
+        source_file: Option<&str>,
+        default_sid: Option<String>,
     ) -> Result<RunOutput, EngineError> {
         let program = muton_lang::parse(source)?;
         let sid = header
             .boundary
+            .or(default_sid)
             .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)));
         let ir = muton_lang::ir::lower_to_ir(&program, &self.id, &sid);
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, base_dir, &mut loading)?;
-        let res = scheduler::run_program(
+        let res = scheduler::run_program_with_origin(
             &ir,
             &self.graph,
             &self.locks,
@@ -478,6 +502,7 @@ impl Engine {
             &self.stdio,
             self.mode,
             &self.anon_counter,
+            source_file,
         )?;
         self.propagate_changes(
             &res.attached_changes,
@@ -1279,8 +1304,28 @@ impl Engine {
             .expect("object graph poisoned")
             .clone_working_copy();
         let funcs_snapshot = self.funcs.read().expect("func registry poisoned").clone();
+        let resolved_target = if !target_path.starts_with("mutonse.")
+            && !funcs_snapshot.shared_roots.contains(target_path.split('.').next().unwrap_or(""))
+        {
+            let engine_target = format!("mutonse.{}.{target_path}", self.id);
+            let engine_dot = format!("{engine_target}.");
+            let exists_under_engine = working_copy
+                .keys()
+                .any(|k| k == &engine_target || k.starts_with(&engine_dot))
+                || funcs_snapshot
+                    .module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &engine_target);
+            if exists_under_engine {
+                engine_target
+            } else {
+                target_path.to_string()
+            }
+        } else {
+            target_path.to_string()
+        };
         let (val, changes) = executor::execute_direct_message(
-            target_path,
+            &resolved_target,
             selector,
             args,
             working_copy,
@@ -1420,6 +1465,39 @@ impl Engine {
             remote_hlc
         } else {
             self.hlc.tick()
+        };
+
+        let resolved_remote_path;
+        let path = if !path.starts_with("mutonse.") {
+            let root_seg = path.split('.').next().unwrap_or("");
+            let is_shared_root = self
+                .funcs
+                .read()
+                .expect("func registry poisoned")
+                .shared_roots
+                .contains(root_seg);
+            if !is_shared_root {
+                let candidate = format!("mutonse.{}.{path}", self.id);
+                let g = self.graph.read().expect("object graph poisoned");
+                let snap = g.snapshot();
+                let parent_exists = snap.contains_key(&candidate)
+                    || candidate
+                        .rsplit_once('.')
+                        .is_some_and(|(parent, _)| {
+                            let pd = format!("{parent}.");
+                            snap.keys().any(|k| k == parent || k.starts_with(&pd))
+                        });
+                if parent_exists {
+                    resolved_remote_path = candidate;
+                    resolved_remote_path.as_str()
+                } else {
+                    path
+                }
+            } else {
+                path
+            }
+        } else {
+            path
         };
 
         let (applied, is_shared) = {
@@ -1819,9 +1897,10 @@ impl Engine {
             ));
         }
 
-        let old_repl_prefix = format!("mutonse.{}.repl.", snap.engine_id);
-        let new_repl_prefix = format!("mutonse.{}.repl.", self.id);
+        let old_engine_prefix = format!("mutonse.{}.", snap.engine_id);
+        let new_engine_prefix = format!("mutonse.{}.", self.id);
 
+        let mut restored_engine_roots = BTreeSet::new();
         let mut restored_objects = Vec::with_capacity(snap.objects.len());
         for entry in snap.objects {
             let val = entry
@@ -1834,15 +1913,30 @@ impl Engine {
                 2 => muton_lang::ast::Visibility::Public,
                 _ => muton_lang::ast::Visibility::Private,
             };
-            // Remap previous session's REPL-scoped variables to this engine's ID
+            // Remap previous session's engine-scoped paths (`mutonse.<old_id>.*`) to this engine's ID
             let remapped_path = if !snap.engine_id.is_empty()
-                && entry.path.starts_with(&old_repl_prefix)
+                && entry.path.starts_with(&old_engine_prefix)
             {
-                format!("{new_repl_prefix}{}", &entry.path[old_repl_prefix.len()..])
+                let rest = &entry.path[old_engine_prefix.len()..];
+                if matches!(
+                    vis,
+                    muton_lang::ast::Visibility::Public | muton_lang::ast::Visibility::Protected
+                ) {
+                    if let Some(root) = rest.split('.').next() {
+                        if !root.is_empty() && root != "repl" {
+                            restored_engine_roots.insert(root.to_string());
+                        }
+                    }
+                }
+                format!("{new_engine_prefix}{rest}")
             } else {
                 entry.path
             };
             restored_objects.push((remapped_path, val, vis));
+        }
+        if !restored_engine_roots.is_empty() {
+            let mut reg = self.funcs.write().expect("func registry poisoned");
+            reg.engine_roots.extend(restored_engine_roots);
         }
 
         let count = self
@@ -2007,22 +2101,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.executed_blocks, 2);
-        assert_eq!(engine.read("space.a.x"), Some(Value::Int(42)));
-        assert_eq!(engine.read("space.b.y"), Some(Value::Int(99)));
+        assert_eq!(
+            engine.read("mutonse.local.script_1.space.a.x"),
+            Some(Value::Int(42))
+        );
+        assert_eq!(
+            engine.read("mutonse.local.script_1.space.b.y"),
+            Some(Value::Int(99))
+        );
     }
 
     #[test]
     fn fail_fast_does_not_attach_on_division_by_zero() {
         let engine = Engine::new("local");
         engine
-            .run_source("safe.box { var v = 0; } { safe.box.v = 7; }")
+            .run_interactive("safe.box { var v = 0; } { safe.box.v = 7; }")
             .unwrap();
-        assert_eq!(engine.read("safe.box.v"), Some(Value::Int(7)));
+        assert_eq!(
+            engine.read("mutonse.local.repl.safe.box.v"),
+            Some(Value::Int(7))
+        );
 
-        let err = engine.run_source("{ safe.box.v = 100; safe.box.v = 1 / 0; }");
+        let err = engine.run_interactive("{ safe.box.v = 100; safe.box.v = 1 / 0; }");
         assert!(err.is_err());
         // Working copy was discarded without attaching -> original value 7 preserved!
-        assert_eq!(engine.read("safe.box.v"), Some(Value::Int(7)));
+        assert_eq!(
+            engine.read("mutonse.local.repl.safe.box.v"),
+            Some(Value::Int(7))
+        );
     }
 
     #[test]
@@ -2124,7 +2230,10 @@ mod tests {
             .run_source(&format!("{{ {mounted_count} = 100; }}"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("shared.space.count"), Some(Value::Int(100)));
+        assert_eq!(
+            engine_a.read(&format!("mutonse.{}.shared.space.count", engine_a.id)),
+            Some(Value::Int(100))
+        );
 
         // 3. Declaring a brand-new qualified `var` inside Engine A's `public` module from Engine B
         let new_remote_var = format!("mutonse.{}.shared.space.added", engine_a.id);
@@ -2132,8 +2241,8 @@ mod tests {
             .run_source(&format!("var {new_remote_var} = 777;"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("shared.space.added"), Some(Value::Int(777)));
-        assert!(engine_a.is_public("shared.space.added"));
+        assert_eq!(engine_a.read(&new_remote_var), Some(Value::Int(777)));
+        assert!(engine_a.is_public(&new_remote_var));
 
         // 4. `protected` module allows reading/writing existing variable, but FORBIDS adding a new variable
         let guarded_val = format!("mutonse.{}.guarded.box.value", engine_a.id);
@@ -2142,14 +2251,14 @@ mod tests {
             .run_source(&format!("{{ {guarded_val} = 55; }}"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("guarded.box.value"), Some(Value::Int(55)));
+        assert_eq!(engine_a.read(&guarded_val), Some(Value::Int(55)));
 
         let forbidden_ext = format!("mutonse.{}.guarded.box.injected", engine_a.id);
         engine_b
             .run_source(&format!("var {forbidden_ext} = 999;"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("guarded.box.injected"), None);
+        assert_eq!(engine_a.read(&forbidden_ext), None);
     }
 
     #[test]
@@ -2176,8 +2285,8 @@ mod tests {
         assert_eq!(
             ls_out.anonymous_result.map(|(_, v)| v),
             Some(Value::Array(vec![
-                Value::String("SampleA.x".to_string()),
-                Value::String("SampleA.y".to_string()),
+                Value::String("mutonse.local.repl.SampleA.x".to_string()),
+                Value::String("mutonse.local.repl.SampleA.y".to_string()),
             ]))
         );
     }
@@ -2209,8 +2318,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.stdout, "42,7,12");
-        assert_eq!(engine.read("SampleB.count"), Some(Value::Int(12)));
-        assert!(engine.is_public("SampleB.count"));
+        assert_eq!(
+            engine.read("mutonse.local.SampleB.count"),
+            Some(Value::Int(12))
+        );
+        assert!(engine.is_public("mutonse.local.SampleB.count"));
     }
 
     #[test]
@@ -2659,18 +2771,37 @@ mod tests {
         assert_eq!(restored, 4);
 
         // Module objects and their visibility / public namespaces are preserved
-        assert_eq!(engine2.read("App.count"), Some(Value::Int(42)));
+        let app_prefix = format!("mutonse.{}.App", engine2.id);
+        let vault_prefix = format!("mutonse.{}.Vault", engine2.id);
+        let snap = engine2.snapshot();
+        let app_count_key = snap
+            .keys()
+            .find(|k| k.ends_with(".App.count"))
+            .unwrap()
+            .clone();
+        let app_title_key = snap
+            .keys()
+            .find(|k| k.ends_with(".App.title"))
+            .unwrap()
+            .clone();
+        let vault_secret_key = snap
+            .keys()
+            .find(|k| k.ends_with(".Vault.secret"))
+            .unwrap()
+            .clone();
+        let _ = (app_prefix, vault_prefix);
+        assert_eq!(engine2.read(&app_count_key), Some(Value::Int(42)));
         assert_eq!(
-            engine2.read("App.title"),
+            engine2.read(&app_title_key),
             Some(Value::String("hello muton".to_string()))
         );
-        assert_eq!(engine2.read("Vault.secret"), Some(Value::Int(999)));
+        assert_eq!(engine2.read(&vault_secret_key), Some(Value::Int(999)));
         assert_eq!(
-            engine2.visibility("App.count"),
+            engine2.visibility(&app_count_key),
             muton_lang::ast::Visibility::Public
         );
         assert_eq!(
-            engine2.visibility("Vault.secret"),
+            engine2.visibility(&vault_secret_key),
             muton_lang::ast::Visibility::Protected
         );
 
@@ -2731,11 +2862,11 @@ mod tests {
         let out = engine.run_source(&script).unwrap();
         assert_eq!(out.stdout, "42,true,3.5,42,42");
         assert_eq!(
-            engine.read("FromTxt.name"),
+            engine.read("mutonse.local.script_1.FromTxt.name"),
             Some(Value::String("Hello\nmuton".to_string()))
         );
         assert_eq!(
-            engine.read("FromBin.name"),
+            engine.read("mutonse.local.script_1.FromBin.name"),
             Some(Value::String("Hello\nmuton".to_string()))
         );
 
@@ -2790,12 +2921,12 @@ mod tests {
             .run_interactive(r#"stdout << User:remove("role") << "," << User:has("role");"#)
             .unwrap();
         assert_eq!(rem_out.stdout, "true,false");
-        assert_eq!(engine.read("User.role"), None);
+        assert_eq!(engine.read("mutonse.local.repl.User.role"), None);
 
         // Undo restores the deleted key!
         assert!(engine.undo());
         assert_eq!(
-            engine.read("User.role"),
+            engine.read("mutonse.local.repl.User.role"),
             Some(Value::String("admin".to_string()))
         );
 
@@ -2890,12 +3021,15 @@ mod tests {
             r#"{"age":30,"name":"Alice","profile":{"email":"alice@example.com"}}"#
         );
         assert_eq!(
-            engine.read("CloneUser.name"),
+            engine.read("mutonse.local.repl.CloneUser.name"),
             Some(Value::String("Alice".to_string()))
         );
-        assert_eq!(engine.read("CloneUser.age"), Some(Value::Int(30)));
         assert_eq!(
-            engine.read("CloneUser.profile.email"),
+            engine.read("mutonse.local.repl.CloneUser.age"),
+            Some(Value::Int(30))
+        );
+        assert_eq!(
+            engine.read("mutonse.local.repl.CloneUser.profile.email"),
             Some(Value::String("alice@example.com".to_string()))
         );
 
@@ -2967,9 +3101,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out1.stdout, "100|recovered|1");
-        assert_eq!(engine.read("Account.balance"), Some(Value::Int(100)));
         assert_eq!(
-            engine.read("Account.status"),
+            engine.read("mutonse.local.repl.Account.balance"),
+            Some(Value::Int(100))
+        );
+        assert_eq!(
+            engine.read("mutonse.local.repl.Account.status"),
             Some(Value::String("recovered".to_string()))
         );
 
@@ -2987,7 +3124,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out2.stdout, "100|1|false|-1");
-        assert_eq!(engine.read("Account.balance"), Some(Value::Int(100)));
+        assert_eq!(
+            engine.read("mutonse.local.repl.Account.balance"),
+            Some(Value::Int(100))
+        );
 
         // `retry(2)` without `recover` fails fast after 1 attempt for non-retryable error
         let err_no_recover = engine.run_interactive("retry(2) { var x = 1 / 0; }");
@@ -3060,7 +3200,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out2.stdout, "10|1|user.bailed|7|give up");
-        assert_eq!(engine.read("State.n"), Some(Value::Int(10)));
+        assert_eq!(
+            engine.read("mutonse.local.repl.State.n"),
+            Some(Value::Int(10))
+        );
 
         // 3. `bail` propagates across `func` boundaries to the enclosing `try` / `recover`
         let out3 = engine
@@ -4155,15 +4298,18 @@ stdout << c << "|" << d << "|" << e << endl;
         let id_out = client.exec_command("id").await.unwrap();
         assert_eq!(id_out.trim(), "srv_attach");
 
-        let ls_out = client.exec_command("ls app").await.unwrap();
-        assert!(ls_out.contains("[public] app.count = 42"), "ls_out={ls_out}");
+        let ls_out = client.exec_command("ls mutonse.srv_attach.app").await.unwrap();
+        assert!(
+            ls_out.contains("[public] mutonse.srv_attach.app.count = 42"),
+            "ls_out={ls_out}"
+        );
 
         // 4. `:undo` over gRPC rolls back the remote Object Graph cleanly
         let undo_out = client.exec_command("undo").await.unwrap();
         assert!(undo_out.contains("undone"));
-        let ls_after_undo = client.exec_command("ls app").await.unwrap();
+        let ls_after_undo = client.exec_command("ls mutonse.srv_attach.app").await.unwrap();
         assert!(
-            ls_after_undo.contains("[public] app.count = 10"),
+            ls_after_undo.contains("[public] mutonse.srv_attach.app.count = 10"),
             "ls_after_undo={ls_after_undo}"
         );
 
@@ -4207,8 +4353,14 @@ stdout << c << "|" << d << "|" << e << endl;
             .unwrap();
         assert_eq!(out.stdout, "via-pipe");
 
-        let ls = client.exec_command("ls pipe_obj").await.unwrap();
-        assert!(ls.contains("[public] pipe_obj.msg = via-pipe"), "ls={ls}");
+        let ls = client
+            .exec_command(&format!("ls mutonse.{pipe_id}.pipe_obj"))
+            .await
+            .unwrap();
+        assert!(
+            ls.contains(&format!("[public] mutonse.{pipe_id}.pipe_obj.msg = via-pipe")),
+            "ls={ls}"
+        );
 
         server_handle.abort();
     }
@@ -4338,7 +4490,7 @@ stdout << c << "|" << d << "|" << e << endl;
             other => panic!("expected string, got {other:?}"),
         };
         assert!(uml_str.contains("classDiagram"), "got:\n{uml_str}");
-        assert!(uml_str.contains("class app[\"app\"]"), "got:\n{uml_str}");
+        assert!(uml_str.contains("class mutonse_e_test123_app"), "got:\n{uml_str}");
         assert!(uml_str.contains("+count : Int"), "got:\n{uml_str}");
         assert!(uml_str.contains("+:inc()"), "got:\n{uml_str}");
 
@@ -4352,7 +4504,7 @@ stdout << c << "|" << d << "|" << e << endl;
             other => panic!("expected string, got {other:?}"),
         };
         assert!(puml.contains("@startuml"), "got:\n{puml}");
-        assert!(puml.contains("object \"app\""), "got:\n{puml}");
+        assert!(puml.contains("object \"mutonse.e_test123.app\""), "got:\n{puml}");
 
         // 3. Boundary-scoped `:ir` and engine-id shorthand `e_test123:ir;`
         let out = engine.run_interactive("app:ir;").unwrap();
@@ -4392,7 +4544,7 @@ stdout << c << "|" << d << "|" << e << endl;
         engine
             .run_interactive(
                 r#"
-                public bank { var alice = 10; var bob = 20; }
+                warding bank { var alice = 10; var bob = 20; }
                 warding bank.vault { var gold = 5; var silver = 7; }
                 var note = "0123456789012345678901234567890123456789012345678901234567890123456789";
                 "#,
@@ -4401,31 +4553,29 @@ stdout << c << "|" << d << "|" << e << endl;
         let rt = tokio::runtime::Runtime::new().unwrap();
         let run = |cmd: &str| rt.block_on(engine.execute_admin_command(cmd));
 
-        // 既定: 1 階層だけ。バウンダリーは直下の子の数を添えて畳む
+        // 既定: 1 階層だけ。すべて mutonse.ls_args 配下に置かれる
         let top = run(":ls").unwrap();
-        assert!(top.contains("bank/ (3)"), "top={top}");
-        assert!(!top.contains("bank.alice"), "top={top}");
-        // トップレベル変数は mutonse.<engine_id>.<script> 配下にある
         assert!(top.contains("mutonse/ (1)"), "top={top}");
         let script = run(":ls mutonse.ls_args.repl").unwrap();
         assert!(script.contains("mutonse.ls_args.repl.note = 0123"), "script={script}");
         assert!(script.contains("... (+10 chars)"), "script={script}");
+        assert!(script.contains("mutonse.ls_args.repl.bank/ (3)"), "script={script}");
 
         // パス指定（mutonse:ls 形式・末尾 ; も可）
-        let bank = run("mutonse:ls bank;").unwrap();
-        assert!(bank.contains("[public] bank.alice = 10"), "bank={bank}");
-        assert!(bank.contains("bank.vault/ (2)"), "bank={bank}");
+        let bank = run("mutonse:ls mutonse.ls_args.repl.bank;").unwrap();
+        assert!(bank.contains("mutonse.ls_args.repl.bank.alice = 10"), "bank={bank}");
+        assert!(bank.contains("mutonse.ls_args.repl.bank.vault/ (2)"), "bank={bank}");
 
         // -R で全展開、-l で値を切り詰めない
         let all = run(":ls -R -l").unwrap();
-        assert!(all.contains("bank.vault.gold = 5"), "all={all}");
+        assert!(all.contains("mutonse.ls_args.repl.bank.vault.gold = 5"), "all={all}");
         assert!(all.contains("0123456789012345678901234567890123456789012345678901234567890123456789"));
-        let d2 = run(":objects --depth 2").unwrap();
+        let d2 = run(":objects --depth 5").unwrap();
         assert!(d2.contains("bank.vault/ (2)") && d2.contains("bank.bob = 20"), "d2={d2}");
 
         // :count は配下の値の数（スクリプト側 bank:count と同じ）
-        assert_eq!(run(":count bank").unwrap().trim(), "4");
-        assert_eq!(run(":count bank.vault").unwrap().trim(), "2");
+        assert_eq!(run(":count mutonse.ls_args.repl.bank").unwrap().trim(), "4");
+        assert_eq!(run(":count mutonse.ls_args.repl.bank.vault").unwrap().trim(), "2");
         assert_eq!(run(":count nope").unwrap().trim(), "0");
         let script_count = engine.run_interactive("stdout << bank:count;").unwrap();
         assert_eq!(script_count.stdout, "4");

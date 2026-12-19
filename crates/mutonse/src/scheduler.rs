@@ -34,25 +34,113 @@ pub fn run_program(
     mode: ExecutionMode,
     anon_counter: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<ScheduleResult, RuntimeError> {
-    let mut all_attached: Vec<(String, Value)> = Vec::new();
+    run_program_with_origin(ir, graph, locks, funcs, stdio, mode, anon_counter, None)
+}
 
-    // Register module-scoped and standalone `func` / `contract` definitions into FuncRegistry
-    if !ir.funcs.is_empty()
-        || !ir.contracts.is_empty()
-        || ir.modules.iter().any(|m| !m.funcs.is_empty())
+/// Multi-threaded Promise DAG scheduler with optional canonical `source_file` path for
+/// shared-boundary (`//! muton:boundary`) collision detection (Issue #23).
+#[allow(clippy::too_many_arguments)]
+pub fn run_program_with_origin(
+    ir: &IrProgram,
+    graph: &Arc<RwLock<ObjectGraph>>,
+    locks: &Arc<LockManager>,
+    funcs: &Arc<RwLock<FuncRegistry>>,
+    stdio: &Arc<StdioContext>,
+    mode: ExecutionMode,
+    anon_counter: &Arc<std::sync::atomic::AtomicUsize>,
+    source_file: Option<&str>,
+) -> Result<ScheduleResult, RuntimeError> {
+    let mut all_attached: Vec<(String, Value)> = Vec::new();
+    let boundary_ns = format!("mutonse.{}.{}", ir.engine_id, ir.script_id);
+    let boundary_dot = format!("{boundary_ns}.");
+    let engine_prefix = format!("mutonse.{}.", ir.engine_id);
+    let is_repl = ir.script_id == "repl";
+
+    // Pre-execution validation (Issue #23): shared-boundary name collision check.
+    // Fails fast before registering any symbols or executing any block.
+    let mut declared_syms: Vec<String> = Vec::new();
+    if !is_repl {
+        for b in &ir.blocks {
+            for v in &b.init_vars {
+                if let Some(rest) = v.path.strip_prefix(&boundary_dot) {
+                    if !rest.contains('.') && !rest.is_empty() {
+                        declared_syms.push(rest.to_string());
+                    }
+                }
+            }
+        }
+        for m in &ir.modules {
+            let full = m.full_name();
+            if let Some(rest) = full.strip_prefix(&boundary_dot) {
+                if !rest.is_empty() && !rest.contains('.') {
+                    declared_syms.push(rest.to_string());
+                }
+            }
+        }
+        for f in &ir.funcs {
+            declared_syms.push(f.name.clone());
+        }
+        for c in &ir.contracts {
+            declared_syms.push(c.name.clone());
+        }
+        if !declared_syms.is_empty() {
+            let reg = funcs.read().expect("func registry poisoned");
+            if let Some(existing_map) = reg.script_symbols.get(&boundary_ns) {
+                for sym in &declared_syms {
+                    if let Some(prev_origin) = existing_map.get(sym) {
+                        let same_file = matches!(
+                            (prev_origin.as_deref(), source_file),
+                            (Some(a), Some(b)) if a == b
+                        );
+                        if !same_file {
+                            return Err(RuntimeError::with_code(
+                                "name.collision",
+                                format!(
+                                    "name collision: '{boundary_ns}.{sym}' is already defined in shared boundary '{boundary_ns}'"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Register declared symbols, module-scoped and standalone `func` / `contract` definitions into FuncRegistry
     {
         let mut reg = funcs.write().expect("func registry poisoned");
+        if !is_repl && !declared_syms.is_empty() {
+            let entry = reg.script_symbols.entry(boundary_ns.clone()).or_default();
+            for sym in declared_syms {
+                entry.insert(sym, source_file.map(|s| s.to_string()));
+            }
+        }
         for c in &ir.contracts {
             reg.contracts.insert(c.name.clone(), c.clone());
         }
         for f in &ir.funcs {
-            reg.register_standalone(&ir.script_id, f.clone());
+            reg.register_standalone_with_origin(&ir.engine_id, &ir.script_id, f.clone());
         }
         for m in &ir.modules {
             let ns = m.full_name();
+            if m.is_shared {
+                if let Some(root) = m.path.first() {
+                    reg.shared_roots.insert(root.clone());
+                }
+            } else if matches!(m.visibility, Visibility::Public | Visibility::Protected) {
+                if let Some(rest) = ns.strip_prefix(&engine_prefix) {
+                    if let Some(root) = rest.split('.').next() {
+                        if !root.is_empty() {
+                            reg.engine_roots.insert(root.to_string());
+                        }
+                    }
+                }
+            }
             for f in &m.funcs {
                 reg.module_funcs
                     .insert((ns.clone(), f.name.clone()), f.clone());
+                reg.module_func_origins
+                    .insert((ns.clone(), f.name.clone()), boundary_ns.clone());
             }
         }
     }

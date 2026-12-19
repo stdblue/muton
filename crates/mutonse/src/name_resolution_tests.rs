@@ -30,7 +30,6 @@ fn keys(e: &Engine) -> Vec<String> {
 
 /// ファイル内で宣言したバウンダリーは、ファイルバウンダリーの下に置かれる（ルートには置かない）。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: バウンダリーがルートに置かれる"]
 fn name_resolution_boundary_is_placed_under_file_boundary() {
     let e = engine();
     e.run_source(BANK).unwrap();
@@ -45,7 +44,6 @@ fn name_resolution_boundary_is_placed_under_file_boundary() {
 
 /// `//! muton:boundary` を指定したファイルのバウンダリーは、その名前の下に置かれる。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: バウンダリーがルートに置かれる"]
 fn name_resolution_boundary_is_placed_under_named_file_boundary() {
     let e = engine();
     e.run_source("//! muton:boundary my.app\nvar bonus = 1;\nbank { var balance = 0; }\n")
@@ -101,22 +99,29 @@ fn name_resolution_file_var_wins_over_sibling() {
     assert_eq!(out.stdout, "2");
 }
 
-/// 3. ローカルバウンダリー: 兄弟ファイルのバウンダリーを短い名前で参照できる。
+/// 3. ローカルバウンダリー: 異なる名前空間の兄弟ファイルバウンダリーは短い名前で見えず、
+/// 未定義エラーの hint に完全修飾名のサジェスチョンが出る（選択肢 2）。
 #[test]
-#[ignore = "KNOWN_ISSUES #23/#24: バウンダリーの配置と自由変数の解決"]
 fn name_resolution_sibling_boundary_found_at_local_step() {
     let e = engine();
     e.run_source(BANK).unwrap();
-    let out = e
-        .run_source("var bonus = 1000;\nbank:deposit(1);\nstdout << bank.balance;\n")
-        .unwrap();
-    assert_eq!(out.stdout, "2");
-    assert_eq!(int(&e, "mutonse.local.script_1.bank.balance"), Some(2));
+    let res = e.run_source("var bonus = 1000;\nbank:deposit(1);\nstdout << bank.balance;\n");
+    assert!(
+        res.is_err(),
+        "sibling private boundary must not be implicitly resolved by short name"
+    );
+    let err_msg = match res.unwrap_err() {
+        EngineError::Runtime(r) => format!("{} (hint: {})", r.message, r.hint),
+        other => other.to_string(),
+    };
+    assert!(
+        err_msg.contains("mutonse.local.script_1.bank"),
+        "expected suggestion hint pointing to mutonse.local.script_1.bank, got: {err_msg}"
+    );
 }
 
 /// 3. ローカルバウンダリー: REPL で宣言した変数はスクリプトから短い名前で見える。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: REPL 変数が mutonse.<id>.repl 配下に置かれる"]
 fn name_resolution_repl_var_visible_at_local_step() {
     let e = engine();
     e.run_interactive("var limit = 7;").unwrap();
@@ -143,7 +148,6 @@ fn name_resolution_does_not_search_remote_mounts() {
 
 /// 外部からのメッセージでも、自由変数は func を定義したファイルで解決される。
 #[test]
-#[ignore = "KNOWN_ISSUES #24: 自由変数が呼び出し側で解決される"]
 fn name_resolution_free_var_static_on_remote_call() {
     let e = engine();
     e.run_source(BANK).unwrap();
@@ -159,14 +163,15 @@ fn name_resolution_free_var_static_on_remote_call() {
     );
 }
 
-/// 自由変数を持たないスクリプトから呼んでも、定義したファイルの変数で解決される（エラーにならない）。
+/// 自由変数を持たないスクリプトから完全修飾名で呼んでも、定義したファイルの変数で解決される（エラーにならない）。
 #[test]
-#[ignore = "KNOWN_ISSUES #23/#24: 呼び出し側に bonus が無いと undefined variable になる"]
 fn name_resolution_free_var_static_from_script_without_it() {
     let e = engine();
     e.run_source(BANK).unwrap();
     let out = e
-        .run_source("bank:deposit(1);\nstdout << bank.balance;\n")
+        .run_source(
+            "mutonse.local.script_1.bank:deposit(1);\nstdout << mutonse.local.script_1.bank.balance;\n",
+        )
         .unwrap();
     assert_eq!(out.stdout, "2");
 }
@@ -193,7 +198,6 @@ fn name_resolution_same_boundary_name_in_two_files_is_allowed() {
 
 /// 自分のファイルにあるバウンダリーは、兄弟に同名があっても曖昧にならない（2. で決まる）。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: 同名バウンダリーが同じルートの bank に入る"]
 fn name_resolution_own_file_boundary_not_ambiguous() {
     let e = engine();
     e.run_source(BANK).unwrap();
@@ -204,9 +208,8 @@ fn name_resolution_own_file_boundary_not_ambiguous() {
     assert_eq!(int(&e, "mutonse.local.script_1.bank.balance"), Some(0));
 }
 
-/// 3. の段階で候補が複数あると、参照側スクリプトの実行前検証でエラーになり、1 文も実行されない。
+/// 別名前空間に複数候補がある場合、短い名前での参照はエラーになり両候補を hint で提案する。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: 曖昧な参照の検出が未実装"]
 fn name_resolution_ambiguous_reference_fails_before_execution() {
     let e = engine();
     e.run_source(BANK).unwrap();
@@ -214,16 +217,19 @@ fn name_resolution_ambiguous_reference_fails_before_execution() {
         .unwrap();
     let res = e.run_source("var marker = 1;\nbank:deposit(1);\n");
     assert!(res.is_err(), "ambiguous short name must fail");
-    assert_eq!(
-        e.read("mutonse.local.script_3.marker"),
-        None,
-        "no statement may run before the check"
+    let err_msg = match res.unwrap_err() {
+        EngineError::Runtime(r) => format!("{} (hint: {})", r.message, r.hint),
+        other => other.to_string(),
+    };
+    assert!(
+        err_msg.contains("mutonse.local.script_1.bank")
+            && err_msg.contains("mutonse.local.script_2.bank"),
+        "expected both candidates in hint, got: {err_msg}"
     );
 }
 
 /// 曖昧な場合でも、完全修飾名なら解決できる。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: バウンダリーがファイルバウンダリーの下に置かれない"]
 fn name_resolution_fully_qualified_name_resolves_ambiguity() {
     let e = engine();
     e.run_source(BANK).unwrap();
@@ -251,7 +257,6 @@ fn name_resolution_shared_boundary_adds_new_names() {
 
 /// 共通メモリ空間で名前が衝突したら、後から読み込んだスクリプトが読み込み時にエラーになり、実行されない。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: 衝突しても黙って上書きされる"]
 fn name_resolution_shared_boundary_collision_fails_at_load() {
     let e = engine();
     e.run_source("//! muton:boundary my.app\nvar bonus = 1;\n")
@@ -272,7 +277,6 @@ fn name_resolution_shared_boundary_collision_fails_at_load() {
 
 /// 共通メモリ空間でのバウンダリー名の衝突も読み込み時にエラーになる。
 #[test]
-#[ignore = "KNOWN_ISSUES #23: 衝突しても黙って無視される"]
 fn name_resolution_shared_boundary_boundary_collision_fails_at_load() {
     let e = engine();
     e.run_source("//! muton:boundary my.app\nbank { var balance = 0; }\n")

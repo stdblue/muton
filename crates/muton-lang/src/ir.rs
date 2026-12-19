@@ -206,9 +206,11 @@ struct IrBuilder {
     script_vars: BTreeMap<String, String>,
     /// Namespaces declared with `unwarded` (per-variable locking instead of boundary `warding`)
     per_var_spaces: BTreeSet<String>,
-    /// Declared root/full boundary names (from `Item::Module`) so single-ident references
-    /// like `bank` resolve canonically to `"bank"` instead of `mutonse.<eng>.<script>.bank`.
-    declared_boundaries: BTreeSet<String>,
+    /// Declared boundary short names -> canonical full paths (Issue #23).
+    /// e.g. `"bank"` -> `"mutonse.local.script_1.bank"` (private),
+    /// `"api"` -> `"mutonse.local.api"` (public/protected),
+    /// `"SharedRoom"` -> `"SharedRoom"` (public shared).
+    declared_boundaries: BTreeMap<String, String>,
     /// Declared member paths inside modules (e.g. `"bank.balance"`) so module-scoped `func`s
     /// distinguish own members from script-scope free variables (Issue #28).
     module_members: BTreeSet<String>,
@@ -237,7 +239,7 @@ impl IrBuilder {
             warnings: Vec::new(),
             script_vars: BTreeMap::new(),
             per_var_spaces: BTreeSet::new(),
-            declared_boundaries: BTreeSet::new(),
+            declared_boundaries: BTreeMap::new(),
             module_members: BTreeSet::new(),
             module_funcs: BTreeMap::new(),
             script_funcs: BTreeMap::new(),
@@ -321,20 +323,88 @@ impl IrBuilder {
         self.flush_pending(&mut pending_stmts);
     }
 
+    fn compute_module_full_path(
+        &self,
+        visibility: Visibility,
+        is_shared: bool,
+        parent_path: &[String],
+        path: &[String],
+    ) -> Vec<String> {
+        if !parent_path.is_empty() {
+            let mut full = parent_path.to_vec();
+            full.extend_from_slice(path);
+            return full;
+        }
+        // Already fully qualified with `mutonse.`
+        if path.first().is_some_and(|s| s == "mutonse") {
+            return path.to_vec();
+        }
+        // `public shared` lives directly under the cluster root (no `mutonse.<engine_id>.` prefix)
+        if is_shared {
+            return path.to_vec();
+        }
+        match visibility {
+            // `public` / `protected` live under `mutonse.<engine_id>.<name>`
+            Visibility::Public | Visibility::Protected => {
+                let mut full = vec!["mutonse".to_string(), self.engine_id.clone()];
+                full.extend_from_slice(path);
+                full
+            }
+            // `private` lives under the file boundary `mutonse.<engine_id>.<script_id>.<name>`
+            Visibility::Private => {
+                let mut full = vec!["mutonse".to_string(), self.engine_id.clone()];
+                full.extend(self.script_id.split('.').map(|s| s.to_string()));
+                full.extend_from_slice(path);
+                full
+            }
+        }
+    }
+
+    fn expand_declared_boundary_chain(&self, parts: &[String]) -> Option<String> {
+        let raw = parts.join(".");
+        if let Some(full) = self.declared_boundaries.get(&raw) {
+            return Some(full.clone());
+        }
+        if let Some(first) = parts.first() {
+            if let Some(base) = self.declared_boundaries.get(first) {
+                if parts.len() == 1 {
+                    return Some(base.clone());
+                }
+                return Some(format!("{base}.{}", parts[1..].join(".")));
+            }
+        }
+        None
+    }
+
     fn precollect_items(&mut self, parent_path: &[String], items: &[Item]) {
         for item in items {
             match item {
                 Item::Module {
+                    visibility,
+                    is_shared,
                     path,
                     items: nested,
                     ..
                 } => {
-                    let mut full_path = parent_path.to_vec();
-                    full_path.extend_from_slice(path);
+                    let full_path =
+                        self.compute_module_full_path(*visibility, *is_shared, parent_path, path);
                     let full_name = full_path.join(".");
-                    self.declared_boundaries.insert(full_name.clone());
-                    if let Some(root) = full_path.first() {
-                        self.declared_boundaries.insert(root.clone());
+                    let rel_name = path.join(".");
+                    self.declared_boundaries
+                        .insert(full_name.clone(), full_name.clone());
+                    if parent_path.is_empty() {
+                        self.declared_boundaries
+                            .insert(rel_name, full_name.clone());
+                        if let Some(first) = path.first() {
+                            if path.len() > 1 {
+                                let base_prefix = full_path
+                                    [..full_path.len() - (path.len() - 1)]
+                                    .join(".");
+                                self.declared_boundaries
+                                    .entry(first.clone())
+                                    .or_insert(base_prefix);
+                            }
+                        }
                     }
                     for sub in nested {
                         match sub {
@@ -372,8 +442,8 @@ impl IrBuilder {
         contracts: &[Vec<String>],
         items: &[Item],
     ) {
-        let mut full_path = parent_path.to_vec();
-        full_path.extend_from_slice(path);
+        let full_path =
+            self.compute_module_full_path(visibility, is_shared, parent_path, path);
         let full_prefix = full_path.join(".");
         if kind == SpaceKind::Unwarded {
             self.per_var_spaces.insert(full_prefix.clone());
@@ -1237,7 +1307,11 @@ impl IrBuilder {
             ExprKind::Member { .. } => {
                 if let Some(parts) = extract_member_chain(expr) {
                     if !local_names.contains(&parts[0]) {
-                        reads.insert(self.expand_this_path(&parts.join(".")));
+                        if let Some(expanded) = self.expand_declared_boundary_chain(&parts) {
+                            reads.insert(expanded);
+                        } else {
+                            reads.insert(self.expand_this_path(&parts.join(".")));
+                        }
                     }
                 }
             }
@@ -1261,7 +1335,7 @@ impl IrBuilder {
                 if *op == BinaryOp::Pipe {
                     if let ExprKind::Ident(name) = &right.kind {
                         if matches!(name.as_str(), "stdout" | "stderr")
-                            || self.declared_boundaries.contains(name)
+                            || self.declared_boundaries.contains_key(name)
                         {
                             if let Some(p) = self.resolve_lvalue(right, local_names) {
                                 writes.insert(p);
@@ -1353,6 +1427,8 @@ impl IrBuilder {
             let full = parts.join(".");
             if let Some(p) = self.script_vars.get(&full) {
                 Some(p.clone())
+            } else if let Some(expanded) = self.expand_declared_boundary_chain(parts) {
+                Some(expanded)
             } else {
                 Some(full)
             }
@@ -1372,6 +1448,8 @@ impl IrBuilder {
                 let parts = extract_member_chain(expr)?;
                 if local_names.contains(&parts[0]) {
                     None
+                } else if let Some(expanded) = self.expand_declared_boundary_chain(&parts) {
+                    Some(expanded)
                 } else {
                     Some(self.expand_this_path(&parts.join(".")))
                 }
@@ -1396,12 +1474,8 @@ impl IrBuilder {
         if let Some(path) = self.script_vars.get(name) {
             return path.clone();
         }
-        if self.declared_boundaries.contains(name) {
-            return name.to_string();
-        }
-        // If there is an import, associate unqualified external symbols with the most recent import namespace
-        if let Some(imp) = self.imports.last() {
-            return format!("{}.{}", imp.join("."), name);
+        if let Some(full) = self.declared_boundaries.get(name) {
+            return full.clone();
         }
         format!("{}.{name}", self.script_prefix())
     }
@@ -1894,8 +1968,8 @@ impl IrBuilder {
                         return Some(bound.to_string());
                     }
                 }
-                if self.declared_boundaries.contains(name) {
-                    return Some(name.clone());
+                if let Some(full) = self.declared_boundaries.get(name) {
+                    return Some(full.clone());
                 }
                 if let Some(scope) = module_scope {
                     let member_path = format!("{scope}.{name}");
@@ -1921,10 +1995,11 @@ impl IrBuilder {
                         };
                     }
                 }
-                if !self.declared_boundaries.contains(&parts[0]) {
-                    if let Some(scope) = module_scope {
-                        return Some(format!("{scope}.{}", parts.join(".")));
-                    }
+                if let Some(expanded) = self.expand_declared_boundary_chain(&parts) {
+                    return Some(expanded);
+                }
+                if let Some(scope) = module_scope {
+                    return Some(format!("{scope}.{}", parts.join(".")));
                 }
                 Some(self.expand_this_path(&parts.join(".")))
             }

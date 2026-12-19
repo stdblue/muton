@@ -660,16 +660,17 @@ mod tests {
         assert_eq!(eval_text, "10");
 
         // 4. tools/call -> muton_put_object & muton_get_object
+        let counter_path = format!("mutonse.{}.Counter.n", engine.id);
         let _ = mcp
-            .handle_line(
-                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"muton_put_object","arguments":{"path":"Counter.n","value":42}}}"#,
-            )
+            .handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"muton_put_object","arguments":{{"path":"{counter_path}","value":42}}}}}}"#
+            ))
             .await
             .unwrap();
         let get_resp = mcp
-            .handle_line(
-                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"muton_get_object","arguments":{"path":"Counter.n"}}}"#,
-            )
+            .handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"muton_get_object","arguments":{{"path":"{counter_path}"}}}}}}"#
+            ))
             .await
             .unwrap();
         assert!(get_resp.contains("\"text\":\"42\""));
@@ -682,9 +683,9 @@ mod tests {
             .await
             .unwrap();
         let get_after_undo = mcp
-            .handle_line(
-                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"muton_get_object","arguments":{"path":"Counter.n"}}}"#,
-            )
+            .handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"muton_get_object","arguments":{{"path":"{counter_path}"}}}}}}"#
+            ))
             .await
             .unwrap();
         assert!(get_after_undo.contains("\"text\":\"10\""));
