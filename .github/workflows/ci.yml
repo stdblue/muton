@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-test:
+    name: cargo test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust stable
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # exts/sources/muton-plugin-os-windows も Windows 依存は cfg(windows) で切り替わるため Linux でビルド・テストできる
+      - run: cargo test --workspace --locked
+
+  golden:
+    name: ゴールデンテスト（既知 FAIL と照合）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust stable
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: bc（run.sh の時間計測で使用）
+        run: command -v bc || (sudo apt-get update && sudo apt-get install -y bc)
+      - run: cargo build --release --locked -p muton-cli
+      # リポジトリ直下で実行する（import muton.* の検索パスが相対のため）
+      - name: 正しさの試験（各 3 回）
+        run: tests/ci-check.sh -n 3 concept functional syntax redundancy
+      - name: 非決定性の検出（並列の正しさ、各 20 回）
+        if: success() || failure()
+        run: tests/ci-check.sh -n 20 concept functional/concurrency
+
+  golden-perf:
+    name: 性能・負荷試験（参考、失敗しても CI は通す）
+    runs-on: ubuntu-latest
+    # CI ランナーは実行時間のぶれが大きく、.limit（手元実測の約 3 倍／達成目標）で誤判定しうるため結果は参考扱い
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust stable
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: bc（run.sh の時間計測で使用）
+        run: command -v bc || (sudo apt-get update && sudo apt-get install -y bc)
+      - run: cargo build --release --locked -p muton-cli
+      - name: 性能・負荷（各 1 回）
+        run: tests/ci-check.sh -n 1 performance load
