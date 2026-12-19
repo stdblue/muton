@@ -1,0 +1,3 @@
+// 目的: strict は var にだけ付けられ、strict const は構文エラーになること（ADR-018）
+// 状態: FAIL (v0.1.3: KNOWN_ISSUES #26)
+strict const LIMIT = 10;

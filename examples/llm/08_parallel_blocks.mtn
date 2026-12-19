@@ -8,7 +8,8 @@
 //     同じ変数に触れるブロックはスクリプト順に並ぶ。
 //   - ロック粒度: 既定の `warding` はバウンダリー全体で 1 つのロック。
 //     `unwarded 名前 { }` にすると変数ごとのロックになり、別の変数を書くブロック同士が並行できる。
-//   - `strict { }` は終わるまで読み書きすべてを排他する。必要な所にだけ付ける。
+//   - `strict var x = 0;` と宣言した変数は、触るブロックが読みでも書きでも排他される（v0.2.0 仕様、未実装）。
+//     ブロック修飾子の `strict { }` は廃止された（ADR-018）。必要な変数にだけ付ける。
 //   - まずは既定（warding）のまま書く。unwarded は計測して必要になってから。
 // v0.1.3: このファイルは期待どおり動作。ただし次は既知不具合なので pending/ に分けた:
 //   ブロック内のループ・if 内 var からの外側変数参照、ブロック内から呼んだ func の書き込み消失、
@@ -45,6 +46,8 @@ unwarded stats {
 { stats.hits += 1; }
 { stats.misses += 1; }
 
-// strict: このブロックが終わるまで stats への読み書きをすべて止める
-strict { stats.hits += 1; }
+// strict 変数（v0.2.0 仕様、v0.1.3 は未対応のためコメントにしている）:
+//   inventory { strict var stock = 1; }
+//   { if (inventory.stock > 0) { stats.hits += 1; } }
+//   stock を読むブロックは、確定するまで他のブロックに stock を読ませない
 stdout << "hits=" << stats.hits << ", misses=" << stats.misses << endl;

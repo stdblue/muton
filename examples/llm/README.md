@@ -15,7 +15,7 @@ LLM（と人間）が「まとんは普通こう書く」を学ぶためのサ�
 | [05_functions_and_pipeline.mtn](05_functions_and_pipeline.mtn) | func、型注釈、固定長引数、`>>` パイプライン |
 | [06_boundaries.mtn](06_boundaries.mtn) | バウンダリー＝名前空間＝辞書、メッセージ送信、func&lt;T&gt;、参照不在 |
 | [07_contracts.mtn](07_contracts.mtn) | contract、契約違反の拒否、Streamable |
-| [08_parallel_blocks.mtn](08_parallel_blocks.mtn) | `{ }` ブロックの自動並列、warding / unwarded / strict |
+| [08_parallel_blocks.mtn](08_parallel_blocks.mtn) | `{ }` ブロックの自動並列、warding / unwarded / strict 変数 |
 | [09_error_recovery.mtn](09_error_recovery.mtn) | try / retry / recover / bail、err、const の定数表 |
 | [10_text_processing.mtn](10_text_processing.mtn) | stdin の行処理、muton.str、正規表現 |
 | [11_json_fs_time_env.mtn](11_json_fs_time_env.mtn) | JSON と NULL、ファイル、時刻、環境変数、数学 |
