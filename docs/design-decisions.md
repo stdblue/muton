@@ -261,6 +261,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 - **トランザクション・伝播および `retry(N)` での挙動**:
   - `bail` 実行時、現在進行中の変更を破棄（実行前スナップショットへ完全ロールバック）して脱出する。
   - **関数境界を越える伝播**: `bail` は `return` と異なり、`func` の境界を越えて最も内側の `try` / `retry` / `>> recover` までロールバックしながら伝播する。捕捉する `recover` が存在しない場合（トップレベル到達時）は Fail-Fast 停止とする（これにより `muton.test` の `assert_eq` 等の関数から呼び出し元へ安全に脱出できる）。
+  - **プロセス終了コードとの分離（2026-12-19 明確化）**: `err.user_code` はスクリプト内（`recover (err)`）専用のユーザーコードであり、OS のプロセス終了コード（`0..=255`、`0` は正常終了）とは意味空間が異なる。そのため、未捕捉の `bail` による Fail-Fast 停止時のプロセス終了コードは **`1` 固定** とする（任意の終了コードでのスクリプト離脱は派生 Issue [#38](https://github.com/stdblue/muton/issues/38) の `:exit(code)`、SE 自体の停止は `mutonse:shutdown` で扱う）。
   - `try` または `>> recover` の内側であれば、構造化 `err` を伴って `recover (err)` へ移行する。
   - `retry(N)` の内側で `bail`（および型エラー・算術エラー・契約違反等の非一時障害 `retryable = false`）が発生した場合は、残り試行回数を即座に打ち切り（1 回で停止）、ロールバックした上で `recover`（省略時は Fail-Fast 停止）へ直行する。
 

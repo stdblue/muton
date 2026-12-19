@@ -37,7 +37,7 @@
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 8 | （仕様どおりと判断。下の「優先度と対応版」を参照）try のロールバック後も try 内で `fs:write` したファイルが残る | `tests/concept/rollback_external_fs.mtn` | ファイルが残る（ADR-019。旧期待は `false`） | 毎回残る | 仕様どおり（障害ではない） |
 | 9 | `err.code` が `runtime.error` に潰れる | `tests/functional/error_handling/err_codes_distinguish_kinds.mtn`<br>`examples/llm/pending/err_code_kinds.mtn` | 種類ごとに別コード | 毎回 `false`（同じコード） | する |
-| 10 | `bail` のコードが終了コードにならない | ★`tests/functional/error_handling/bail_exit_code.mtn`<br>`tests/redundancy/stdout_before_bail.mtn`（#13 と複合） | 終了コード 7 / 3 | 毎回 1 | する |
+| 10 | （仕様どおりと判断。2026-12-19 明確化）`bail` の `user_code` は終了コードにならない | ★`tests/functional/error_handling/bail_exit_code.mtn`<br>`tests/redundancy/stdout_before_bail.mtn` | 終了コード 1（ADR-010 明確化。任意の終了コードでのスクリプト離脱は派生 Issue #38 `:exit(code)`） | 毎回 1 | 仕様どおり（障害ではない） |
 | 11 | 実行時エラーに行番号が出ない | ★`tests/functional/error_handling/runtime_error_line_number.mtn`<br>`tests/concept/failfast_undefined_function_message.mtn`（#22 と複合） | stderr に `5:` / `2:` | `RuntimeError: division by zero` のみ | する（ParseError には行・列が出る） |
 
 ## C. 実行環境・安定性
@@ -45,7 +45,7 @@
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 12 | 深い再帰で stack overflow、プロセスが abort | `tests/functional/basic/recursion_depth_1000.mtn`<br>`tests/redundancy/recursion_overflow_catchable.mtn`<br>`tests/load/deep_recursion_10000.mtn` | 完走 / recover で捕捉 | 毎回 exit 134（`has overflowed its stack`） | する |
-| 13 | stdout がブロック終了まで出ず、bail 前の出力が消える | `tests/redundancy/stdout_before_bail.mtn`<br>`examples/llm/pending/stdout_before_bail.mtn` | `a` が出る | 毎回出力なし | する |
+| 13 | stdout がブロック終了まで出ず、bail 前の出力が消える | `tests/redundancy/stdout_before_bail.mtn`<br>`examples/llm/pending/stdout_before_bail.mtn` | `a` が出る | 毎回 `a` を即時出力 | 解消（a9a5f24） |
 | 14 | 整数オーバーフローが黙ってラップ | `tests/functional/basic/int_overflow_fail_fast.mtn` | `overflow` | 毎回 `-9223372036854775808` | する |
 | 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 毎回 `exceeded maximum iteration limit (1000000)`<br>同上<br>毎回 `nested for loop exceeded iteration limit` | する（#3 解消で 3 本目も #15 を直接検出するようになった） |
 
