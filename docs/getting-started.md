@@ -81,7 +81,8 @@ cargo run -p muton-cli --bin muton_cli -- attach main_server
 
 | コマンド | 動作 |
 | :--- | :--- |
-| `:ls` / `:objects` | 現在の Object Graph 上の全オブジェクトと可視性を表示 |
+| `:ls [path] [-R \| --depth N] [-l]` / `:objects` | Object Graph を 1 階層ずつ表示（`path` で絞り込み、`-R` / `--depth N` で展開、`-l` で値を切り詰めない） |
+| `:count [path]` | `path` 配下の値の数を表示 |
 | `:graph` / `:history` | Undo / Redo 履歴ツリーを表示 |
 | `:undo` / `:redo` | 1 バージョン戻る／進む |
 | `:transact` / `:rollback` | トランザクション・セーブポイントの開始／巻き戻し |

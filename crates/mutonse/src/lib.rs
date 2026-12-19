@@ -2,6 +2,7 @@
 //!
 //! Runtime environment for muton : The Multi-Threaded Object Notation.
 
+mod admin_ls;
 pub mod auth;
 pub mod config;
 pub mod event_log;
@@ -1012,24 +1013,14 @@ impl Engine {
         match parts[0] {
             "id" => out.push_str(&format!("{}\n", self.id)),
             "objects" | "ls" => {
+                let opts = admin_ls::parse_ls_args(&parts[1..])?;
                 let snap = self.snapshot();
-                if snap.is_empty() {
-                    out.push_str("(no objects)\n");
-                } else {
-                    for (path, val) in snap {
-                        match self.visibility(&path) {
-                            muton_lang::ast::Visibility::Public => {
-                                out.push_str(&format!("  [public] {path} = {val}\n"))
-                            }
-                            muton_lang::ast::Visibility::Protected => {
-                                out.push_str(&format!("  [protected] {path} = {val}\n"))
-                            }
-                            muton_lang::ast::Visibility::Private => {
-                                out.push_str(&format!("  {path} = {val}\n"))
-                            }
-                        }
-                    }
-                }
+                out.push_str(&admin_ls::render_ls(&snap, &opts, |p| self.visibility(p)));
+            }
+            "count" => {
+                let base = admin_ls::parse_count_args(&parts[1..])?;
+                let snap = self.snapshot();
+                out.push_str(&format!("{}\n", admin_ls::count_under(&snap, &base)));
             }
             "graph" | "history" => {
                 for (id, label, is_cur) in self.history_summary() {
@@ -4164,13 +4155,13 @@ stdout << c << "|" << d << "|" << e << endl;
         let id_out = client.exec_command("id").await.unwrap();
         assert_eq!(id_out.trim(), "srv_attach");
 
-        let ls_out = client.exec_command("ls").await.unwrap();
+        let ls_out = client.exec_command("ls app").await.unwrap();
         assert!(ls_out.contains("[public] app.count = 42"), "ls_out={ls_out}");
 
         // 4. `:undo` over gRPC rolls back the remote Object Graph cleanly
         let undo_out = client.exec_command("undo").await.unwrap();
         assert!(undo_out.contains("undone"));
-        let ls_after_undo = client.exec_command("ls").await.unwrap();
+        let ls_after_undo = client.exec_command("ls app").await.unwrap();
         assert!(
             ls_after_undo.contains("[public] app.count = 10"),
             "ls_after_undo={ls_after_undo}"
@@ -4216,7 +4207,7 @@ stdout << c << "|" << d << "|" << e << endl;
             .unwrap();
         assert_eq!(out.stdout, "via-pipe");
 
-        let ls = client.exec_command("ls").await.unwrap();
+        let ls = client.exec_command("ls pipe_obj").await.unwrap();
         assert!(ls.contains("[public] pipe_obj.msg = via-pipe"), "ls={ls}");
 
         server_handle.abort();
@@ -4393,6 +4384,55 @@ stdout << c << "|" << d << "|" << e << endl;
 
         let cmd_ir = rt.block_on(engine.execute_admin_command(":ir")).unwrap();
         assert!(cmd_ir.contains("// muton Block IR"), "got:\n{cmd_ir}");
+    }
+
+    #[test]
+    fn admin_ls_path_depth_long_and_count() {
+        let engine = Arc::new(Engine::new("ls_args"));
+        engine
+            .run_interactive(
+                r#"
+                public bank { var alice = 10; var bob = 20; }
+                warding bank.vault { var gold = 5; var silver = 7; }
+                var note = "0123456789012345678901234567890123456789012345678901234567890123456789";
+                "#,
+            )
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let run = |cmd: &str| rt.block_on(engine.execute_admin_command(cmd));
+
+        // 既定: 1 階層だけ。バウンダリーは直下の子の数を添えて畳む
+        let top = run(":ls").unwrap();
+        assert!(top.contains("bank/ (3)"), "top={top}");
+        assert!(!top.contains("bank.alice"), "top={top}");
+        // トップレベル変数は mutonse.<engine_id>.<script> 配下にある
+        assert!(top.contains("mutonse/ (1)"), "top={top}");
+        let script = run(":ls mutonse.ls_args.repl").unwrap();
+        assert!(script.contains("mutonse.ls_args.repl.note = 0123"), "script={script}");
+        assert!(script.contains("... (+10 chars)"), "script={script}");
+
+        // パス指定（mutonse:ls 形式・末尾 ; も可）
+        let bank = run("mutonse:ls bank;").unwrap();
+        assert!(bank.contains("[public] bank.alice = 10"), "bank={bank}");
+        assert!(bank.contains("bank.vault/ (2)"), "bank={bank}");
+
+        // -R で全展開、-l で値を切り詰めない
+        let all = run(":ls -R -l").unwrap();
+        assert!(all.contains("bank.vault.gold = 5"), "all={all}");
+        assert!(all.contains("0123456789012345678901234567890123456789012345678901234567890123456789"));
+        let d2 = run(":objects --depth 2").unwrap();
+        assert!(d2.contains("bank.vault/ (2)") && d2.contains("bank.bob = 20"), "d2={d2}");
+
+        // :count は配下の値の数（スクリプト側 bank:count と同じ）
+        assert_eq!(run(":count bank").unwrap().trim(), "4");
+        assert_eq!(run(":count bank.vault").unwrap().trim(), "2");
+        assert_eq!(run(":count nope").unwrap().trim(), "0");
+        let script_count = engine.run_interactive("stdout << bank:count;").unwrap();
+        assert_eq!(script_count.stdout, "4");
+
+        // 不正な引数は使い方を返す
+        assert!(run(":ls --limit 10").unwrap_err().contains("usage: :ls"));
+        assert!(run(":count a b").unwrap_err().contains("usage: :count"));
     }
 
     #[test]
