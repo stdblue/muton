@@ -36,7 +36,7 @@
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 8 | （仕様どおりと判断。下の「優先度と対応版」を参照）try のロールバック後も try 内で `fs:write` したファイルが残る | `tests/concept/rollback_external_fs.mtn` | ファイルが残る（ADR-019。旧期待は `false`） | 毎回残る | 仕様どおり（障害ではない） |
-| 9 | `err.code` が `runtime.error` に潰れる | `tests/functional/error_handling/err_codes_distinguish_kinds.mtn`<br>`examples/llm/pending/err_code_kinds.mtn` | 種類ごとに別コード | 毎回 `false`（同じコード） | する |
+| 9 | `err.code` が `runtime.error` に潰れる | `tests/functional/error_handling/err_codes_distinguish_kinds.mtn`<br>`examples/llm/pending/err_code_kinds.mtn` | 種類ごとに別コード | `math.division_by_zero` / `type.mismatch` 等に分離（`true`） | 解消（`executor.rs` / `native.rs`） |
 | 10 | （仕様どおりと判断。2026-12-19 明確化）`bail` の `user_code` は終了コードにならない | ★`tests/functional/error_handling/bail_exit_code.mtn`<br>`tests/redundancy/stdout_before_bail.mtn` | 終了コード 1（ADR-010 明確化。任意の終了コードでのスクリプト離脱は派生 Issue #38 `:exit(code)`） | 毎回 1 | 仕様どおり（障害ではない） |
 | 11 | 実行時エラーに行番号が出ない | ★`tests/functional/error_handling/runtime_error_line_number.mtn`<br>`tests/concept/failfast_undefined_function_message.mtn`（#22 と複合） | stderr に `5:` / `2:` | `RuntimeError: division by zero` のみ | する（ParseError には行・列が出る） |
 

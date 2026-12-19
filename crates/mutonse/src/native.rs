@@ -59,8 +59,14 @@ fn register_fs_builtins(reg: &mut NativeRegistry) {
     // muton.fs:read(path) -> string
     reg.register("muton.fs", "read", |args| {
         let path = expect_str_arg("muton.fs:read", args, 0)?;
-        let content = fs::read_to_string(path)
-            .map_err(|e| RuntimeError::new(format!("muton.fs:read('{path}') failed: {e}")))?;
+        let content = fs::read_to_string(path).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                "io.not_found"
+            } else {
+                "io.error"
+            };
+            RuntimeError::with_code(code, format!("muton.fs:read('{path}') failed: {e}"))
+        })?;
         Ok(Value::String(content))
     });
 
@@ -68,8 +74,14 @@ fn register_fs_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.fs", "write", |args| {
         let path = expect_str_arg("muton.fs:write", args, 0)?;
         let content = expect_str_arg("muton.fs:write", args, 1)?;
-        fs::write(path, content)
-            .map_err(|e| RuntimeError::new(format!("muton.fs:write('{path}') failed: {e}")))?;
+        fs::write(path, content).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                "io.not_found"
+            } else {
+                "io.error"
+            };
+            RuntimeError::with_code(code, format!("muton.fs:write('{path}') failed: {e}"))
+        })?;
         Ok(Value::Bool(true))
     });
 }
@@ -81,14 +93,17 @@ fn expect_str_arg<'a>(
 ) -> Result<&'a str, RuntimeError> {
     match args.get(idx) {
         Some(Value::String(s)) => Ok(s.as_str()),
-        Some(other) => Err(RuntimeError::new(format!(
-            "{fn_name}: argument {} must be string, got {other:?}",
-            idx + 1
-        ))),
-        None => Err(RuntimeError::new(format!(
-            "{fn_name}: missing argument {}",
-            idx + 1
-        ))),
+        Some(other) => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!(
+                "{fn_name}: argument {} must be string, got {other:?}",
+                idx + 1
+            ),
+        )),
+        None => Err(RuntimeError::with_code(
+            "call.arity_mismatch",
+            format!("{fn_name}: missing argument {}", idx + 1),
+        )),
     }
 }
 
@@ -113,12 +128,18 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
 
     // muton.json:or_else(val, fallback) -> val (or fallback if val is muton.json.NULL)
     reg.register("muton.json", "or_else", |args| {
-        let val = args
-            .first()
-            .ok_or_else(|| RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)"))?;
-        let fallback = args
-            .get(1)
-            .ok_or_else(|| RuntimeError::new("muton.json:or_else requires 2 arguments (val, fallback)"))?;
+        let val = args.first().ok_or_else(|| {
+            RuntimeError::with_code(
+                "call.arity_mismatch",
+                "muton.json:or_else requires 2 arguments (val, fallback)",
+            )
+        })?;
+        let fallback = args.get(1).ok_or_else(|| {
+            RuntimeError::with_code(
+                "call.arity_mismatch",
+                "muton.json:or_else requires 2 arguments (val, fallback)",
+            )
+        })?;
         if matches!(val, Value::String(s) if s == JSON_NULL_SENTINEL) {
             Ok(fallback.clone())
         } else {
@@ -548,11 +569,17 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
         let items = match args.first() {
             Some(Value::Array(elems)) => elems.iter().map(ToString::to_string).collect::<Vec<_>>(),
             Some(other) => {
-                return Err(RuntimeError::new(format!(
-                    "muton.str:join: argument 1 must be array, got {other:?}"
-                )))
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:join: argument 1 must be array, got {other:?}"),
+                ))
             }
-            None => return Err(RuntimeError::new("muton.str:join: missing argument 1")),
+            None => {
+                return Err(RuntimeError::with_code(
+                    "call.arity_mismatch",
+                    "muton.str:join: missing argument 1",
+                ))
+            }
         };
         let delim = expect_str_arg("muton.str:join", args, 1)?;
         Ok(Value::String(muton_str::join(delim, &items)))
@@ -621,17 +648,19 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
         let start = match args.get(1) {
             Some(Value::Int(n)) => *n,
             other => {
-                return Err(RuntimeError::new(format!(
-                    "muton.str:slice: argument 2 must be integer, got {other:?}"
-                )))
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:slice: argument 2 must be integer, got {other:?}"),
+                ))
             }
         };
         let end = match args.get(2) {
             Some(Value::Int(n)) => *n,
             other => {
-                return Err(RuntimeError::new(format!(
-                    "muton.str:slice: argument 3 must be integer, got {other:?}"
-                )))
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:slice: argument 3 must be integer, got {other:?}"),
+                ))
             }
         };
         Ok(Value::String(muton_str::slice(start, end, s)))
@@ -646,28 +675,34 @@ fn expect_num_arg(fn_name: &str, args: &[Value], idx: usize) -> Result<f64, Runt
     match args.get(idx) {
         Some(Value::Float(f)) => Ok(*f),
         Some(Value::Int(n)) => Ok(*n as f64),
-        Some(other) => Err(RuntimeError::new(format!(
-            "{fn_name}: argument {} must be numeric, got {other:?}",
-            idx + 1
-        ))),
-        None => Err(RuntimeError::new(format!(
-            "{fn_name}: missing argument {}",
-            idx + 1
-        ))),
+        Some(other) => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!(
+                "{fn_name}: argument {} must be numeric, got {other:?}",
+                idx + 1
+            ),
+        )),
+        None => Err(RuntimeError::with_code(
+            "call.arity_mismatch",
+            format!("{fn_name}: missing argument {}", idx + 1),
+        )),
     }
 }
 
 fn expect_int_arg(fn_name: &str, args: &[Value], idx: usize) -> Result<i64, RuntimeError> {
     match args.get(idx) {
         Some(Value::Int(n)) => Ok(*n),
-        Some(other) => Err(RuntimeError::new(format!(
-            "{fn_name}: argument {} must be integer, got {other:?}",
-            idx + 1
-        ))),
-        None => Err(RuntimeError::new(format!(
-            "{fn_name}: missing argument {}",
-            idx + 1
-        ))),
+        Some(other) => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!(
+                "{fn_name}: argument {} must be integer, got {other:?}",
+                idx + 1
+            ),
+        )),
+        None => Err(RuntimeError::with_code(
+            "call.arity_mismatch",
+            format!("{fn_name}: missing argument {}", idx + 1),
+        )),
     }
 }
 
@@ -684,22 +719,28 @@ fn expect_num_array_arg(
                     Value::Float(f) => out.push(*f),
                     Value::Int(n) => out.push(*n as f64),
                     other => {
-                        return Err(RuntimeError::new(format!(
-                            "{fn_name}: array element [{i}] must be numeric, got {other:?}"
-                        )))
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!(
+                                "{fn_name}: array element [{i}] must be numeric, got {other:?}"
+                            ),
+                        ))
                     }
                 }
             }
             Ok(out)
         }
-        Some(other) => Err(RuntimeError::new(format!(
-            "{fn_name}: argument {} must be numeric array, got {other:?}",
-            idx + 1
-        ))),
-        None => Err(RuntimeError::new(format!(
-            "{fn_name}: missing argument {}",
-            idx + 1
-        ))),
+        Some(other) => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!(
+                "{fn_name}: argument {} must be numeric array, got {other:?}",
+                idx + 1
+            ),
+        )),
+        None => Err(RuntimeError::with_code(
+            "call.arity_mismatch",
+            format!("{fn_name}: missing argument {}", idx + 1),
+        )),
     }
 }
 
@@ -1251,9 +1292,12 @@ fn register_time_builtins(reg: &mut NativeRegistry) {
 fn register_env_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.env", "get", |args| {
         let key = expect_str_arg("muton.env:get", args, 0)?;
-        std::env::var(key)
-            .map(Value::String)
-            .map_err(|_| RuntimeError::new(format!("environment variable '{key}' is not set")))
+        std::env::var(key).map(Value::String).map_err(|_| {
+            RuntimeError::with_code(
+                "env.not_found",
+                format!("environment variable '{key}' is not set"),
+            )
+        })
     });
     reg.register("muton.env", "get_or", |args| {
         let key = expect_str_arg("muton.env:get_or", args, 0)?;
@@ -1274,7 +1318,9 @@ fn register_env_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.env", "cwd", |_| {
         std::env::current_dir()
             .map(|p| Value::String(p.to_string_lossy().into_owned()))
-            .map_err(|e| RuntimeError::new(format!("muton.env:cwd failed: {e}")))
+            .map_err(|e| {
+                RuntimeError::with_code("io.error", format!("muton.env:cwd failed: {e}"))
+            })
     });
     reg.register("muton.env", "os", |_| {
         Ok(Value::String(std::env::consts::OS.to_string()))

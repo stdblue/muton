@@ -5578,4 +5578,69 @@ stdout << c << "|" << d << "|" << e << endl;
         // `import` inside a boundary declaration is rejected at parse time
         assert!(engine.run_source("tools { import muton.str; }").is_err());
     }
+
+    #[test]
+    fn issue_9_structured_err_codes() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.fs;
+                import muton.env;
+                import muton.str;
+
+                // Arithmetic & NaN comparison
+                try { var x = 1 / 0; } recover (e) { stdout << e.code << "|"; }
+                try { var x = 1 % 0; } recover (e) { stdout << e.code << "|"; }
+                var nan = 0.0 / 0.0;
+                try { var x = nan < 1.0; } recover (e) { stdout << e.code << "|"; }
+
+                // Type mismatch & cast failure
+                try { var y = "a":integer; } recover (e) { stdout << e.code << "|"; }
+                try { var z = 1 + "a"; } recover (e) { stdout << e.code << "|"; }
+                try { var s = muton.str:upper(123); } recover (e) { stdout << e.code << "|"; }
+
+                // Name, message & arity
+                try { var u = no_such_var; } recover (e) { stdout << e.code << "|"; }
+                try { var m = "abc":no_such_msg; } recover (e) { stdout << e.code << "|"; }
+                func pair(a, b) { return a + b; }
+                try { var p = pair(1); } recover (e) { stdout << e.code << "|"; }
+                try { var s2 = muton.str:upper(); } recover (e) { stdout << e.code << "|"; }
+
+                // Readonly access
+                const C { var v = 1; }
+                try { C.v = 2; } recover (e) { stdout << e.code << "|"; }
+                var f = 1;
+                f:freeze;
+                try { f = 2; } recover (e) { stdout << e.code << "|"; }
+                try { muton.env["__MUTON_RO_TEST__"] = "1"; } recover (e) { stdout << e.code << "|"; }
+
+                // IO & env
+                try { var txt = muton.fs:read("__definitely_missing_muton_file_9__.txt"); } recover (e) { stdout << e.code << "|"; }
+                try { var ev = muton.env:get("__DEFINITELY_MISSING_MUTON_ENV_9__"); } recover (e) { stdout << e.code; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            [
+                "math.division_by_zero",
+                "math.division_by_zero",
+                "math.invalid_comparison",
+                "type.mismatch",
+                "type.mismatch",
+                "type.mismatch",
+                "name.undefined",
+                "message.unknown",
+                "call.arity_mismatch",
+                "call.arity_mismatch",
+                "access.readonly",
+                "access.readonly",
+                "access.readonly",
+                "io.not_found",
+                "env.not_found",
+            ]
+            .join("|")
+        );
+    }
 }

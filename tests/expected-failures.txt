@@ -10,7 +10,6 @@
 # 基準: develop 834ba28 ＋ ADR-015 改訂（import "path" 廃止、取り込み構文 #27 を追加）、122 件中 96 PASS / 26 FAIL
 
 # B. トランザクション / エラー処理
-tests/functional/error_handling/err_codes_distinguish_kinds.mtn # 9
 tests/functional/error_handling/runtime_error_line_number.mtn   # 11
 tests/concept/failfast_undefined_function_message.mtn           # 11 22
 
