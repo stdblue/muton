@@ -1,4 +1,4 @@
-# スクリプト言語 MuTON (`version 0.1.4`)
+# スクリプト言語 MuTON (`version 0.2.0`)
 
 **MuTON : The Multi-Threaded Object Notation**
 
