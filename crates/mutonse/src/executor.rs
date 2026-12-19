@@ -3,6 +3,7 @@ use std::fmt;
 
 use muton_lang::ast::*;
 use muton_lang::ir::{IrBlock, IrProgram};
+use muton_lang::token::Span;
 use muton_lang::uml::{generate_uml, UmlFormat, UmlKind};
 
 use crate::native::NativeRegistry;
@@ -10,15 +11,41 @@ use crate::stdio::StdioContext;
 use crate::value::Value;
 use crate::wasm_plugin::WasmPlugin;
 
+/// Prevalidated script include entry prepared before execution (ADR-015 section 5, #27).
+#[derive(Debug, Clone)]
+pub struct PrevalidatedInclude {
+    pub canonical_path: String,
+    pub base_dir: Option<std::path::PathBuf>,
+    pub program: Program,
+    pub warding: Option<SpaceKind>,
+}
+
 /// Registry of defined `func` functors, `contract` constraints, Rust natives, Wasm & gRPC plugins.
 #[derive(Debug, Clone, Default)]
 pub struct FuncRegistry {
     /// L1: `(module_path, func_name) -> FuncDecl` (object/module-scoped)
     pub module_funcs: HashMap<(String, String), FuncDecl>,
+    /// Defining file boundary for L1 module-scoped funcs: `(module_path, func_name) -> "mutonse.<eng>.<sid>"` (Issue #24)
+    pub module_func_origins: HashMap<(String, String), String>,
     /// L3: `func_name -> FuncDecl` (defined in current script/REPL boundary)
     pub script_funcs: HashMap<String, FuncDecl>,
+    /// Defining file boundary for L3 script-level funcs: `func_name -> "mutonse.<eng>.<sid>"` (Issue #24)
+    pub script_func_origins: HashMap<String, String>,
     /// L4: `func_name -> (origin_module_path -> FuncDecl)` (imported libraries; sibling collisions fail fast)
     pub imported_funcs: HashMap<String, BTreeMap<String, FuncDecl>>,
+    /// Declared symbols per file boundary for shared-boundary collision detection (Issue #23):
+    /// `boundary_ns -> (symbol_name -> Option<canonical_file_path>)`
+    pub script_symbols: HashMap<String, HashMap<String, Option<String>>>,
+    /// Persistent script includes already expanded: `target_full_ns -> canonical_file_path` (ADR-015 5.4, #27)
+    pub loaded_includes: HashMap<String, String>,
+    /// Prevalidated script include ASTs keyed by canonical path (#27)
+    pub prevalidated_includes: HashMap<String, PrevalidatedInclude>,
+    /// Base directory of the currently executing script (for resolving relative include paths)
+    pub active_base_dir: Option<std::path::PathBuf>,
+    /// `public` / `protected` boundary roots directly under `mutonse.<engine_id>.`
+    pub engine_roots: BTreeSet<String>,
+    /// `public shared` boundary roots directly under the cluster root
+    pub shared_roots: BTreeSet<String>,
     /// `contract_name -> ContractDecl`
     pub contracts: HashMap<String, ContractDecl>,
     /// L1 (native namespaces): Built-in Rust native functions (`muton.fs`, `muton.json`, etc.)
@@ -93,6 +120,19 @@ impl FuncRegistry {
         }
     }
 
+    /// Register a standalone `func` with its defining file boundary path for static free-var resolution (Issue #24).
+    pub fn register_standalone_with_origin(
+        &mut self,
+        engine_id: &str,
+        script_id: &str,
+        func: FuncDecl,
+    ) {
+        let origin_ns = format!("mutonse.{engine_id}.{script_id}");
+        self.script_func_origins
+            .insert(func.name.clone(), origin_ns);
+        self.register_standalone(script_id, func);
+    }
+
     pub fn has_any_global(&self, name: &str) -> bool {
         self.script_funcs.contains_key(name)
             || self
@@ -104,13 +144,21 @@ impl FuncRegistry {
     /// Resolve an unqualified standalone `func` following L3 (Script) > L4 (Imported).
     /// Fails fast with `AmbiguousMessage` if multiple sibling imported modules define `name`.
     pub fn resolve_global(&self, name: &str, target_hint: &str) -> Result<Option<FuncDecl>, String> {
+        self.resolve_global_ref(name, target_hint).map(|o| o.cloned())
+    }
+
+    pub fn resolve_global_ref(
+        &self,
+        name: &str,
+        target_hint: &str,
+    ) -> Result<Option<&FuncDecl>, String> {
         if let Some(f) = self.script_funcs.get(name) {
-            return Ok(Some(f.clone()));
+            return Ok(Some(f));
         }
         if let Some(origins) = self.imported_funcs.get(name) {
             match origins.len() {
                 0 => Ok(None),
-                1 => Ok(origins.values().next().cloned()),
+                1 => Ok(origins.values().next()),
                 _ => {
                     let choices: Vec<String> = origins
                         .keys()
@@ -130,21 +178,25 @@ impl FuncRegistry {
 
     /// Look up an explicitly qualified `func` (`qualifier.selector`).
     pub fn find_qualified(&self, qualifier: &str, selector: &str) -> Option<FuncDecl> {
+        self.find_qualified_ref(qualifier, selector).cloned()
+    }
+
+    /// Look up an explicitly qualified `func` (`qualifier.selector`) by reference.
+    pub fn find_qualified_ref(&self, qualifier: &str, selector: &str) -> Option<&FuncDecl> {
         if let Some(f) = self
             .module_funcs
             .get(&(qualifier.to_string(), selector.to_string()))
         {
-            return Some(f.clone());
+            return Some(f);
         }
         if qualifier == "script" || qualifier == "repl" {
             if let Some(f) = self.script_funcs.get(selector) {
-                return Some(f.clone());
+                return Some(f);
             }
         }
         self.imported_funcs
             .get(selector)
             .and_then(|m| m.get(qualifier))
-            .cloned()
     }
 }
 
@@ -156,9 +208,20 @@ pub struct RuntimeError {
     pub retryable: bool,
     pub boundary: String,
     pub hint: String,
+    pub span: Option<Span>,
 }
 
 impl RuntimeError {
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
+    pub fn with_span(mut self, span: Span) -> Self {
+        self.span = Some(span);
+        self
+    }
+
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
             code: "runtime.error".to_string(),
@@ -167,6 +230,7 @@ impl RuntimeError {
             retryable: false,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 
@@ -178,6 +242,7 @@ impl RuntimeError {
             retryable: false,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 
@@ -189,6 +254,7 @@ impl RuntimeError {
             retryable: false,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 
@@ -200,12 +266,22 @@ impl RuntimeError {
             retryable: true,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 }
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(span) = &self.span {
+            if span.line > 0 {
+                return write!(
+                    f,
+                    "RuntimeError at {}:{}: {}",
+                    span.line, span.column, self.message
+                );
+            }
+        }
         write!(f, "RuntimeError: {}", self.message)
     }
 }
@@ -219,6 +295,10 @@ pub struct BlockExecResult {
     pub frozen_paths: BTreeSet<String>,
     pub frozen_changed: bool,
     pub new_consts: BTreeSet<String>,
+    pub new_stricts: BTreeSet<String>,
+    pub new_module_funcs: HashMap<(String, String), FuncDecl>,
+    pub new_module_func_origins: HashMap<(String, String), String>,
+    pub new_loaded_includes: HashMap<String, String>,
     pub stdout: String,
     pub stderr: String,
     pub last_expr_value: Option<Value>,
@@ -233,7 +313,318 @@ enum ControlFlow {
     Return(Value),
 }
 
+/// Build the static short-name map for a file boundary `origin_ns` (`mutonse.<engine_id>.<script_id>`):
+/// 2. File boundary: direct children (vars & boundaries) of `origin_ns`.
+/// 3. Local boundary: REPL vars (`mutonse.<engine_id>.repl.<var>`) and `public`/`protected` engine roots.
+/// Other scripts' private file boundaries are intentionally NOT searched (Issue #23 Option 2).
+fn build_static_name_map(
+    memory: &BTreeMap<String, Value>,
+    engine_id: &str,
+    origin_ns: &str,
+    engine_roots: &BTreeSet<String>,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let engine_prefix = format!("mutonse.{engine_id}.");
+    let repl_prefix = format!("{engine_prefix}repl.");
+    let origin_dot = format!("{origin_ns}.");
+
+    // Step 3 (lowest priority): engine-level public/protected roots
+    for root in engine_roots {
+        map.entry(root.clone())
+            .or_insert_with(|| format!("{engine_prefix}{root}"));
+    }
+
+    // Step 3: REPL variables (`mutonse.<engine_id>.repl.<var>`)
+    for path in memory.keys() {
+        if let Some(rest) = path.strip_prefix(&repl_prefix) {
+            if let Some((first, _)) = rest.split_once('.') {
+                map.entry(first.to_string())
+                    .or_insert_with(|| format!("{repl_prefix}{first}"));
+            } else if !rest.is_empty() {
+                map.entry(rest.to_string())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+    }
+
+    // Step 2 (higher priority): direct children of the defining file boundary
+    for path in memory.keys() {
+        if let Some(rest) = path.strip_prefix(&origin_dot) {
+            if let Some((first, _)) = rest.split_once('.') {
+                map.insert(first.to_string(), format!("{origin_dot}{first}"));
+            } else if !rest.is_empty() {
+                map.insert(rest.to_string(), path.clone());
+            }
+        }
+    }
+
+    map
+}
+
 /// Directly invoke a message (`target_path:selector(args...)`) on this engine (used by gRPC `CallMessage`).
+/// Cooperative yield interval at loop headers (ADR-014, Issue #15).
+/// Yields periodically instead of every iteration so long loops stay fast while
+/// preventing a single tight loop from permanently monopolizing a thread.
+/// Must be a power of two.
+const LOOP_YIELD_INTERVAL: usize = 1_024;
+
+#[inline]
+fn cooperative_loop_yield(iters: &mut usize) {
+    *iters = iters.wrapping_add(1);
+    if (*iters & (LOOP_YIELD_INTERVAL - 1)) == 0 {
+        std::thread::yield_now();
+    }
+}
+
+/// Maximum nested `func` call depth on the explicit heap call stack (Issue #12).
+/// Prevents unbounded memory growth on infinite recursion while allowing deep recursion
+/// (including `d(1000)` and `d(10000)`) without overflowing the OS thread stack.
+pub const MAX_CALL_DEPTH: usize = 16_384;
+
+const ARG_RANGE_START: &str = "__arg.";
+const ARG_RANGE_END: &str = "__arg/";
+
+enum FuncRef<'f> {
+    Borrowed(&'f FuncDecl),
+    Owned(Box<FuncDecl>),
+}
+
+impl<'f> FuncRef<'f> {
+    fn as_decl(&self) -> &FuncDecl {
+        match self {
+            FuncRef::Borrowed(f) => f,
+            FuncRef::Owned(f) => f.as_ref(),
+        }
+    }
+}
+
+/// Snapshot copy of a memory boundary passed by value as a function argument (ADR-012, #16).
+/// Preserves the no-reference axiom: mutations inside the callee affect only `__arg.<param>.*`.
+#[derive(Debug, Clone)]
+struct BoundarySnapshot {
+    entries: Vec<(String, Value)>,
+    consts: Vec<String>,
+}
+
+struct CallSpec<'f> {
+    func: FuncRef<'f>,
+    target_binding: Option<(Option<String>, String)>,
+    origin_boundary: Option<String>,
+    args: Vec<Value>,
+    arg_boundaries: Vec<Option<BoundarySnapshot>>,
+}
+
+enum DispatchOutcome<'f> {
+    Value(Value),
+    Call(CallSpec<'f>),
+}
+
+#[derive(Clone)]
+struct SavedCallState {
+    prev_args: Vec<(String, Value)>,
+    /// Caller-frame auto-variable include namespace (`__arg.<name>`) shared with the callee
+    /// when calling a func defined by that include (ADR-015 5.6-4).
+    shared_include_ns: Option<String>,
+    /// Caller-frame function-local include funcs/origins/loaded entries (`__arg.*`), restored on return.
+    prev_arg_local_funcs: Vec<((String, String), FuncDecl)>,
+    prev_arg_local_func_origins: Vec<((String, String), String)>,
+    prev_arg_local_includes: Vec<(String, String)>,
+    prev_has_arg_local_funcs: bool,
+    prev_arg_consts: Vec<String>,
+    prev_arg_frozens: Vec<String>,
+    prev_arg_mutated: Vec<String>,
+    prev_arg_deleted: Vec<String>,
+    prev_name_map: HashMap<String, String>,
+    prev_external_name_map: Option<HashMap<String, String>>,
+    prev_ext_map_valid: bool,
+    prev_type_constraints: HashMap<String, String>,
+    prev_in_func: bool,
+    prev_in_nested_block: bool,
+    prev_origin_boundary: Option<String>,
+    prev_target_alias: Option<(String, String)>,
+    prev_module_scope: Option<String>,
+    prev_last_expr_value: Option<Value>,
+    prev_eof_hit: bool,
+    prev_span: Option<Span>,
+}
+
+#[derive(Clone)]
+struct RollbackSnapshot {
+    memory: BTreeMap<String, Value>,
+    mutated_paths: BTreeSet<String>,
+    deleted_paths: BTreeSet<String>,
+    frozen_paths: BTreeSet<String>,
+    frozen_changed: bool,
+    const_paths: BTreeSet<String>,
+    name_map: HashMap<String, String>,
+    external_name_map: HashMap<String, String>,
+    ext_map_valid: bool,
+    type_constraints: HashMap<String, String>,
+    in_func: bool,
+    in_nested_block: bool,
+    origin_boundary: Option<String>,
+    target_alias: Option<(String, String)>,
+    module_scope: Option<String>,
+    call_depth: usize,
+    local_module_funcs: HashMap<(String, String), FuncDecl>,
+    local_module_func_origins: HashMap<(String, String), String>,
+    local_loaded_includes: HashMap<String, String>,
+    has_arg_local_funcs: bool,
+    eof_hit: bool,
+    current_span: Option<Span>,
+}
+
+#[derive(Clone)]
+enum StmtRef<'a> {
+    Borrowed(&'a Stmt),
+    Owned(Stmt),
+}
+
+impl<'a> StmtRef<'a> {
+    fn as_stmt(&self) -> &Stmt {
+        match self {
+            StmtRef::Borrowed(s) => s,
+            StmtRef::Owned(s) => s,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ExprRef<'a> {
+    Borrowed(&'a Expr),
+    Owned(Expr),
+}
+
+impl<'a> ExprRef<'a> {
+    fn as_expr(&self) -> &Expr {
+        match self {
+            ExprRef::Borrowed(e) => e,
+            ExprRef::Owned(e) => e,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum StmtList<'a> {
+    Borrowed(&'a [Stmt]),
+    Owned(std::rc::Rc<Vec<Stmt>>),
+}
+
+impl<'a> StmtList<'a> {
+    fn get(&self, idx: usize) -> Option<StmtRef<'a>> {
+        match self {
+            StmtList::Borrowed(slice) => slice.get(idx).map(StmtRef::Borrowed),
+            StmtList::Owned(vec) => vec.get(idx).cloned().map(StmtRef::Owned),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ExprList<'a> {
+    Borrowed(&'a [Expr]),
+    Owned(std::rc::Rc<Vec<Expr>>),
+}
+
+impl<'a> ExprList<'a> {
+    fn get(&self, idx: usize) -> Option<ExprRef<'a>> {
+        match self {
+            ExprList::Borrowed(slice) => slice.get(idx).map(ExprRef::Borrowed),
+            ExprList::Owned(vec) => vec.get(idx).cloned().map(ExprRef::Owned),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            ExprList::Borrowed(s) => s.len(),
+            ExprList::Owned(v) => v.len(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+    Streamable(String),
+}
+
+#[derive(Clone)]
+enum LoopKind<'a> {
+    Loop,
+    While { cond: ExprRef<'a> },
+    DoWhile { cond: ExprRef<'a> },
+    For { cond: Option<ExprRef<'a>>, post: Option<ExprRef<'a>> },
+}
+
+fn drain_arg_map(map: &mut BTreeMap<String, Value>) -> Vec<(String, Value)> {
+    let keys: Vec<String> = map
+        .range(ARG_RANGE_START.to_string()..ARG_RANGE_END.to_string())
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(v) = map.remove(&k) {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+fn drain_arg_set(set: &mut BTreeSet<String>) -> Vec<String> {
+    let keys: Vec<String> = set
+        .range(ARG_RANGE_START.to_string()..ARG_RANGE_END.to_string())
+        .cloned()
+        .collect();
+    for k in &keys {
+        set.remove(k);
+    }
+    keys
+}
+
+/// True if `path` is the namespace `ns` itself or lies under it.
+fn in_ns(path: &str, ns: &str) -> bool {
+    path == ns || (path.len() > ns.len() && path.starts_with(ns) && path.as_bytes()[ns.len()] == b'.')
+}
+
+/// Move the entries under `ns` from `drained` back into `map` (they stay visible to the callee).
+fn keep_ns_entries(map: &mut BTreeMap<String, Value>, drained: &mut Vec<(String, Value)>, ns: &str) {
+    drained.retain(|(k, v)| {
+        if in_ns(k, ns) {
+            map.insert(k.clone(), v.clone());
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn keep_ns_set(set: &mut BTreeSet<String>, drained: &mut Vec<String>, ns: &str) {
+    drained.retain(|k| {
+        if in_ns(k, ns) {
+            set.insert(k.clone());
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn take_ns_entries(map: &BTreeMap<String, Value>, ns: &str) -> Vec<(String, Value)> {
+    map.range(ns.to_string()..)
+        .take_while(|(k, _)| k.starts_with(ns))
+        .filter(|(k, _)| in_ns(k, ns))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn take_ns_set(set: &BTreeSet<String>, ns: &str) -> Vec<String> {
+    set.range(ns.to_string()..)
+        .take_while(|k| k.starts_with(ns))
+        .filter(|k| in_ns(k, ns))
+        .cloned()
+        .collect()
+}
+
 pub fn execute_direct_message(
     target_path: &str,
     selector: &str,
@@ -243,24 +634,27 @@ pub fn execute_direct_message(
     funcs: &FuncRegistry,
     stdio: &StdioContext,
 ) -> Result<(Value, BTreeMap<String, Value>), RuntimeError> {
-    let engine_ns_prefix = format!("mutonse.{engine_id}.");
-    let mut external_name_map: HashMap<String, String> = HashMap::new();
-    for path in working_copy.keys() {
-        if let Some(after_engine) = path.strip_prefix(&engine_ns_prefix) {
-            if let Some((_, short)) = after_engine.split_once('.') {
-                if !short.contains('.') {
-                    external_name_map.insert(short.to_string(), path.clone());
-                }
-            }
-        } else if !path.contains('.') {
-            external_name_map.insert(path.clone(), path.clone());
-        }
-    }
+    let origin_ns = funcs
+        .module_func_origins
+        .get(&(target_path.to_string(), selector.to_string()))
+        .cloned()
+        .unwrap_or_else(|| format!("mutonse.{engine_id}.repl"));
+    let external_name_map =
+        build_static_name_map(&working_copy, engine_id, &origin_ns, &funcs.engine_roots);
     let mut ctx = ExecContext {
         memory: working_copy,
         name_map: HashMap::new(),
         external_name_map,
+        ext_map_valid: true,
+        call_depth: 0,
         in_func: false,
+        in_nested_block: false,
+        origin_boundary: Some(origin_ns),
+        include_base_dir: funcs.active_base_dir.clone(),
+        local_module_funcs: HashMap::new(),
+        local_module_func_origins: HashMap::new(),
+        local_loaded_includes: HashMap::new(),
+        has_arg_local_funcs: false,
         target_alias: None,
         module_scope: None,
         funcs,
@@ -273,13 +667,18 @@ pub fn execute_direct_message(
         mutated_paths: BTreeSet::new(),
         deleted_paths: BTreeSet::new(),
         const_paths: BTreeSet::new(),
+        strict_paths: BTreeSet::new(),
         pending_consts: BTreeSet::new(),
         type_constraints: HashMap::new(),
         frozen_paths: BTreeSet::new(),
         frozen_changed: false,
         eof_hit: false,
+        current_span: None,
     };
-    let val = ctx.dispatch_message(target_path, None, selector, args)?;
+    let val = match ctx.dispatch_message(target_path, None, selector, args)? {
+        DispatchOutcome::Value(v) => v,
+        DispatchOutcome::Call(spec) => ctx.run_call_spec(spec)?,
+    };
     let mut changes = BTreeMap::new();
     for p in ctx.mutated_paths {
         if let Some(v) = ctx.memory.get(&p) {
@@ -298,26 +697,83 @@ pub fn execute_block(
     funcs: &FuncRegistry,
     stdio: &StdioContext,
 ) -> Result<BlockExecResult, RuntimeError> {
-    let engine_ns_prefix = format!("mutonse.{engine_id}.");
     let mut external_name_map: HashMap<String, String> = HashMap::new();
     let mut name_map: HashMap<String, String> = HashMap::new();
     let mut pending_consts: BTreeSet<String> = BTreeSet::new();
 
-    // Map short names of [in] / [out] external paths first
-    for path in block.inputs.iter().chain(block.outputs.iter()) {
-        if let Some(after_engine) = path.strip_prefix(&engine_ns_prefix) {
-            if let Some((_, short)) = after_engine.split_once('.') {
-                if !short.contains('.') {
-                    external_name_map.insert(short.to_string(), path.clone());
-                }
+    // Populate Step 3 (REPL vars + public/protected roots) and Step 2 (this file boundary)
+    let engine_prefix = format!("mutonse.{engine_id}.");
+    let repl_prefix = format!("{engine_prefix}repl.");
+    let origin_ns = block
+        .inputs
+        .iter()
+        .chain(block.outputs.iter())
+        .chain(block.init_vars.iter().map(|v| &v.path))
+        .find_map(|p| {
+            let after = p.strip_prefix(&engine_prefix)?;
+            let (seg, _) = after.split_once('.')?;
+            if funcs.engine_roots.contains(seg) {
+                None
+            } else {
+                Some(format!("{engine_prefix}{seg}"))
             }
-        } else if !path.contains('.') {
-            external_name_map.insert(path.clone(), path.clone());
+        });
+
+    for root in &funcs.engine_roots {
+        let full = format!("{engine_prefix}{root}");
+        name_map.entry(root.clone()).or_insert_with(|| full.clone());
+        external_name_map.entry(root.clone()).or_insert(full);
+    }
+    for path in working_copy.keys() {
+        if let Some(rest) = path.strip_prefix(&repl_prefix) {
+            if let Some((first, _)) = rest.split_once('.') {
+                let full = format!("{repl_prefix}{first}");
+                name_map
+                    .entry(first.to_string())
+                    .or_insert_with(|| full.clone());
+                external_name_map.entry(first.to_string()).or_insert(full);
+            } else if !rest.is_empty() {
+                name_map
+                    .entry(rest.to_string())
+                    .or_insert_with(|| path.clone());
+                external_name_map
+                    .entry(rest.to_string())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+    }
+
+    // Map direct children of this script's own [in] / [out] external paths (Step 2).
+    // Do NOT overwrite an existing Step 3 (REPL / public / protected) binding when the
+    // script-local placeholder path does not exist in `working_copy` (Issue #23).
+    for path in block.inputs.iter().chain(block.outputs.iter()) {
+        if let Some(orig) = &origin_ns {
+            let orig_dot = format!("{orig}.");
+            if let Some(rest) = path.strip_prefix(&orig_dot) {
+                let (short, full) = if let Some((first, _)) = rest.split_once('.') {
+                    (first.to_string(), format!("{orig_dot}{first}"))
+                } else if !rest.is_empty() {
+                    (rest.to_string(), path.clone())
+                } else {
+                    continue;
+                };
+                let full_dot = format!("{full}.");
+                let exists_in_mem = working_copy
+                    .keys()
+                    .any(|k| k == &full || k.starts_with(&full_dot));
+                if exists_in_mem || !name_map.contains_key(&short) {
+                    name_map.insert(short.clone(), full.clone());
+                    external_name_map.insert(short, full);
+                }
+                continue;
+            }
         }
         if let Some((_, short)) = path.rsplit_once('.') {
-            name_map.insert(short.to_string(), path.clone());
+            name_map
+                .entry(short.to_string())
+                .or_insert_with(|| path.clone());
         } else {
-            name_map.insert(path.clone(), path.clone());
+            name_map.entry(path.clone()).or_insert_with(|| path.clone());
         }
     }
 
@@ -338,7 +794,16 @@ pub fn execute_block(
         memory: working_copy,
         name_map,
         external_name_map,
+        ext_map_valid: false,
+        call_depth: 0,
         in_func: false,
+        in_nested_block: false,
+        origin_boundary: origin_ns,
+        include_base_dir: funcs.active_base_dir.clone(),
+        local_module_funcs: HashMap::new(),
+        local_module_func_origins: HashMap::new(),
+        local_loaded_includes: HashMap::new(),
+        has_arg_local_funcs: false,
         target_alias: None,
         module_scope: None,
         funcs,
@@ -351,11 +816,13 @@ pub fn execute_block(
         mutated_paths: BTreeSet::new(),
         deleted_paths: BTreeSet::new(),
         const_paths,
+        strict_paths: BTreeSet::new(),
         pending_consts,
         type_constraints,
         frozen_paths,
         frozen_changed: false,
         eof_hit: false,
+        current_span: None,
     };
 
     if block.is_loop {
@@ -365,24 +832,13 @@ pub fn execute_block(
         }
 
         let loop_body = &block.body;
-        const MAX_ITERS: usize = 1_000_000;
-        let mut iters = 0;
+        let mut iters: usize = 0;
 
         loop {
             // ADR-014: Single cooperative safepoint at the loop header (immediately after `define`,
             // before each iteration body). Initial entry, back-edges, and all `continue` paths
-            // pass through this point.
-            std::thread::yield_now();
-            iters += 1;
-            if iters > MAX_ITERS {
-                return Err(RuntimeError::with_code(
-                    "runtime.loop_limit",
-                    format!(
-                        "loop '{}' exceeded maximum iteration limit ({MAX_ITERS})",
-                        block.label
-                    ),
-                ));
-            }
+            // pass through this point. No fixed iteration limit (Issue #15).
+            cooperative_loop_yield(&mut iters);
 
             let mut should_break = false;
             for stmt in loop_body {
@@ -428,10 +884,257 @@ pub fn execute_block(
         frozen_paths: ctx.frozen_paths,
         frozen_changed: ctx.frozen_changed,
         new_consts,
+        new_stricts: ctx.strict_paths,
+        new_module_funcs: ctx.local_module_funcs,
+        new_module_func_origins: ctx.local_module_func_origins,
+        new_loaded_includes: ctx.local_loaded_includes,
         stdout: ctx.stdout,
         stderr: ctx.stderr,
         last_expr_value: ctx.last_expr_value,
     })
+}
+
+
+#[derive(Clone)]
+enum VarDeclRef<'a> {
+    Borrowed(&'a VarDecl),
+    Owned(VarDecl),
+}
+
+impl<'a> VarDeclRef<'a> {
+    fn as_decl(&self) -> &VarDecl {
+        match self {
+            VarDeclRef::Borrowed(d) => d,
+            VarDeclRef::Owned(d) => d,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ElseIfList<'a> {
+    Borrowed(&'a [(Expr, Vec<Stmt>)]),
+    Owned(std::rc::Rc<Vec<(Expr, Vec<Stmt>)>>),
+}
+
+impl<'a> ElseIfList<'a> {
+    fn get(&self, idx: usize) -> Option<(ExprRef<'a>, StmtList<'a>)> {
+        match self {
+            ElseIfList::Borrowed(slice) => slice
+                .get(idx)
+                .map(|(c, b)| (ExprRef::Borrowed(c), StmtList::Borrowed(b))),
+            ElseIfList::Owned(vec) => vec.get(idx).map(|(c, b)| {
+                (
+                    ExprRef::Owned(c.clone()),
+                    StmtList::Owned(std::rc::Rc::new(b.clone())),
+                )
+            }),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SwitchCaseList<'a> {
+    Borrowed(&'a [muton_lang::ast::SwitchCase]),
+    Owned(std::rc::Rc<Vec<muton_lang::ast::SwitchCase>>),
+}
+
+impl<'a> SwitchCaseList<'a> {
+    fn as_slice(&self) -> &[muton_lang::ast::SwitchCase] {
+        match self {
+            SwitchCaseList::Borrowed(s) => s,
+            SwitchCaseList::Owned(v) => v.as_slice(),
+        }
+    }
+
+    fn body_at(&self, idx: usize) -> StmtList<'a> {
+        match self {
+            SwitchCaseList::Borrowed(s) => StmtList::Borrowed(&s[idx].body),
+            SwitchCaseList::Owned(v) => StmtList::Owned(std::rc::Rc::new(v[idx].body.clone())),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LoopPhase {
+    Cond,
+    AfterCond,
+    Body,
+    DoWhileCond,
+    ForPost,
+}
+
+enum Frame<'a, 'f> {
+    ExecStmts {
+        stmts: StmtList<'a>,
+        idx: usize,
+        skip_define: bool,
+    },
+    ExecStmt(StmtRef<'a>),
+    EvalExpr(ExprRef<'a>),
+    CallReturn {
+        func_name: String,
+        return_type: Option<Vec<String>>,
+        saved: Box<SavedCallState>,
+    },
+    VarDeclNext {
+        decl: VarDeclRef<'a>,
+        idx: usize,
+    },
+    VarDeclStore {
+        decl: VarDeclRef<'a>,
+        idx: usize,
+    },
+    ExprStmtFinish {
+        is_side_effect_only: bool,
+    },
+    DiscardValue,
+    ReplaceTopValue(Value),
+    IfBranch {
+        cond_label: &'static str,
+        then_body: StmtList<'a>,
+        else_ifs: ElseIfList<'a>,
+        else_body: Option<StmtList<'a>>,
+        elif_idx: usize,
+    },
+    SwitchMatch {
+        cases: SwitchCaseList<'a>,
+        default: Option<StmtList<'a>>,
+    },
+    SwitchBody,
+    ReturnFinish,
+    BailEval {
+        second_arg: Option<ExprRef<'a>>,
+        first_val: Option<Value>,
+    },
+    ConditionCheck,
+    LoopStep {
+        body: StmtList<'a>,
+        iters: usize,
+        kind: LoopKind<'a>,
+        phase: LoopPhase,
+    },
+    ForEachIter {
+        ident: String,
+        body: StmtList<'a>,
+    },
+    ForEachStep {
+        ident: String,
+        elements: Vec<Value>,
+        idx: usize,
+        body: StmtList<'a>,
+        prev_map: Option<String>,
+    },
+    TryStart {
+        body: StmtList<'a>,
+        err_var: Option<String>,
+        recover_body: Option<StmtList<'a>>,
+    },
+    TryAttempt {
+        body: StmtList<'a>,
+        err_var: Option<String>,
+        recover_body: Option<StmtList<'a>>,
+        attempt: i64,
+        max_attempts: i64,
+        snapshot: Box<RollbackSnapshot>,
+    },
+    RecoverScope {
+        prev_binding: Option<(String, String, bool, Option<String>)>,
+    },
+    PipeRecover {
+        err_var: Option<String>,
+        recover_body: StmtList<'a>,
+        snapshot: Box<RollbackSnapshot>,
+    },
+    PipeRecoverFinish {
+        prev_last: Option<Value>,
+    },
+    ArrayElem {
+        elems: ExprList<'a>,
+        idx: usize,
+        values: Vec<Value>,
+    },
+    AssignKey {
+        op: AssignOp,
+        base: String,
+        value: ExprRef<'a>,
+    },
+    AssignRhs {
+        op: AssignOp,
+        path: String,
+    },
+    StreamOutLeft {
+        kind: StreamKind,
+        right: ExprRef<'a>,
+    },
+    StreamOutRight {
+        kind: StreamKind,
+    },
+    PipeStdout {
+        is_stderr: bool,
+    },
+    PipeMsg {
+        target: ExprRef<'a>,
+        qualifier: Option<Vec<String>>,
+        selector: String,
+        args: ExprList<'a>,
+    },
+    PipeCall {
+        func: &'f FuncDecl,
+        origin: Option<String>,
+        args: ExprList<'a>,
+    },
+    PipeFuncSingle {
+        func_name: String,
+    },
+    PipeStreamable {
+        target_path: String,
+    },
+    BinaryAndRight {
+        right: ExprRef<'a>,
+    },
+    BinaryAndFinish,
+    BinaryOrRight {
+        right: ExprRef<'a>,
+    },
+    BinaryOrFinish,
+    BinaryRight {
+        op: BinaryOp,
+        right: ExprRef<'a>,
+    },
+    BinaryFinish {
+        op: BinaryOp,
+    },
+    UnaryFinish {
+        op: UnaryOp,
+    },
+    IndexAfterKey {
+        target: ExprRef<'a>,
+    },
+    IndexAfterArr {
+        idx_val: Value,
+    },
+    CallArgs {
+        func: &'f FuncDecl,
+        origin: Option<String>,
+        args: ExprList<'a>,
+        idx: usize,
+        values: Vec<Value>,
+        boundaries: Vec<Option<BoundarySnapshot>>,
+    },
+    MsgArgs {
+        target_path: String,
+        qualifier: Option<Vec<String>>,
+        selector: String,
+        args: ExprList<'a>,
+        idx: usize,
+        values: Vec<Value>,
+        boundaries: Vec<Option<BoundarySnapshot>>,
+    },
+    MsgValueFallback {
+        selector: String,
+        qualifier_none: bool,
+        args_empty: bool,
+    },
 }
 
 struct ExecContext<'f> {
@@ -439,8 +1142,26 @@ struct ExecContext<'f> {
     name_map: HashMap<String, String>,
     /// Script-scope / external short-name mappings inherited by `func` invocations (Issue #28)
     external_name_map: HashMap<String, String>,
+    /// True when `external_name_map` accurately reflects `origin_boundary` + non-local `memory`
+    ext_map_valid: bool,
+    /// Current call depth on the explicit heap call stack (Issue #12)
+    call_depth: usize,
     /// True while executing inside a `func` frame so `var` declarations always bind function-locally
     in_func: bool,
+    /// True while executing inside a nested control block (`if`/`loop`/`switch`/`block`) for include lifetime (#27)
+    in_nested_block: bool,
+    /// Defining file boundary path (`mutonse.<eng>.<sid>`) for resolving top-level includes (#27)
+    origin_boundary: Option<String>,
+    /// Current file base directory for resolving relative include paths (#27)
+    include_base_dir: Option<std::path::PathBuf>,
+    /// Dynamically registered L1 module funcs produced by `Stmt::Include` in this block (rolled back on error)
+    local_module_funcs: HashMap<(String, String), FuncDecl>,
+    /// Defining boundary origins for `local_module_funcs`
+    local_module_func_origins: HashMap<(String, String), String>,
+    /// Persistent includes loaded inside this block (rolled back on error)
+    local_loaded_includes: HashMap<String, String>,
+    /// True if any function-local `__arg.*` entry was inserted into `local_module_funcs`/`local_loaded_includes`
+    has_arg_local_funcs: bool,
     /// Generic `<T>` target binding inside a standalone `func Name<T>` (e.g. `("T", "SampleB")`)
     target_alias: Option<(String, String)>,
     /// Module scope inside a module-scoped `func` (e.g. `Some("SampleA")`)
@@ -455,24 +1176,63 @@ struct ExecContext<'f> {
     mutated_paths: BTreeSet<String>,
     deleted_paths: BTreeSet<String>,
     const_paths: BTreeSet<String>,
+    strict_paths: BTreeSet<String>,
     pending_consts: BTreeSet<String>,
     type_constraints: HashMap<String, String>,
     frozen_paths: BTreeSet<String>,
     frozen_changed: bool,
     eof_hit: bool,
+    /// Last entered statement/expression source span for runtime diagnostics (#11).
+    current_span: Option<Span>,
 }
 
 impl<'f> ExecContext<'f> {
+    /// Find same-named variables or boundaries in sibling file boundaries to emit helpful `err.hint` suggestions.
+    fn suggest_sibling_paths(&self, short_name: &str) -> Vec<String> {
+        let engine_prefix = format!("mutonse.{}.", self.engine_id);
+        let mut found = BTreeSet::new();
+        for k in self.memory.keys() {
+            if let Some(after_engine) = k.strip_prefix(&engine_prefix) {
+                if let Some((_, rest)) = after_engine.split_once('.') {
+                    let first = rest.split('.').next().unwrap_or("");
+                    if first == short_name {
+                        let ns = after_engine.split('.').next().unwrap_or("");
+                        found.insert(format!("{engine_prefix}{ns}.{short_name}"));
+                    }
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    fn undefined_var_error(&self, name: &str, path: &str) -> RuntimeError {
+        let candidates = self.suggest_sibling_paths(name);
+        let err =
+            RuntimeError::with_code("name.undefined", format!("undefined variable '{name}' ({path})"));
+        if candidates.len() == 1 {
+            err.with_hint(format!("did you mean '{}'?", candidates[0]))
+        } else if candidates.len() > 1 {
+            err.with_hint(format!(
+                "found in other namespace(s): {} — specify a fully qualified name",
+                candidates.join(", ")
+            ))
+        } else {
+            err
+        }
+    }
+
     fn check_writable(&self, path: &str) -> Result<(), RuntimeError> {
         if crate::object_graph::path_or_ancestor_in(&self.const_paths, path) {
-            return Err(RuntimeError::new(format!(
-                "cannot modify const object '{path}'"
-            )));
+            return Err(RuntimeError::with_code(
+                "access.readonly",
+                format!("cannot modify const object '{path}'"),
+            ));
         }
         if crate::object_graph::path_or_ancestor_in(&self.frozen_paths, path) {
-            return Err(RuntimeError::new(format!(
-                "cannot modify frozen object '{path}'"
-            )));
+            return Err(RuntimeError::with_code(
+                "access.readonly",
+                format!("cannot modify frozen object '{path}'"),
+            ));
         }
         Ok(())
     }
@@ -502,7 +1262,9 @@ impl<'f> ExecContext<'f> {
             }
             ExprKind::Member { .. } => {
                 let parts = extract_member_chain(expr)
-                    .ok_or_else(|| RuntimeError::new("invalid member access target"))?;
+                    .ok_or_else(|| {
+                        RuntimeError::with_code("name.undefined", "invalid member access target")
+                    })?;
                 let raw = parts.join(".");
                 if let Some((alias, bound_target)) = &self.target_alias {
                     let alias_dot = format!("{alias}.");
@@ -517,1047 +1279,827 @@ impl<'f> ExecContext<'f> {
                 }
                 if let Some(first) = parts.first() {
                     if let Some(mapped) = self.name_map.get(first) {
-                        if mapped.starts_with("__arg.") && parts.len() > 1 {
+                        if parts.len() > 1 {
                             return Ok(format!("{mapped}.{}", parts[1..].join(".")));
                         }
+                        return Ok(mapped.clone());
                     }
                 }
                 Ok(raw)
             }
-            _ => Err(RuntimeError::new("expression is not assignable")),
+            _ => Err(RuntimeError::with_code(
+                "access.readonly",
+                "expression is not assignable",
+            )),
         }
+    }
+
+    /// Execute `warding` / `unwarded <name> "<path>";` (ADR-015 section 5, #27).
+    fn exec_include(
+        &mut self,
+        kind: SpaceKind,
+        name: &[String],
+        raw_path: &str,
+    ) -> Result<(), RuntimeError> {
+        let base = self.include_base_dir.clone();
+        let resolved_path = match &base {
+            Some(dir) => dir.join(raw_path),
+            None => std::path::PathBuf::from(raw_path),
+        };
+        let canonical = std::fs::canonicalize(&resolved_path).map_err(|e| {
+            RuntimeError::with_code(
+                "io.not_found",
+                format!(
+                    "script include file '{}' not found ({}): {e}",
+                    raw_path,
+                    resolved_path.display()
+                ),
+            )
+        })?;
+        let canonical_str = canonical.to_string_lossy().to_string();
+
+        let is_short = name.len() == 1;
+        let is_auto_var = is_short && (self.in_func || self.in_nested_block);
+
+        let target_full_ns = if is_auto_var {
+            format!("__arg.{}", name[0])
+        } else if is_short {
+            let origin = self
+                .origin_boundary
+                .clone()
+                .unwrap_or_else(|| format!("mutonse.{}.repl", self.engine_id));
+            format!("{origin}.{}", name[0])
+        } else {
+            // Explicit parent boundary must already exist (ADR-015 5.6-7)
+            let parent_parts = &name[..name.len() - 1];
+            let child = name.last().unwrap();
+            let parent_raw = parent_parts.join(".");
+            let parent_full = if let Some(first) = parent_parts.first() {
+                if let Some(mapped) = self.name_map.get(first) {
+                    if parent_parts.len() == 1 {
+                        mapped.clone()
+                    } else {
+                        format!("{mapped}.{}", parent_parts[1..].join("."))
+                    }
+                } else if parent_parts.first().is_some_and(|s| s == "mutonse") {
+                    parent_raw.clone()
+                } else {
+                    parent_raw.clone()
+                }
+            } else {
+                parent_raw.clone()
+            };
+            let parent_dot = format!("{parent_full}.");
+            let parent_exists = self
+                .memory
+                .keys()
+                .any(|k| k == &parent_full || k.starts_with(&parent_dot))
+                || self
+                    .funcs
+                    .module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &parent_full)
+                || self
+                    .local_module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &parent_full);
+            if !parent_exists {
+                return Err(RuntimeError::with_code(
+                    "name.undefined",
+                    format!(
+                        "parent boundary '{parent_raw}' ({parent_full}) does not exist for script include '{}'",
+                        name.join(".")
+                    ),
+                ));
+            }
+            format!("{parent_full}.{child}")
+        };
+
+        // Persistent includes skip re-execution for identical (target_ns, canonical_path)
+        // and fail fast on different path (ADR-015 5.4 / 5.6-6).
+        if !is_auto_var {
+            let prev = self
+                .local_loaded_includes
+                .get(&target_full_ns)
+                .or_else(|| self.funcs.loaded_includes.get(&target_full_ns));
+            if let Some(prev_path) = prev {
+                if prev_path == &canonical_str {
+                    return Ok(());
+                }
+                return Err(RuntimeError::with_code(
+                    "name.collision",
+                    format!(
+                        "name collision: '{target_full_ns}' is already bound to include '{prev_path}', cannot rebind to '{canonical_str}'"
+                    ),
+                ));
+            }
+        }
+
+        let (prog, child_base_dir) = if let Some(pre) =
+            self.funcs.prevalidated_includes.get(&canonical_str)
+        {
+            (pre.program.clone(), pre.base_dir.clone())
+        } else {
+            let bytes = std::fs::read(&canonical).map_err(|e| {
+                RuntimeError::with_code(
+                    "io.not_found",
+                    format!("failed to read include '{}': {e}", canonical.display()),
+                )
+            })?;
+            let (_, source) = muton_lang::header::parse_header_bytes(&bytes)
+                .map_err(|e| RuntimeError::new(format!("{}: {e}", canonical.display())))?;
+            let parsed = muton_lang::parse(&source)
+                .map_err(|e| RuntimeError::new(format!("{}: {e}", canonical.display())))?;
+            (parsed, canonical.parent().map(std::path::Path::to_path_buf))
+        };
+
+        // Build child script_id relative to `mutonse.<engine_id>.` so private items land under `target_full_ns`
+        let engine_prefix = format!("mutonse.{}.", self.engine_id);
+        let target_sid = if is_auto_var {
+            target_full_ns.clone()
+        } else if let Some(rest) = target_full_ns.strip_prefix(&engine_prefix) {
+            rest.to_string()
+        } else {
+            target_full_ns.clone()
+        };
+        let sub_ir =
+            muton_lang::ir::lower_to_ir_with_warding(&prog, &self.engine_id, &target_sid, Some(kind));
+
+        // Rewrite `mutonse.<eng>.<__arg.foo>` -> `__arg.foo` for auto-var includes
+        let synthetic_prefix = format!("mutonse.{}.{target_sid}", self.engine_id);
+        let rewrite_path = |p: &str| -> String {
+            if is_auto_var {
+                if p == synthetic_prefix {
+                    return target_full_ns.clone();
+                }
+                if let Some(rest) = p.strip_prefix(&format!("{synthetic_prefix}.")) {
+                    return format!("{target_full_ns}.{rest}");
+                }
+            }
+            p.to_string()
+        };
+
+        // Initialize child context inheriting current memory
+        let mut child_memory = self.memory.clone();
+        let mut child_name_map = HashMap::new();
+        let mut child_module_funcs = self.local_module_funcs.clone();
+        let mut child_module_func_origins = self.local_module_func_origins.clone();
+        let mut child_const_paths = self.const_paths.clone();
+
+        for m in &sub_ir.modules {
+            let m_ns = rewrite_path(&m.full_name());
+            if m.is_const {
+                child_const_paths.insert(m_ns.clone());
+            }
+            for f in &m.funcs {
+                child_module_funcs.insert((m_ns.clone(), f.name.clone()), f.clone());
+                child_module_func_origins.insert((m_ns.clone(), f.name.clone()), target_full_ns.clone());
+            }
+            for v in &m.vars {
+                let vp = rewrite_path(&v.path);
+                let init_val = match &v.init_literal {
+                    Some(Literal::Int(i)) => Value::Int(*i),
+                    Some(Literal::Float(f)) => Value::Float(*f),
+                    Some(Literal::String(s)) => Value::String(s.clone()),
+                    Some(Literal::Bool(b)) => Value::Bool(*b),
+                    None => Value::Void,
+                };
+                child_memory.entry(vp.clone()).or_insert(init_val);
+                if v.is_const {
+                    child_const_paths.insert(vp);
+                }
+            }
+            if let Some(last) = m.path.last() {
+                child_name_map.insert(last.clone(), m_ns);
+            }
+        }
+        for f in &sub_ir.funcs {
+            // Top-level funcs inside included script become L1 members of `<name>` (not leaked to caller L3)
+            child_module_funcs.insert((target_full_ns.clone(), f.name.clone()), f.clone());
+            child_module_func_origins
+                .insert((target_full_ns.clone(), f.name.clone()), target_full_ns.clone());
+        }
+
+        let mut child_ext_map = build_static_name_map(
+            &child_memory,
+            &self.engine_id,
+            &target_full_ns,
+            &self.funcs.engine_roots,
+        );
+        for (k, v) in &child_name_map {
+            child_ext_map.insert(k.clone(), v.clone());
+        }
+
+        let mut child = ExecContext {
+            memory: child_memory,
+            name_map: child_ext_map.clone(),
+            external_name_map: child_ext_map,
+            ext_map_valid: false,
+            call_depth: self.call_depth + 1,
+            in_func: false,
+            in_nested_block: false,
+            origin_boundary: Some(target_full_ns.clone()),
+            include_base_dir: child_base_dir,
+            local_module_funcs: child_module_funcs,
+            local_module_func_origins: child_module_func_origins,
+            local_loaded_includes: self.local_loaded_includes.clone(),
+            has_arg_local_funcs: self.has_arg_local_funcs,
+            target_alias: None,
+            module_scope: None,
+            funcs: self.funcs,
+            stdio: self.stdio,
+            engine_id: self.engine_id.clone(),
+            engine_prefix: self.engine_prefix.clone(),
+            stdout: String::new(),
+            stderr: String::new(),
+            last_expr_value: None,
+            mutated_paths: BTreeSet::new(),
+            deleted_paths: BTreeSet::new(),
+            const_paths: child_const_paths,
+            strict_paths: BTreeSet::new(),
+            pending_consts: BTreeSet::new(),
+            type_constraints: HashMap::new(),
+            frozen_paths: self.frozen_paths.clone(),
+            frozen_changed: false,
+            eof_hit: false,
+            current_span: None,
+        };
+
+        for b in &sub_ir.blocks {
+            for v in &b.init_vars {
+                let vp = rewrite_path(&v.path);
+                child.name_map.insert(v.name.clone(), vp.clone());
+                child.external_name_map.insert(v.name.clone(), vp.clone());
+                child.memory.entry(vp.clone()).or_insert(Value::Void);
+                if v.is_const {
+                    child.pending_consts.insert(vp.clone());
+                }
+                if let Some(ty) = &v.explicit_type {
+                    child.type_constraints.insert(vp, ty.clone());
+                }
+            }
+            for s in &b.body {
+                match child.exec_stmt(s)? {
+                    ControlFlow::Normal => {}
+                    ControlFlow::Return(_) | ControlFlow::Break | ControlFlow::Continue | ControlFlow::Eof => break,
+                }
+            }
+        }
+
+        self.stdout.push_str(&child.stdout);
+        self.stderr.push_str(&child.stderr);
+        if child.frozen_changed {
+            self.frozen_paths = child.frozen_paths;
+            self.frozen_changed = true;
+        }
+        if is_auto_var {
+            // Expose short name within this block/func scope only; cleaned up when frame exits
+            self.name_map.insert(name[0].clone(), target_full_ns.clone());
+            let target_dot = format!("{target_full_ns}.");
+            for (k, v) in child.memory {
+                if k == target_full_ns || k.starts_with(&target_dot) {
+                    self.memory.insert(k, v);
+                }
+            }
+            for (k, f) in child.local_module_funcs {
+                if k.0 == target_full_ns || k.0.starts_with(&target_dot) {
+                    if k.0.starts_with(ARG_RANGE_START) {
+                        self.has_arg_local_funcs = true;
+                    }
+                    self.local_module_funcs.insert(k, f);
+                }
+            }
+            self.ext_map_valid = false;
+            for (k, orig) in child.local_module_func_origins {
+                if k.0 == target_full_ns || k.0.starts_with(&target_dot) {
+                    self.local_module_func_origins.insert(k, orig);
+                }
+            }
+        } else {
+            self.name_map.insert(name.join("."), target_full_ns.clone());
+            for (k, v) in child.memory {
+                if !k.starts_with("__arg.") && self.memory.get(&k) != Some(&v) {
+                    self.memory.insert(k.clone(), v);
+                    self.deleted_paths.remove(&k);
+                    self.mutated_paths.insert(k);
+                }
+            }
+            for (k, f) in child.local_module_funcs {
+                if !k.0.starts_with("__arg.") {
+                    self.local_module_funcs.insert(k, f);
+                }
+            }
+            for (k, orig) in child.local_module_func_origins {
+                if !k.0.starts_with("__arg.") {
+                    self.local_module_func_origins.insert(k, orig);
+                }
+            }
+            self.local_loaded_includes
+                .insert(target_full_ns, canonical_str);
+            for (k, v) in child.local_loaded_includes {
+                if !k.starts_with("__arg.") {
+                    self.local_loaded_includes.insert(k, v);
+                }
+            }
+            for sp in child.strict_paths {
+                if !sp.starts_with(ARG_RANGE_START) {
+                    self.strict_paths.insert(sp);
+                }
+            }
+            self.ext_map_valid = false;
+        }
+        Ok(())
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<ControlFlow, RuntimeError> {
-        match stmt {
-            Stmt::VarDecl(decl) | Stmt::Define(decl) => {
-                for b in &decl.bindings {
-                    let val = match &b.init {
-                        Some(e) => self.eval_expr(e)?,
-                        None => {
-                            return Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!("variable '{}' must be initialized (ADR-011)", b.name),
-                            ));
-                        }
-                    };
-                    if matches!(val, Value::Void) {
-                        return Err(RuntimeError::with_code(
-                            "type.mismatch",
-                            format!(
-                                "cannot initialize variable '{}' with void result of a function with no return value (ADR-011)",
-                                b.name
-                            ),
-                        ));
-                    }
-                    let path = if self.in_func {
-                        let local = format!("__arg.{}", b.name);
-                        self.name_map.insert(b.name.clone(), local.clone());
-                        local
-                    } else {
-                        match self.name_map.get(&b.name) {
-                            Some(p) => p.clone(),
-                            None => {
-                                let local = format!("__arg.{}", b.name);
-                                self.name_map.insert(b.name.clone(), local.clone());
-                                local
-                            }
-                        }
-                    };
-                    if let Some(hint) = &b.type_hint {
-                        let expected = hint.join(".");
-                        if b.init.is_some() && !value_matches_type(&val, &expected) {
-                            return Err(RuntimeError::new(format!(
-                                "TypeError: variable '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                                b.name, expected, val, expected
-                            )));
-                        }
-                        self.type_constraints.insert(path.clone(), expected);
-                    }
-                    self.memory.insert(path.clone(), val);
-                    if decl.is_const {
-                        self.const_paths.insert(path);
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::Expr { expr, .. } => {
-                let is_side_effect_only = matches!(expr.kind, ExprKind::Assign { .. })
-                    || matches!(
-                        &expr.kind,
-                        ExprKind::Binary {
-                            op: BinaryOp::StreamOut,
-                            left,
-                            ..
-                        } if is_stream_chain(left, "stdout") || is_stream_chain(left, "stderr")
-                    )
-                    || matches!(
-                        &expr.kind,
-                        ExprKind::Binary {
-                            op: BinaryOp::Pipe,
-                            right,
-                            ..
-                        } if matches!(&right.kind, ExprKind::Ident(n) if n == "stdout" || n == "stderr")
-                    );
-                let val = self.eval_expr(expr)?;
-                if self.eof_hit {
-                    self.eof_hit = false;
-                    return Ok(ControlFlow::Eof);
-                }
-                if !is_side_effect_only {
-                    self.last_expr_value = Some(val);
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::Block { stmts, .. } => {
-                for s in stmts {
-                    let cf = self.exec_stmt(s)?;
-                    if !matches!(cf, ControlFlow::Normal) {
-                        return Ok(cf);
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::If {
-                condition,
-                then_body,
-                else_ifs,
-                else_body,
-                ..
-            } => {
-                let cond_val = self.eval_expr(condition)?;
-                if expect_bool(&cond_val, "if condition")? {
-                    for s in then_body {
-                        let cf = self.exec_stmt(s)?;
-                        if !matches!(cf, ControlFlow::Normal) {
-                            return Ok(cf);
-                        }
-                    }
-                    return Ok(ControlFlow::Normal);
-                }
-                for (c, b) in else_ifs {
-                    let elif_val = self.eval_expr(c)?;
-                    if expect_bool(&elif_val, "else if condition")? {
-                        for s in b {
-                            let cf = self.exec_stmt(s)?;
-                            if !matches!(cf, ControlFlow::Normal) {
-                                return Ok(cf);
-                            }
-                        }
-                        return Ok(ControlFlow::Normal);
-                    }
-                }
-                if let Some(eb) = else_body {
-                    for s in eb {
-                        let cf = self.exec_stmt(s)?;
-                        if !matches!(cf, ControlFlow::Normal) {
-                            return Ok(cf);
-                        }
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::Switch {
-                expr,
-                cases,
-                default,
-                ..
-            } => {
-                let target = self.eval_expr(expr)?;
-                let mut seen_labels: Vec<Value> = Vec::new();
-                let mut matched_case_idx: Option<usize> = None;
+        let mut frames = vec![Frame::ExecStmt(StmtRef::Borrowed(stmt))];
+        let mut val_stack = Vec::new();
+        self.drive(&mut frames, &mut val_stack)
+    }
 
-                // ADR-013: Validate all case labels upfront (const-only, strict type match, no duplicates)
-                for (idx, case) in cases.iter().enumerate() {
-                    for label in &case.labels {
-                        let case_val = match label {
-                            muton_lang::ast::CaseLabel::Literal(lit) => literal_to_value(lit),
-                            muton_lang::ast::CaseLabel::ConstPath(parts) => {
-                                let raw = parts.join(".");
-                                let path = if parts.len() == 1 {
-                                    self.name_map
-                                        .get(&parts[0])
-                                        .cloned()
-                                        .unwrap_or_else(|| raw.clone())
-                                } else if let Some(first_mapped) = self.name_map.get(&parts[0]) {
-                                    let rest = parts[1..].join(".");
-                                    format!("{first_mapped}.{rest}")
-                                } else {
-                                    raw.clone()
-                                };
-                                if !crate::object_graph::path_or_ancestor_in(
-                                    &self.const_paths,
-                                    &path,
-                                ) {
-                                    return Err(RuntimeError::with_code(
-                                        "type.mismatch",
-                                        format!(
-                                            "switch case label '{raw}' must be a const value (ADR-013)"
-                                        ),
-                                    ));
-                                }
-                                self.memory.get(&path).cloned().ok_or_else(|| {
-                                    RuntimeError::new(format!(
-                                        "undefined const switch case label '{raw}' ({path})"
-                                    ))
-                                })?
-                            }
-                        };
-
-                        if std::mem::discriminant(&target) != std::mem::discriminant(&case_val) {
-                            return Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!(
-                                    "switch case label type mismatch: target is {:?}, case label is {:?} (implicit conversion is forbidden, ADR-013)",
-                                    target, case_val
-                                ),
-                            ));
-                        }
-
-                        if seen_labels.iter().any(|prev| prev == &case_val) {
-                            return Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!(
-                                    "duplicate switch case label {:?} (ADR-013)",
-                                    case_val
-                                ),
-                            ));
-                        }
-                        if matched_case_idx.is_none() && target == case_val {
-                            matched_case_idx = Some(idx);
-                        }
-                        seen_labels.push(case_val);
-                    }
-                }
-
-                if let Some(idx) = matched_case_idx {
-                    for s in &cases[idx].body {
-                        match self.exec_stmt(s)? {
-                            ControlFlow::Normal => {}
-                            ControlFlow::Break => return Ok(ControlFlow::Normal),
-                            cf => return Ok(cf),
-                        }
-                    }
-                    return Ok(ControlFlow::Normal);
-                }
-                if let Some(def) = default {
-                    for s in def {
-                        match self.exec_stmt(s)? {
-                            ControlFlow::Normal => {}
-                            ControlFlow::Break => return Ok(ControlFlow::Normal),
-                            cf => return Ok(cf),
-                        }
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::Break(_) => Ok(ControlFlow::Break),
-            Stmt::Continue(_) => Ok(ControlFlow::Continue),
-            Stmt::Return { value, .. } => {
-                let v = match value {
-                    Some(e) => self.eval_expr(e)?,
-                    None => Value::Void,
-                };
-                Ok(ControlFlow::Return(v))
-            }
-            Stmt::Bail { args, .. } => {
-                match args.len() {
-                    0 => Err(RuntimeError::bailed(-1, "")),
-                    1 => match self.eval_expr(&args[0])? {
-                        Value::Int(code) => Err(RuntimeError::bailed(code, "")),
-                        Value::String(msg) => Err(RuntimeError::bailed(-1, msg)),
-                        other => Err(RuntimeError::with_code(
-                            "type.mismatch",
-                            format!(
-                                "bail argument must be integer or string, got {:?}",
-                                other
-                            ),
-                        )),
-                    },
-                    2 => {
-                        let first = self.eval_expr(&args[0])?;
-                        let second = self.eval_expr(&args[1])?;
-                        match (first, second) {
-                            (Value::Int(code), Value::String(msg)) => {
-                                Err(RuntimeError::bailed(code, msg))
-                            }
-                            (a, b) => Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!(
-                                    "bail with 2 arguments requires (integer, string), got ({:?}, {:?})",
-                                    a, b
-                                ),
-                            )),
-                        }
-                    }
-                    n => Err(RuntimeError::with_code(
-                        "type.mismatch",
-                        format!("bail takes at most 2 arguments, got {n}"),
-                    )),
-                }
-            }
-            Stmt::Empty(_) => Ok(ControlFlow::Normal),
-            Stmt::Condition { expr, .. } => {
-                let val = self.eval_expr(expr)?;
-                if !expect_bool(&val, "condition statement")? {
-                    Ok(ControlFlow::Break)
-                } else {
-                    Ok(ControlFlow::Normal)
-                }
-            }
-            Stmt::Loop { body, .. } => {
-                // Execute `define` statements once before entering the nested loop.
-                for s in body {
-                    if let Stmt::Define(_) = s {
-                        self.exec_stmt(s)?;
-                    }
-                }
-                const MAX_NESTED: usize = 100_000;
-                let mut iters = 0;
-                loop {
-                    iters += 1;
-                    if iters > MAX_NESTED {
-                        return Err(RuntimeError::new("nested loop exceeded iteration limit"));
-                    }
-                    let mut should_break = false;
-                    for s in body {
-                        if matches!(s, Stmt::Define(_)) {
-                            continue;
-                        }
-                        match self.exec_stmt(s)? {
-                            ControlFlow::Normal => {}
-                            ControlFlow::Continue => break,
-                            ControlFlow::Break | ControlFlow::Eof => {
-                                should_break = true;
-                                break;
-                            }
-                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
-                        }
-                    }
-                    if should_break {
-                        break;
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::While {
-                condition, body, ..
-            } => {
-                const MAX_NESTED: usize = 100_000;
-                let mut iters = 0;
-                loop {
-                    std::thread::yield_now();
-                    let cond_val = self.eval_expr(condition)?;
-                    if !expect_bool(&cond_val, "while condition")? {
-                        break;
-                    }
-                    iters += 1;
-                    if iters > MAX_NESTED {
-                        return Err(RuntimeError::new("nested while loop exceeded iteration limit"));
-                    }
-                    let mut should_break = false;
-                    for s in body {
-                        match self.exec_stmt(s)? {
-                            ControlFlow::Normal => {}
-                            ControlFlow::Continue => break,
-                            ControlFlow::Break | ControlFlow::Eof => {
-                                should_break = true;
-                                break;
-                            }
-                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
-                        }
-                    }
-                    if should_break {
-                        break;
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::DoWhile {
-                body, condition, ..
-            } => {
-                const MAX_NESTED: usize = 100_000;
-                let mut iters = 0;
-                loop {
-                    std::thread::yield_now();
-                    iters += 1;
-                    if iters > MAX_NESTED {
-                        return Err(RuntimeError::with_code(
-                            "runtime.loop_limit",
-                            "nested do-while loop exceeded iteration limit",
-                        ));
-                    }
-                    let mut should_break = false;
-                    let mut continued = false;
-                    for s in body {
-                        match self.exec_stmt(s)? {
-                            ControlFlow::Normal => {}
-                            ControlFlow::Continue => {
-                                continued = true;
-                                break;
-                            }
-                            ControlFlow::Break | ControlFlow::Eof => {
-                                should_break = true;
-                                break;
-                            }
-                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
-                        }
-                    }
-                    if should_break {
-                        break;
-                    }
-                    // ADR-014: `do-while` is sugar for `loop { body condition cond; }`,
-                    // so `continue` skips trailing condition and jumps to the loop header.
-                    if continued {
-                        continue;
-                    }
-                    let cond_val = self.eval_expr(condition)?;
-                    if !expect_bool(&cond_val, "do-while condition")? {
-                        break;
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::For {
-                init,
-                condition,
-                post,
-                body,
-                ..
-            } => {
-                match init {
-                    muton_lang::ast::ForInit::VarDecl(vd) => {
-                        self.exec_stmt(&Stmt::VarDecl(vd.clone()))?;
-                    }
-                    muton_lang::ast::ForInit::Expr(e) => {
-                        self.eval_expr(e)?;
-                    }
-                    muton_lang::ast::ForInit::Empty => {}
-                }
-                const MAX_NESTED: usize = 100_000;
-                let mut iters = 0;
-                loop {
-                    std::thread::yield_now();
-                    if let Some(cond) = condition {
-                        let cond_val = self.eval_expr(cond)?;
-                        if !expect_bool(&cond_val, "for condition")? {
-                            break;
-                        }
-                    }
-                    iters += 1;
-                    if iters > MAX_NESTED {
-                        return Err(RuntimeError::new("nested for loop exceeded iteration limit"));
-                    }
-                    let mut should_break = false;
-                    for s in body {
-                        match self.exec_stmt(s)? {
-                            ControlFlow::Normal => {}
-                            ControlFlow::Continue => break,
-                            ControlFlow::Break | ControlFlow::Eof => {
-                                should_break = true;
-                                break;
-                            }
-                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
-                        }
-                    }
-                    if should_break {
-                        break;
-                    }
-                    if let Some(p) = post {
-                        self.eval_expr(p)?;
-                    }
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Stmt::ForEach {
-                ident,
-                iterable,
-                body,
-                ..
-            } => {
-                let iter_val = self.eval_expr(iterable)?;
-                let elements = match iter_val {
-                    Value::Array(elems) => elems,
-                    other => {
-                        return Err(RuntimeError::new(format!(
-                            "foreach expects an array, found {other:?}"
-                        )))
-                    }
-                };
-                let item_key = format!("__arg.{ident}");
-                let prev_map = self.name_map.insert(ident.clone(), item_key.clone());
-                let mut ret_cf = ControlFlow::Normal;
-                for elem in elements {
-                    self.memory.insert(item_key.clone(), elem);
-                    let mut should_break = false;
-                    for s in body {
-                        match self.exec_stmt(s)? {
-                            ControlFlow::Normal => {}
-                            ControlFlow::Continue => break,
-                            ControlFlow::Break | ControlFlow::Eof => {
-                                should_break = true;
-                                break;
-                            }
-                            ControlFlow::Return(v) => {
-                                ret_cf = ControlFlow::Return(v);
-                                should_break = true;
-                                break;
-                            }
-                        }
-                    }
-                    if should_break {
-                        break;
-                    }
-                }
-                if let Some(prev) = prev_map {
-                    self.name_map.insert(ident.clone(), prev);
-                } else {
-                    self.name_map.remove(ident);
-                }
-                Ok(ret_cf)
-            }
-            Stmt::TryRecover {
-                retries,
-                body,
-                err_var,
-                recover_body,
-                ..
-            } => {
-                let max_attempts: i64 = match retries {
-                    Some(expr) => match self.eval_expr(expr)? {
-                        Value::Int(n) if n >= 1 => n,
-                        Value::Int(n) => {
-                            return Err(RuntimeError::new(format!(
-                                "retry count must be >= 1, got {n}"
-                            )))
-                        }
-                        other => {
-                            return Err(RuntimeError::new(format!(
-                                "retry count must be an integer, got {other:?}"
-                            )))
-                        }
-                    },
-                    None => 1,
-                };
-
-                let mut last_err: Option<RuntimeError> = None;
-                let mut attempts_done: i64 = 0;
-
-                for attempt in 1..=max_attempts {
-                    attempts_done = attempt;
-                    let snap_mem = self.memory.clone();
-                    let snap_mut = self.mutated_paths.clone();
-                    let snap_del = self.deleted_paths.clone();
-                    let snap_frozen = self.frozen_paths.clone();
-                    let snap_fchg = self.frozen_changed;
-                    let snap_out = self.stdout.clone();
-                    let snap_err = self.stderr.clone();
-
-                    let mut body_result: Result<ControlFlow, RuntimeError> =
-                        Ok(ControlFlow::Normal);
-                    for s in body {
-                        match self.exec_stmt(s) {
-                            Ok(ControlFlow::Normal) => {}
-                            Ok(cf) => {
-                                body_result = Ok(cf);
-                                break;
-                            }
-                            Err(e) => {
-                                body_result = Err(e);
-                                break;
-                            }
-                        }
-                    }
-
-                    match body_result {
-                        Ok(cf) => return Ok(cf),
-                        Err(err) => {
-                            // Transactional rollback to pre-block state
-                            self.memory = snap_mem;
-                            self.mutated_paths = snap_mut;
-                            self.deleted_paths = snap_del;
-                            self.frozen_paths = snap_frozen;
-                            self.frozen_changed = snap_fchg;
-                            self.stdout = snap_out;
-                            self.stderr = snap_err;
-                            let should_retry = err.retryable;
-                            last_err = Some(err);
-                            // ADR-010: Non-retryable errors (including `bail`) stop immediately after 1 attempt
-                            if !should_retry {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                let final_err = last_err.expect("at least one attempt ran");
-                match recover_body {
-                    Some(rbody) => self.run_recover_body(
-                        err_var.as_deref(),
-                        &final_err,
-                        attempts_done,
-                        rbody,
-                    ),
-                    None => Err(final_err),
-                }
-            }
+    fn run_call_spec(&mut self, spec: CallSpec<'f>) -> Result<Value, RuntimeError> {
+        let mut frames = Vec::new();
+        let mut val_stack = Vec::new();
+        self.push_call_frame(&mut frames, spec)?;
+        match self.drive(&mut frames, &mut val_stack)? {
+            ControlFlow::Normal => Ok(val_stack.pop().unwrap_or(Value::Void)),
+            ControlFlow::Return(v) => Ok(v),
+            _ => Ok(val_stack.pop().unwrap_or(Value::Void)),
         }
     }
 
-    fn eval_expr(&mut self, expr: &Expr) -> Result<Value, RuntimeError> {
-        match &expr.kind {
-            ExprKind::Literal(lit) => Ok(literal_to_value(lit)),
-            ExprKind::Ident(name) => {
-                if name == "endl" {
-                    return Ok(Value::String("\n".to_string()));
+    fn take_snapshot(&self) -> Box<RollbackSnapshot> {
+        Box::new(RollbackSnapshot {
+            memory: self.memory.clone(),
+            mutated_paths: self.mutated_paths.clone(),
+            deleted_paths: self.deleted_paths.clone(),
+            frozen_paths: self.frozen_paths.clone(),
+            frozen_changed: self.frozen_changed,
+            const_paths: self.const_paths.clone(),
+            name_map: self.name_map.clone(),
+            external_name_map: self.external_name_map.clone(),
+            ext_map_valid: self.ext_map_valid,
+            type_constraints: self.type_constraints.clone(),
+            in_func: self.in_func,
+            in_nested_block: self.in_nested_block,
+            origin_boundary: self.origin_boundary.clone(),
+            target_alias: self.target_alias.clone(),
+            module_scope: self.module_scope.clone(),
+            call_depth: self.call_depth,
+            local_module_funcs: self.local_module_funcs.clone(),
+            local_module_func_origins: self.local_module_func_origins.clone(),
+            local_loaded_includes: self.local_loaded_includes.clone(),
+            has_arg_local_funcs: self.has_arg_local_funcs,
+            eof_hit: self.eof_hit,
+            current_span: self.current_span,
+        })
+    }
+
+    fn restore_snapshot(&mut self, snap: RollbackSnapshot) {
+        // ADR-019: stdout/stderr are NOT rolled back
+        self.memory = snap.memory;
+        self.mutated_paths = snap.mutated_paths;
+        self.deleted_paths = snap.deleted_paths;
+        self.frozen_paths = snap.frozen_paths;
+        self.frozen_changed = snap.frozen_changed;
+        self.const_paths = snap.const_paths;
+        self.name_map = snap.name_map;
+        self.external_name_map = snap.external_name_map;
+        self.ext_map_valid = snap.ext_map_valid;
+        self.type_constraints = snap.type_constraints;
+        self.in_func = snap.in_func;
+        self.in_nested_block = snap.in_nested_block;
+        self.origin_boundary = snap.origin_boundary;
+        self.target_alias = snap.target_alias;
+        self.module_scope = snap.module_scope;
+        self.call_depth = snap.call_depth;
+        self.local_module_funcs = snap.local_module_funcs;
+        self.local_module_func_origins = snap.local_module_func_origins;
+        self.local_loaded_includes = snap.local_loaded_includes;
+        self.has_arg_local_funcs = snap.has_arg_local_funcs;
+        self.eof_hit = snap.eof_hit;
+        self.current_span = snap.current_span;
+    }
+
+    /// If `expr` refers to a memory boundary (no scalar entry at `path`, but has child keys
+    /// under `{path}.`), capture a value-copied `BoundarySnapshot` (ADR-012, #16).
+    fn try_capture_boundary(&self, expr: &Expr) -> Option<BoundarySnapshot> {
+        if !matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Member { .. }) {
+            return None;
+        }
+        let path = self.resolve_path(expr).ok()?;
+        if self.memory.contains_key(&path) {
+            return None;
+        }
+        let start = format!("{path}.");
+        let end = format!("{path}/");
+        let mut entries = Vec::new();
+        let mut consts = Vec::new();
+        for (k, v) in self.memory.range(start..end) {
+            if let Some(rel) = k.strip_prefix(&format!("{path}.")) {
+                entries.push((rel.to_string(), v.clone()));
+                if crate::object_graph::path_or_ancestor_in(&self.const_paths, k) {
+                    consts.push(rel.to_string());
                 }
-                if name == "stdout" {
-                    return Ok(Value::String("<stdout>".to_string()));
-                }
-                if name == "stderr" {
-                    return Ok(Value::String("<stderr>".to_string()));
-                }
-                if name == "stdin" {
-                    return match self.stdio.read_line()? {
-                        Some(line) => Ok(Value::String(line)),
-                        None => {
-                            self.eof_hit = true;
-                            Ok(Value::Void)
-                        }
-                    };
-                }
-                let path = self.resolve_path(expr)?;
-                self.memory
-                    .get(&path)
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::new(format!("undefined variable '{name}' ({path})")))
             }
-            ExprKind::Member { .. } => {
-                let path = self.resolve_path(expr)?;
-                if path == "mutonse.id" {
-                    return Ok(Value::String(self.engine_id.clone()));
-                }
-                if path == "muton.str.EOF" {
-                    return Ok(Value::String(String::new()));
-                }
-                if path == "muton.json.NULL" {
-                    return Ok(Value::String(crate::native::JSON_NULL_SENTINEL.to_string()));
-                }
-                self.memory
-                    .get(&path)
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::new(format!("undefined object '{path}'")))
-            }
-            ExprKind::Array(elems) => {
-                let mut vals = Vec::with_capacity(elems.len());
-                for e in elems {
-                    vals.push(self.eval_expr(e)?);
-                }
-                Ok(Value::Array(vals))
-            }
-            ExprKind::Assign { op, target, value } => {
-                let path = match &target.kind {
-                    ExprKind::Index {
-                        target: obj_expr,
-                        index: key_expr,
-                    } => {
-                        let base = self.resolve_object_base(obj_expr)?;
-                        if base == "muton.env" {
-                            return Err(RuntimeError::new(
-                                "muton.env is a read-only OS environment boundary",
-                            ));
-                        }
-                        let key = match self.eval_expr(key_expr)? {
-                            Value::String(s) => s,
-                            other => {
-                                return Err(RuntimeError::new(format!(
-                                    "dynamic object key assignment expects string key, found {other:?}"
-                                )))
-                            }
-                        };
-                        format!("{base}.{key}")
-                    }
-                    _ => self.resolve_path(target)?,
-                };
-                self.check_writable(&path)?;
-                let rhs = self.eval_expr(value)?;
-                if matches!(rhs, Value::Void) {
+        }
+        if entries.is_empty() {
+            None
+        } else {
+            Some(BoundarySnapshot { entries, consts })
+        }
+    }
+
+    fn push_call_frame<'a>(
+        &mut self,
+        frames: &mut Vec<Frame<'a, 'f>>,
+        spec: CallSpec<'f>,
+    ) -> Result<(), RuntimeError>
+    where
+        'f: 'a,
+    {
+        let decl = spec.func.as_decl();
+        if spec.args.len() != decl.params.len() {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!(
+                    "func '{}' expected {} argument(s), got {}",
+                    decl.name,
+                    decl.params.len(),
+                    spec.args.len()
+                ),
+            ));
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(RuntimeError::with_code(
+                "runtime.stack_overflow",
+                format!(
+                    "maximum call depth ({MAX_CALL_DEPTH}) exceeded while calling '{}'",
+                    decl.name
+                ),
+            ));
+        }
+
+        // A parameter must not shadow the shared include namespace (ADR-015 5.6-4)
+        if let Some(ns) = spec
+            .origin_boundary
+            .as_deref()
+            .filter(|o| o.starts_with(ARG_RANGE_START))
+        {
+            for param in &decl.params {
+                let local_key = format!("__arg.{}", param.name);
+                if in_ns(&local_key, ns) || in_ns(ns, &local_key) {
                     return Err(RuntimeError::with_code(
-                        "type.mismatch",
+                        "name.collision",
                         format!(
-                            "cannot assign void result of a function with no return value to '{}' (ADR-011)",
-                            path
+                            "parameter '{}' of func '{}' collides with the function-local script include '{}' (ADR-015 5.6-4)",
+                            param.name,
+                            decl.name,
+                            ns.trim_start_matches(ARG_RANGE_START)
                         ),
                     ));
                 }
-                let new_val = match op {
-                    AssignOp::Assign => rhs,
-                    _ => {
-                        let cur = self
-                            .memory
-                            .get(&path)
-                            .cloned()
-                            .ok_or_else(|| RuntimeError::new(format!("undefined variable '{path}'")))?;
-                        let bin_op = match op {
-                            AssignOp::AddAssign => BinaryOp::Add,
-                            AssignOp::SubAssign => BinaryOp::Sub,
-                            AssignOp::MulAssign => BinaryOp::Mul,
-                            AssignOp::DivAssign => BinaryOp::Div,
-                            AssignOp::ModAssign => BinaryOp::Mod,
-                            AssignOp::ShlAssign => BinaryOp::Shl,
-                            AssignOp::ShrAssign => BinaryOp::Shr,
-                            AssignOp::Assign => unreachable!(),
-                        };
-                        eval_binary(bin_op, cur, rhs)?
-                    }
-                };
-                if let Some(expected) = self.type_constraints.get(&path) {
-                    if !value_matches_type(&new_val, expected) {
-                        return Err(RuntimeError::with_code(
-                            "type.mismatch",
-                            format!(
-                                "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                                path, expected, new_val, expected
-                            ),
-                        ));
-                    }
-                }
-                if let Some(Some(expected)) = self.funcs.contract_protected_fields.get(&path) {
-                    if !value_matches_type(&new_val, expected) {
+            }
+        }
+
+        // Validate parameter types before mutating caller state
+        let mut child_type_constraints = HashMap::new();
+        let mut contract_checks: Vec<(String, Vec<String>)> = Vec::new();
+        for (i, (param, val)) in decl.params.iter().zip(spec.args.iter()).enumerate() {
+            let local_key = format!("__arg.{}", param.name);
+            let is_boundary = spec
+                .arg_boundaries
+                .get(i)
+                .is_some_and(Option::is_some);
+            if let Some(hint) = &param.type_hint {
+                let expected = hint.join(".");
+                if self.funcs.contracts.contains_key(&expected) {
+                    if !is_boundary {
                         return Err(RuntimeError::with_code(
                             "contract.violation",
                             format!(
-                                "ContractViolation: '{}' expects contract type '{}', got {:?} (ADR-016)",
-                                path, expected, new_val
+                                "ContractViolation: parameter '{}' of func '{}' expects boundary satisfying contract '{}', got {val:?} (ADR-012)",
+                                param.name, decl.name, expected
                             ),
                         ));
                     }
-                }
-                self.memory.insert(path.clone(), new_val.clone());
-                self.deleted_paths.remove(&path);
-                self.mutated_paths.insert(path.clone());
-                if self.pending_consts.remove(&path) {
-                    self.const_paths.insert(path);
-                }
-                Ok(new_val)
-            }
-            ExprKind::Binary { op, left, right } => {
-                // Stream output operator `<<`:
-                //   stdout << expr, stderr << expr, streamable << expr
-                // Always returns the left-hand stream target itself for chaining.
-                if *op == BinaryOp::StreamOut {
-                    if is_stream_chain(left, "stdout") {
-                        self.eval_expr(left)?;
-                        let val = self.eval_expr(right)?;
-                        if !self.eof_hit {
-                            self.stdout.push_str(&val.to_string());
-                        }
-                        return Ok(Value::String("<stdout>".to_string()));
-                    }
-                    if is_stream_chain(left, "stderr") {
-                        self.eval_expr(left)?;
-                        let val = self.eval_expr(right)?;
-                        if !self.eof_hit {
-                            self.stderr.push_str(&val.to_string());
-                        }
-                        return Ok(Value::String("<stderr>".to_string()));
-                    }
-                    if let Some(target_path) = self.resolve_streamable_chain_target(left) {
-                        if matches!(
-                            left.kind,
-                            ExprKind::Binary {
-                                op: BinaryOp::StreamOut,
-                                ..
-                            }
-                        ) {
-                            self.eval_expr(left)?;
-                        }
-                        let val = self.eval_expr(right)?;
-                        if !self.eof_hit {
-                            self.dispatch_message(&target_path, None, "write", &[val])?;
-                        }
-                        return Ok(Value::String(format!("<stream:{target_path}>")));
-                    }
-                    return Err(RuntimeError::new(
-                        "operator '<<' requires a stream target (stdout, stderr, or Streamable object); use '<<<' for integer bit shift",
+                    contract_checks.push((local_key, hint.clone()));
+                } else if is_boundary {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "TypeError: parameter '{}' of func '{}' expects type '{}', got boundary object",
+                            param.name, decl.name, expected
+                        ),
                     ));
-                }
-                // Forward pipeline operator `>>`:
-                //   val >> stdout / stderr           (writes and tees `val` through)
-                //   val >> ns:fn(args...)            (always inserts `val` as 1st arg)
-                //   val >> fn / fn(args...)          (standalone func, always inserts `val` as 1st arg)
-                //   val >> streamable                (calls `target:write(val)` and tees `val` through)
-                if *op == BinaryOp::Pipe {
-                    match &right.kind {
-                        ExprKind::Ident(name) if name == "stdout" => {
-                            let val = self.eval_expr(left)?;
-                            if !self.eof_hit {
-                                self.stdout.push_str(&val.to_string());
-                            }
-                            return Ok(val);
-                        }
-                        ExprKind::Ident(name) if name == "stderr" => {
-                            let val = self.eval_expr(left)?;
-                            if !self.eof_hit {
-                                self.stderr.push_str(&val.to_string());
-                            }
-                            return Ok(val);
-                        }
-                        ExprKind::Message {
-                            target,
-                            qualifier,
-                            selector,
-                            args,
-                        } => {
-                            let piped = self.eval_expr(left)?;
-                            if self.eof_hit {
-                                return Ok(Value::Void);
-                            }
-                            let target_path =
-                                self.resolve_message_target(target, qualifier.as_deref(), selector)?;
-                            let eval_args = self.eval_pipe_args(args, piped)?;
-                            return self.dispatch_message(
-                                &target_path,
-                                qualifier.as_deref(),
-                                selector,
-                                &eval_args,
-                            );
-                        }
-                        ExprKind::Call { callee, args } => {
-                            if let ExprKind::Ident(func_name) = &callee.kind {
-                                if let Some(func) = self
-                                    .funcs
-                                    .resolve_global(func_name, "_")
-                                    .map_err(RuntimeError::new)?
-                                {
-                                    let piped = self.eval_expr(left)?;
-                                    if self.eof_hit {
-                                        return Ok(Value::Void);
-                                    }
-                                    let eval_args = self.eval_pipe_args(args, piped)?;
-                                    return self.invoke_func(&func, None, &eval_args);
-                                }
-                            }
-                        }
-                        ExprKind::Ident(func_name)
-                            if self.funcs.has_any_global(func_name) =>
-                        {
-                            let piped = self.eval_expr(left)?;
-                            if self.eof_hit {
-                                return Ok(Value::Void);
-                            }
-                            let func = self
-                                .funcs
-                                .resolve_global(func_name, "_")
-                                .map_err(RuntimeError::new)?
-                                .ok_or_else(|| {
-                                    RuntimeError::new(format!("undefined function '{func_name}'"))
-                                })?;
-                            return self.invoke_func(&func, None, &[piped]);
-                        }
-                        // User-defined `Streamable` object sink: `expr >> target` -> `target:write(expr)` and tee `expr`
-                        ExprKind::Ident(_) | ExprKind::Member { .. } => {
-                            if let Some(target_path) = self.resolve_streamable_target(right) {
-                                let piped = self.eval_expr(left)?;
-                                if self.eof_hit {
-                                    return Ok(Value::Void);
-                                }
-                                let _ = self.dispatch_message(
-                                    &target_path,
-                                    None,
-                                    "write",
-                                    &[piped.clone()],
-                                )?;
-                                return Ok(piped);
-                            }
-                        }
-                        _ => {}
-                    }
-                    return Err(RuntimeError::new(
-                        "invalid right-hand side for pipeline operator '>>'; use '>>>' for integer bit shift",
+                } else if !value_matches_type(val, &expected) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "TypeError: parameter '{}' of func '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                            param.name, decl.name, expected, val, expected
+                        ),
                     ));
+                } else {
+                    child_type_constraints.insert(local_key, expected);
                 }
-                // Short-circuit logical operators `&&` / `||` (strict bool)
-                if *op == BinaryOp::And {
-                    let l = self.eval_expr(left)?;
-                    if !expect_bool(&l, "operator '&&'")? {
-                        return Ok(Value::Bool(false));
-                    }
-                    let r = self.eval_expr(right)?;
-                    return Ok(Value::Bool(expect_bool(&r, "operator '&&'")?));
-                }
-                if *op == BinaryOp::Or {
-                    let l = self.eval_expr(left)?;
-                    if expect_bool(&l, "operator '||'")? {
-                        return Ok(Value::Bool(true));
-                    }
-                    let r = self.eval_expr(right)?;
-                    return Ok(Value::Bool(expect_bool(&r, "operator '||'")?));
-                }
-                let l = self.eval_expr(left)?;
-                let r = self.eval_expr(right)?;
-                eval_binary(*op, l, r)
             }
-            ExprKind::Unary { op, expr: inner } => match op {
-                UnaryOp::Plus => self.eval_expr(inner),
-                UnaryOp::Minus => match self.eval_expr(inner)? {
-                    Value::Int(n) => Ok(Value::Int(-n)),
-                    Value::Float(f) => Ok(Value::Float(-f)),
-                    other => Err(RuntimeError::new(format!("cannot negate {other:?}"))),
-                },
-                UnaryOp::Not => {
-                    let val = self.eval_expr(inner)?;
-                    Ok(Value::Bool(!expect_bool(&val, "unary '!'")?))
+        }
+
+        let origin_ref = spec.origin_boundary.as_deref();
+        let reuse_ext_map = match origin_ref {
+            None => true,
+            Some(orig) => self.origin_boundary.as_deref() == Some(orig) && self.ext_map_valid,
+        };
+        let (prev_external_name_map, prev_ext_map_valid, child_name_map) = if reuse_ext_map {
+            (None, self.ext_map_valid, self.external_name_map.clone())
+        } else {
+            let orig = origin_ref.expect("Some checked above");
+            let new_ext = build_static_name_map(
+                &self.memory,
+                &self.engine_id,
+                orig,
+                &self.funcs.engine_roots,
+            );
+            let child_nm = new_ext.clone();
+            let prev_ext = std::mem::replace(&mut self.external_name_map, new_ext);
+            let prev_valid = self.ext_map_valid;
+            self.ext_map_valid = true;
+            (Some(prev_ext), prev_valid, child_nm)
+        };
+
+        // A func defined by an auto-variable include (`__arg.<name>`, ADR-015 5.6-4) operates on
+        // the caller frame's include namespace, so that namespace stays visible to the callee.
+        let shared_include_ns = spec
+            .origin_boundary
+            .as_deref()
+            .filter(|o| o.starts_with(ARG_RANGE_START))
+            .map(str::to_string);
+
+        let mut prev_args = drain_arg_map(&mut self.memory);
+        let mut prev_arg_consts = drain_arg_set(&mut self.const_paths);
+        let mut prev_arg_frozens = drain_arg_set(&mut self.frozen_paths);
+        let mut prev_arg_mutated = drain_arg_set(&mut self.mutated_paths);
+        let mut prev_arg_deleted = drain_arg_set(&mut self.deleted_paths);
+        if let Some(ns) = &shared_include_ns {
+            keep_ns_entries(&mut self.memory, &mut prev_args, ns);
+            keep_ns_set(&mut self.const_paths, &mut prev_arg_consts, ns);
+            keep_ns_set(&mut self.frozen_paths, &mut prev_arg_frozens, ns);
+            keep_ns_set(&mut self.mutated_paths, &mut prev_arg_mutated, ns);
+            keep_ns_set(&mut self.deleted_paths, &mut prev_arg_deleted, ns);
+        }
+
+        // Function-local include funcs belong to the caller frame: hide them from the callee
+        // (except the shared namespace) and restore them on return.
+        let prev_has_arg_local_funcs = self.has_arg_local_funcs;
+        let mut prev_arg_local_funcs = Vec::new();
+        let mut prev_arg_local_func_origins = Vec::new();
+        let mut prev_arg_local_includes = Vec::new();
+        if self.has_arg_local_funcs {
+            let keys: Vec<(String, String)> = self
+                .local_module_funcs
+                .keys()
+                .filter(|k| k.0.starts_with(ARG_RANGE_START))
+                .cloned()
+                .collect();
+            for k in keys {
+                let shared = shared_include_ns.as_deref().is_some_and(|ns| in_ns(&k.0, ns));
+                let f = if shared {
+                    self.local_module_funcs.get(&k).cloned()
+                } else {
+                    self.local_module_funcs.remove(&k)
+                };
+                if let Some(f) = f {
+                    prev_arg_local_funcs.push((k, f));
                 }
+            }
+            let keys: Vec<(String, String)> = self
+                .local_module_func_origins
+                .keys()
+                .filter(|k| k.0.starts_with(ARG_RANGE_START))
+                .cloned()
+                .collect();
+            for k in keys {
+                let shared = shared_include_ns.as_deref().is_some_and(|ns| in_ns(&k.0, ns));
+                let o = if shared {
+                    self.local_module_func_origins.get(&k).cloned()
+                } else {
+                    self.local_module_func_origins.remove(&k)
+                };
+                if let Some(o) = o {
+                    prev_arg_local_func_origins.push((k, o));
+                }
+            }
+            let keys: Vec<String> = self
+                .local_loaded_includes
+                .keys()
+                .filter(|k| k.starts_with(ARG_RANGE_START))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(v) = self.local_loaded_includes.remove(&k) {
+                    prev_arg_local_includes.push((k, v));
+                }
+            }
+            self.has_arg_local_funcs = shared_include_ns.is_some()
+                && self
+                    .local_module_funcs
+                    .keys()
+                    .any(|k| k.0.starts_with(ARG_RANGE_START));
+        }
+
+        let mut new_name_map = child_name_map;
+        let mut arg_boundaries = spec.arg_boundaries;
+        for (i, (param, val)) in decl.params.iter().zip(spec.args.into_iter()).enumerate() {
+            let local_key = format!("__arg.{}", param.name);
+            new_name_map.insert(param.name.clone(), local_key.clone());
+            let b_snap = arg_boundaries.get_mut(i).and_then(Option::take);
+            if let Some(snap) = b_snap {
+                for (rel, v) in snap.entries {
+                    self.memory.insert(format!("{local_key}.{rel}"), v);
+                }
+                for rel in snap.consts {
+                    self.const_paths.insert(format!("{local_key}.{rel}"));
+                }
+            } else {
+                self.memory.insert(local_key, val);
+            }
+        }
+
+        let (target_alias, module_scope) = match spec.target_binding {
+            Some((Some(alias), path)) => (Some((alias, path)), None),
+            Some((None, path)) => (None, Some(path)),
+            None => (None, None),
+        };
+
+        let saved = Box::new(SavedCallState {
+            prev_args,
+            shared_include_ns,
+            prev_arg_local_funcs,
+            prev_arg_local_func_origins,
+            prev_arg_local_includes,
+            prev_has_arg_local_funcs,
+            prev_arg_consts,
+            prev_arg_frozens,
+            prev_arg_mutated,
+            prev_arg_deleted,
+            prev_name_map: std::mem::replace(&mut self.name_map, new_name_map),
+            prev_external_name_map,
+            prev_ext_map_valid,
+            prev_type_constraints: std::mem::replace(
+                &mut self.type_constraints,
+                child_type_constraints,
+            ),
+            prev_in_func: self.in_func,
+            prev_in_nested_block: self.in_nested_block,
+            prev_origin_boundary: {
+                let new_origin = spec
+                    .origin_boundary
+                    .or_else(|| self.origin_boundary.clone());
+                std::mem::replace(&mut self.origin_boundary, new_origin)
             },
-            ExprKind::Index { target, index } => {
-                let idx = self.eval_expr(index)?;
-                if let Value::String(key) = idx {
-                    let base = self.resolve_object_base(target)?;
-                    if base == "muton.env" {
-                        return std::env::var(&key)
-                            .map(Value::String)
-                            .map_err(|_| {
-                                RuntimeError::new(format!(
-                                    "environment variable '{key}' is not set"
-                                ))
-                            });
-                    }
-                    let full_path = format!("{base}.{key}");
-                    return self.memory.get(&full_path).cloned().ok_or_else(|| {
-                        RuntimeError::new(format!("undefined object key '{full_path}'"))
-                    });
-                }
-                let arr = self.eval_expr(target)?;
-                match (arr, idx) {
-                    (Value::Array(elems), Value::Int(i)) if i >= 0 && (i as usize) < elems.len() => {
-                        Ok(elems[i as usize].clone())
-                    }
-                    _ => Err(RuntimeError::new("invalid array index operation")),
-                }
-            }
-            ExprKind::Call { callee, args } => {
-                if let ExprKind::Ident(func_name) = &callee.kind {
-                    if let Some(func) = self
-                        .funcs
-                        .resolve_global(func_name, "_")
-                        .map_err(RuntimeError::new)?
-                    {
-                        let mut eval_args = Vec::with_capacity(args.len());
-                        for a in args {
-                            eval_args.push(self.eval_expr(a)?);
-                        }
-                        return self.invoke_func(&func, None, &eval_args);
-                    }
-                }
-                Err(RuntimeError::new(format!(
-                    "undefined function '{callee:?}'"
-                )))
-            }
-            ExprKind::Message {
-                target,
-                qualifier,
-                selector,
-                args,
-            } => {
-                // Try object/path message resolution first (L1 -> L3/L4 -> L5) so that
-                // objects can override `func string`, `func integer`, etc. at L1.
-                if let Ok(target_path) =
-                    self.resolve_message_target(target, qualifier.as_deref(), selector)
-                {
-                    let mut eval_args = Vec::with_capacity(args.len());
-                    for a in args {
-                        eval_args.push(self.eval_expr(a)?);
-                    }
-                    return self.dispatch_message(
-                        &target_path,
-                        qualifier.as_deref(),
-                        selector,
-                        &eval_args,
-                    );
-                }
-                // Value-receiver messages (e.g. `"123":integer`, `"123" >> :integer`, `"hello" >> :len`)
-                let val = self.eval_expr(target)?;
-                if qualifier.is_none() && args.is_empty() {
-                    if matches!(
-                        selector.as_str(),
-                        "integer" | "float" | "string" | "bool" | "array" | "accessor"
-                    ) {
-                        return val.cast_to(selector).map_err(RuntimeError::new);
-                    }
-                    if selector == "len" {
-                        match val {
-                            Value::Array(items) => return Ok(Value::Int(items.len() as i64)),
-                            Value::String(s) => return Ok(Value::Int(s.chars().count() as i64)),
-                            _ => {}
-                        }
-                    }
-                }
-                Err(RuntimeError::new(format!(
-                    "unknown message ':{selector}' for value {val:?}"
-                )))
-            }
-            ExprKind::PipeRecover {
-                expr,
-                err_var,
-                recover_body,
-            } => {
-                let snap_mem = self.memory.clone();
-                let snap_mut = self.mutated_paths.clone();
-                let snap_del = self.deleted_paths.clone();
-                let snap_out = self.stdout.clone();
-                let snap_err = self.stderr.clone();
+            prev_target_alias: std::mem::replace(&mut self.target_alias, target_alias),
+            prev_module_scope: std::mem::replace(&mut self.module_scope, module_scope),
+            prev_last_expr_value: self.last_expr_value.take(),
+            prev_eof_hit: self.eof_hit,
+            prev_span: self.current_span,
+        });
 
-                match self.eval_expr(expr) {
-                    Ok(val) => Ok(val),
-                    Err(err) => {
-                        // Transactional rollback to pre-pipeline state
-                        self.memory = snap_mem;
-                        self.mutated_paths = snap_mut;
-                        self.deleted_paths = snap_del;
-                        self.stdout = snap_out;
-                        self.stderr = snap_err;
+        self.in_func = true;
+        self.in_nested_block = false;
+        self.eof_hit = false;
+        self.call_depth += 1;
 
-                        let prev_last = self.last_expr_value.take();
-                        let cf = self.run_recover_body(
-                            err_var.as_deref(),
-                            &err,
-                            1,
-                            recover_body,
-                        )?;
-                        let result = if let ControlFlow::Return(v) = cf {
-                            v
-                        } else {
-                            self.last_expr_value.take().unwrap_or(Value::Void)
-                        };
-                        self.last_expr_value = prev_last;
-                        Ok(result)
-                    }
-                }
+        // Verify structural contracts on boundary parameters (ADR-012 / ADR-016)
+        for (local_key, contract_path) in &contract_checks {
+            if let Err(err) = verify_contract_against(
+                self.funcs,
+                &self.memory,
+                &self.const_paths,
+                local_key,
+                contract_path,
+                true,
+            ) {
+                self.pop_call_frame(*saved);
+                return Err(err);
             }
         }
+
+        let (func_name, ret_type, body_list) = match spec.func {
+            FuncRef::Borrowed(f) => (
+                f.name.clone(),
+                f.return_type.clone(),
+                StmtList::Borrowed(&f.body),
+            ),
+            FuncRef::Owned(f) => {
+                let FuncDecl {
+                    name,
+                    return_type,
+                    body,
+                    ..
+                } = *f;
+                (name, return_type, StmtList::Owned(std::rc::Rc::new(body)))
+            }
+        };
+
+        frames.push(Frame::CallReturn {
+            func_name,
+            return_type: ret_type,
+            saved,
+        });
+        frames.push(Frame::ExecStmts {
+            stmts: body_list,
+            idx: 0,
+            skip_define: false,
+        });
+        Ok(())
     }
 
-    fn eval_pipe_args(
-        &mut self,
-        args: &[Expr],
-        piped: Value,
-    ) -> Result<Vec<Value>, RuntimeError> {
-        let mut eval_args = Vec::with_capacity(args.len() + 1);
-        eval_args.push(piped);
-        for a in args {
-            eval_args.push(self.eval_expr(a)?);
+    fn pop_call_frame(&mut self, saved: SavedCallState) {
+        // Carry the callee's updates to the caller's shared include namespace back (ADR-015 5.6-4)
+        let shared_back = saved.shared_include_ns.as_deref().map(|ns| {
+            (
+                take_ns_entries(&self.memory, ns),
+                take_ns_set(&self.const_paths, ns),
+                take_ns_set(&self.frozen_paths, ns),
+                take_ns_set(&self.mutated_paths, ns),
+                take_ns_set(&self.deleted_paths, ns),
+            )
+        });
+        let _ = drain_arg_map(&mut self.memory);
+        let _ = drain_arg_set(&mut self.const_paths);
+        let _ = drain_arg_set(&mut self.frozen_paths);
+        let _ = drain_arg_set(&mut self.mutated_paths);
+        let _ = drain_arg_set(&mut self.deleted_paths);
+        if let Some((mem, consts, frozens, mutated, deleted)) = shared_back {
+            self.memory.extend(mem);
+            self.const_paths.extend(consts);
+            self.frozen_paths.extend(frozens);
+            self.mutated_paths.extend(mutated);
+            self.deleted_paths.extend(deleted);
         }
-        Ok(eval_args)
+
+        if self.has_arg_local_funcs {
+            self.local_module_funcs
+                .retain(|k, _| !k.0.starts_with(ARG_RANGE_START));
+            self.local_module_func_origins
+                .retain(|k, _| !k.0.starts_with(ARG_RANGE_START));
+            self.local_loaded_includes
+                .retain(|k, _| !k.starts_with(ARG_RANGE_START));
+            self.has_arg_local_funcs = false;
+        }
+        for (k, f) in saved.prev_arg_local_funcs {
+            self.local_module_funcs.insert(k, f);
+        }
+        for (k, o) in saved.prev_arg_local_func_origins {
+            self.local_module_func_origins.insert(k, o);
+        }
+        for (k, v) in saved.prev_arg_local_includes {
+            self.local_loaded_includes.insert(k, v);
+        }
+        self.has_arg_local_funcs = saved.prev_has_arg_local_funcs;
+
+        for (k, v) in saved.prev_args {
+            self.memory.insert(k, v);
+        }
+        for k in saved.prev_arg_consts {
+            self.const_paths.insert(k);
+        }
+        for k in saved.prev_arg_frozens {
+            self.frozen_paths.insert(k);
+        }
+        for k in saved.prev_arg_mutated {
+            self.mutated_paths.insert(k);
+        }
+        for k in saved.prev_arg_deleted {
+            self.deleted_paths.insert(k);
+        }
+
+        self.name_map = saved.prev_name_map;
+        if let Some(prev_ext) = saved.prev_external_name_map {
+            self.external_name_map = prev_ext;
+        }
+        self.ext_map_valid = saved.prev_ext_map_valid;
+        self.type_constraints = saved.prev_type_constraints;
+        self.in_func = saved.prev_in_func;
+        self.in_nested_block = saved.prev_in_nested_block;
+        self.origin_boundary = saved.prev_origin_boundary;
+        self.target_alias = saved.prev_target_alias;
+        self.module_scope = saved.prev_module_scope;
+        self.last_expr_value = saved.prev_last_expr_value;
+        self.eof_hit = saved.prev_eof_hit;
+        self.current_span = saved.prev_span;
+        self.call_depth = self.call_depth.saturating_sub(1);
     }
 
-    fn run_recover_body(
+    fn bind_recover_scope<'a>(
         &mut self,
+        frames: &mut Vec<Frame<'a, 'f>>,
         err_var: Option<&str>,
         err: &RuntimeError,
         attempts: i64,
-        recover_body: &[Stmt],
-    ) -> Result<ControlFlow, RuntimeError> {
+        recover_body: StmtList<'a>,
+    ) {
         let prev_binding = if let Some(ev) = err_var {
             let base = format!("__arg.{ev}");
             // Clear any stale diagnostic fields from an earlier recover with the same variable name
@@ -1580,6 +2122,14 @@ impl<'f> ExecContext<'f> {
                 .insert(format!("{base}.boundary"), Value::String(err.boundary.clone()));
             self.memory
                 .insert(format!("{base}.hint"), Value::String(err.hint.clone()));
+            let (line, col) = err
+                .span
+                .map(|s| (s.line as i64, s.column as i64))
+                .unwrap_or((0, 0));
+            self.memory
+                .insert(format!("{base}.span.line"), Value::Int(line));
+            self.memory
+                .insert(format!("{base}.span.col"), Value::Int(col));
             // ADR-010: err is an immutable read-only boundary (cannot be modified or unfrozen)
             let was_const = self.const_paths.contains(&base);
             self.const_paths.insert(base.clone());
@@ -1592,22 +2142,18 @@ impl<'f> ExecContext<'f> {
         } else {
             None
         };
+        frames.push(Frame::RecoverScope { prev_binding });
+        frames.push(Frame::ExecStmts {
+            stmts: recover_body,
+            idx: 0,
+            skip_define: false,
+        });
+    }
 
-        let mut res = Ok(ControlFlow::Normal);
-        for s in recover_body {
-            match self.exec_stmt(s) {
-                Ok(ControlFlow::Normal) => {}
-                Ok(cf) => {
-                    res = Ok(cf);
-                    break;
-                }
-                Err(e) => {
-                    res = Err(e);
-                    break;
-                }
-            }
-        }
-
+    fn restore_recover_binding(
+        &mut self,
+        prev_binding: Option<(String, String, bool, Option<String>)>,
+    ) {
         if let Some((ev, base, was_const, prev)) = prev_binding {
             if !was_const {
                 self.const_paths.remove(&base);
@@ -1618,7 +2164,2020 @@ impl<'f> ExecContext<'f> {
                 self.name_map.remove(&ev);
             }
         }
-        res
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_exec_stmt<'a, 'b>(
+        &mut self,
+        stmt: &'b Stmt,
+        frames: &mut Vec<Frame<'a, 'f>>,
+        mk_expr: impl Fn(&'b Expr) -> ExprRef<'a>,
+        mk_stmts: impl Fn(&'b [Stmt]) -> StmtList<'a>,
+        mk_decl: impl Fn(&'b VarDecl) -> VarDeclRef<'a>,
+        mk_elifs: impl Fn(&'b [(Expr, Vec<Stmt>)]) -> ElseIfList<'a>,
+        mk_cases: impl Fn(&'b [muton_lang::ast::SwitchCase]) -> SwitchCaseList<'a>,
+    ) -> Result<Option<ControlFlow>, RuntimeError>
+    where
+        'f: 'a,
+    {
+        self.current_span = Some(stmt_span(stmt));
+        let mut pending_cf: Option<ControlFlow> = None;
+        match stmt {
+                        Stmt::VarDecl(decl) | Stmt::Define(decl) => {
+                            let decl_ref = mk_decl(decl);
+                            frames.push(Frame::VarDeclNext {
+                                decl: decl_ref,
+                                idx: 0,
+                            });
+                        }
+                        Stmt::Expr { expr, .. } => {
+                            let is_side_effect_only = matches!(expr.kind, ExprKind::Assign { .. })
+                                || matches!(
+                                    &expr.kind,
+                                    ExprKind::Binary {
+                                        op: BinaryOp::StreamOut,
+                                        left,
+                                        ..
+                                    } if is_stream_chain(left, "stdout") || is_stream_chain(left, "stderr")
+                                )
+                                || matches!(
+                                    &expr.kind,
+                                    ExprKind::Binary {
+                                        op: BinaryOp::Pipe,
+                                        right,
+                                        ..
+                                    } if matches!(&right.kind, ExprKind::Ident(n) if n == "stdout" || n == "stderr")
+                                );
+                            frames.push(Frame::ExprStmtFinish {
+                                is_side_effect_only,
+                            });
+                            frames.push(Frame::EvalExpr(mk_expr(expr)));
+                        }
+                        Stmt::Block { stmts, .. } => {
+                            frames.push(Frame::ExecStmts {
+                                stmts: mk_stmts(stmts),
+                                idx: 0,
+                                skip_define: false,
+                            });
+                        }
+                        Stmt::If {
+                            condition,
+                            then_body,
+                            else_ifs,
+                            else_body,
+                            ..
+                        } => {
+                            let elifs = mk_elifs(else_ifs);
+                            let eb = else_body
+                                .as_ref()
+                                .map(|b| mk_stmts(b));
+                            frames.push(Frame::IfBranch {
+                                cond_label: "if condition",
+                                then_body: mk_stmts(then_body),
+                                else_ifs: elifs,
+                                else_body: eb,
+                                elif_idx: 0,
+                            });
+                            frames.push(Frame::EvalExpr(mk_expr(condition)));
+                        }
+                        Stmt::Switch {
+                            expr,
+                            cases,
+                            default,
+                            ..
+                        } => {
+                            let cl = mk_cases(cases);
+                            let def = default
+                                .as_ref()
+                                .map(|d| mk_stmts(d));
+                            frames.push(Frame::SwitchMatch {
+                                cases: cl,
+                                default: def,
+                            });
+                            frames.push(Frame::EvalExpr(mk_expr(expr)));
+                        }
+                        Stmt::Break(_) => {
+                            pending_cf = Some(ControlFlow::Break);
+                        }
+                        Stmt::Continue(_) => {
+                            pending_cf = Some(ControlFlow::Continue);
+                        }
+                        Stmt::Return { value, .. } => match value {
+                            Some(e) => {
+                                frames.push(Frame::ReturnFinish);
+                                frames.push(Frame::EvalExpr(mk_expr(e)));
+                            }
+                            None => {
+                                pending_cf = Some(ControlFlow::Return(Value::Void));
+                            }
+                        },
+                        Stmt::Bail { args, .. } => match args.len() {
+                            0 => return Err(RuntimeError::bailed(-1, "")),
+                            1 => {
+                                frames.push(Frame::BailEval {
+                                    second_arg: None,
+                                    first_val: None,
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(&args[0])));
+                            }
+                            2 => {
+                                frames.push(Frame::BailEval {
+                                    second_arg: Some(mk_expr(&args[1])),
+                                    first_val: None,
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(&args[0])));
+                            }
+                            n => {
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!("bail takes at most 2 arguments, got {n}"),
+                                ));
+                            }
+                        },
+                        Stmt::Empty(_) => {}
+                        Stmt::Condition { expr, .. } => {
+                            frames.push(Frame::ConditionCheck);
+                            frames.push(Frame::EvalExpr(mk_expr(expr)));
+                        }
+                        Stmt::Loop { body, .. } => {
+                            let body_list = mk_stmts(body);
+                            let mut defines = Vec::new();
+                            for s in body {
+                                if matches!(s, Stmt::Define(_)) {
+                                    defines.push(s.clone());
+                                }
+                            }
+                            frames.push(Frame::LoopStep {
+                                body: body_list,
+                                iters: 0,
+                                kind: LoopKind::Loop,
+                                phase: LoopPhase::Body,
+                            });
+                            if !defines.is_empty() {
+                                frames.push(Frame::ExecStmts {
+                                    stmts: StmtList::Owned(std::rc::Rc::new(defines)),
+                                    idx: 0,
+                                    skip_define: false,
+                                });
+                            }
+                        }
+                        Stmt::While {
+                            condition, body, ..
+                        } => {
+                            frames.push(Frame::LoopStep {
+                                body: mk_stmts(body),
+                                iters: 0,
+                                kind: LoopKind::While {
+                                    cond: mk_expr(condition),
+                                },
+                                phase: LoopPhase::Cond,
+                            });
+                        }
+                        Stmt::DoWhile {
+                            body, condition, ..
+                        } => {
+                            frames.push(Frame::LoopStep {
+                                body: mk_stmts(body),
+                                iters: 0,
+                                kind: LoopKind::DoWhile {
+                                    cond: mk_expr(condition),
+                                },
+                                phase: LoopPhase::Body,
+                            });
+                        }
+                        Stmt::For {
+                            init,
+                            condition,
+                            post,
+                            body,
+                            ..
+                        } => {
+                            frames.push(Frame::LoopStep {
+                                body: mk_stmts(body),
+                                iters: 0,
+                                kind: LoopKind::For {
+                                    cond: condition
+                                        .as_ref()
+                                        .map(|c| mk_expr(c)),
+                                    post: post.as_ref().map(|p| mk_expr(p)),
+                                },
+                                phase: LoopPhase::Cond,
+                            });
+                            match init {
+                                muton_lang::ast::ForInit::VarDecl(vd) => {
+                                    frames.push(Frame::ExecStmt(StmtRef::Owned(Stmt::VarDecl(
+                                        vd.clone(),
+                                    ))));
+                                }
+                                muton_lang::ast::ForInit::Expr(e) => {
+                                    frames.push(Frame::DiscardValue);
+                                    frames.push(Frame::EvalExpr(mk_expr(e)));
+                                }
+                                muton_lang::ast::ForInit::Empty => {}
+                            }
+                        }
+                        Stmt::Use { .. } => {}
+                        Stmt::Include {
+                            kind, name, path, ..
+                        } => {
+                            self.exec_include(*kind, name, path)?;
+                        }
+                        Stmt::ForEach {
+                            ident,
+                            iterable,
+                            body,
+                            ..
+                        } => {
+                            frames.push(Frame::ForEachIter {
+                                ident: ident.clone(),
+                                body: mk_stmts(body),
+                            });
+                            frames.push(Frame::EvalExpr(mk_expr(iterable)));
+                        }
+                        Stmt::TryRecover {
+                            retries,
+                            body,
+                            err_var,
+                            recover_body,
+                            ..
+                        } => {
+                            let body_list = mk_stmts(body);
+                            let rbody = recover_body
+                                .as_ref()
+                                .map(|b| mk_stmts(b));
+                            if let Some(expr) = retries {
+                                frames.push(Frame::TryStart {
+                                    body: body_list,
+                                    err_var: err_var.clone(),
+                                    recover_body: rbody,
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(expr)));
+                            } else {
+                                let snapshot = self.take_snapshot();
+                                frames.push(Frame::TryAttempt {
+                                    body: body_list.clone(),
+                                    err_var: err_var.clone(),
+                                    recover_body: rbody,
+                                    attempt: 1,
+                                    max_attempts: 1,
+                                    snapshot,
+                                });
+                                frames.push(Frame::ExecStmts {
+                                    stmts: body_list,
+                                    idx: 0,
+                                    skip_define: false,
+                                });
+                            }
+                        }
+                    }
+
+        Ok(pending_cf)
+    }
+
+    fn step_eval_expr<'a, 'b>(
+        &mut self,
+        expr: &'b Expr,
+        frames: &mut Vec<Frame<'a, 'f>>,
+        val_stack: &mut Vec<Value>,
+        mk_expr: impl Fn(&'b Expr) -> ExprRef<'a>,
+        mk_exprs: impl Fn(&'b [Expr]) -> ExprList<'a>,
+        mk_stmts: impl Fn(&'b [Stmt]) -> StmtList<'a>,
+    ) -> Result<(), RuntimeError>
+    where
+        'f: 'a,
+    {
+        self.current_span = Some(expr.span);
+        match &expr.kind {
+                        ExprKind::Literal(lit) => {
+                            val_stack.push(literal_to_value(lit));
+                        }
+                        ExprKind::Ident(name) => {
+                            if name == "endl" {
+                                val_stack.push(Value::String("\n".to_string()));
+                            } else if name == "stdout" {
+                                val_stack.push(Value::String("<stdout>".to_string()));
+                            } else if name == "stderr" {
+                                val_stack.push(Value::String("<stderr>".to_string()));
+                            } else if name == "stdin" {
+                                match self.stdio.read_line()? {
+                                    Some(line) => val_stack.push(Value::String(line)),
+                                    None => {
+                                        self.eof_hit = true;
+                                        val_stack.push(Value::Void);
+                                    }
+                                }
+                            } else {
+                                let path = self.resolve_path(expr)?;
+                                let val = self
+                                    .memory
+                                    .get(&path)
+                                    .cloned()
+                                    .ok_or_else(|| self.undefined_var_error(name, &path))?;
+                                val_stack.push(val);
+                            }
+                        }
+                        ExprKind::Member { .. } => {
+                            let path = self.resolve_path(expr)?;
+                            if path == "mutonse.id" {
+                                val_stack.push(Value::String(self.engine_id.clone()));
+                            } else if path == "muton.str.EOF" {
+                                val_stack.push(Value::String(String::new()));
+                            } else if path == "muton.json.NULL" {
+                                val_stack.push(Value::String(
+                                    crate::native::JSON_NULL_SENTINEL.to_string(),
+                                ));
+                            } else {
+                                let val = self.memory.get(&path).cloned().ok_or_else(|| {
+                                    RuntimeError::with_code(
+                                        "name.undefined",
+                                        format!("undefined object '{path}'"),
+                                    )
+                                })?;
+                                val_stack.push(val);
+                            }
+                        }
+                        ExprKind::Array(elems) => {
+                            if elems.is_empty() {
+                                val_stack.push(Value::Array(Vec::new()));
+                            } else {
+                                let first = mk_expr(&elems[0]);
+                                frames.push(Frame::ArrayElem {
+                                    elems: mk_exprs(elems),
+                                    idx: 1,
+                                    values: Vec::with_capacity(elems.len()),
+                                });
+                                frames.push(Frame::EvalExpr(first));
+                            }
+                        }
+                        ExprKind::Assign { op, target, value } => {
+                            if let ExprKind::Index {
+                                target: obj_expr,
+                                index: key_expr,
+                            } = &target.kind
+                            {
+                                let base = self.resolve_object_base(obj_expr)?;
+                                if base == "muton.env" {
+                                    return Err(RuntimeError::with_code(
+                                        "access.readonly",
+                                        "muton.env is a read-only OS environment boundary",
+                                    ));
+                                }
+                                frames.push(Frame::AssignKey {
+                                    op: *op,
+                                    base,
+                                    value: mk_expr(value),
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(key_expr)));
+                            } else {
+                                let path = self.resolve_path(target)?;
+                                self.check_writable(&path)?;
+                                frames.push(Frame::AssignRhs { op: *op, path });
+                                frames.push(Frame::EvalExpr(mk_expr(value)));
+                            }
+                        }
+                        ExprKind::Binary { op, left, right } => {
+                            if *op == BinaryOp::StreamOut {
+                                if is_stream_chain(left, "stdout") {
+                                    frames.push(Frame::StreamOutLeft {
+                                        kind: StreamKind::Stdout,
+                                        right: mk_expr(right),
+                                    });
+                                    frames.push(Frame::EvalExpr(mk_expr(left)));
+                                } else if is_stream_chain(left, "stderr") {
+                                    frames.push(Frame::StreamOutLeft {
+                                        kind: StreamKind::Stderr,
+                                        right: mk_expr(right),
+                                    });
+                                    frames.push(Frame::EvalExpr(mk_expr(left)));
+                                } else if let Some(target_path) =
+                                    self.resolve_streamable_chain_target(left)
+                                {
+                                    let kind = StreamKind::Streamable(target_path);
+                                    if matches!(
+                                        left.kind,
+                                        ExprKind::Binary {
+                                            op: BinaryOp::StreamOut,
+                                            ..
+                                        }
+                                    ) {
+                                        frames.push(Frame::StreamOutLeft {
+                                            kind,
+                                            right: mk_expr(right),
+                                        });
+                                        frames
+                                            .push(Frame::EvalExpr(mk_expr(left)));
+                                    } else {
+                                        frames.push(Frame::StreamOutRight { kind });
+                                        frames
+                                            .push(Frame::EvalExpr(mk_expr(right)));
+                                    }
+                                } else {
+                                    return Err(RuntimeError::with_code(
+                                        "type.mismatch",
+                                        "operator '<<' requires a stream target (stdout, stderr, or Streamable object); use '<<<' for integer bit shift",
+                                    ));
+                                }
+                            } else if *op == BinaryOp::Pipe {
+                                match &right.kind {
+                                    ExprKind::Ident(name) if name == "stdout" => {
+                                        frames.push(Frame::PipeStdout { is_stderr: false });
+                                        frames
+                                            .push(Frame::EvalExpr(mk_expr(left)));
+                                    }
+                                    ExprKind::Ident(name) if name == "stderr" => {
+                                        frames.push(Frame::PipeStdout { is_stderr: true });
+                                        frames
+                                            .push(Frame::EvalExpr(mk_expr(left)));
+                                    }
+                                    ExprKind::Message {
+                                        target,
+                                        qualifier,
+                                        selector,
+                                        args,
+                                    } => {
+                                        let target_ref = mk_expr(target);
+                                        let qual = qualifier.clone();
+                                        let sel = selector.clone();
+                                        let arg_list = mk_exprs(args);
+                                        frames.push(Frame::PipeMsg {
+                                            target: target_ref,
+                                            qualifier: qual,
+                                            selector: sel,
+                                            args: arg_list,
+                                        });
+                                        frames
+                                            .push(Frame::EvalExpr(mk_expr(left)));
+                                    }
+                                    ExprKind::Call { callee, args } => {
+                                        let mut matched = None;
+                                        if let ExprKind::Ident(func_name) = &callee.kind {
+                                            if let Some(func) = self
+                                                .funcs
+                                                .resolve_global_ref(func_name, "_")
+                                                .map_err(|e| {
+                                                    RuntimeError::with_code("message.ambiguous", e)
+                                                })?
+                                            {
+                                                let origin = self
+                                                    .funcs
+                                                    .script_func_origins
+                                                    .get(&func.name)
+                                                    .cloned();
+                                                matched = Some((func, origin));
+                                            }
+                                        }
+                                        if let Some((func, origin)) = matched {
+                                            frames.push(Frame::PipeCall {
+                                                func,
+                                                origin,
+                                                args: mk_exprs(args),
+                                            });
+                                            frames.push(Frame::EvalExpr(mk_expr(left)));
+                                        } else {
+                                            return Err(RuntimeError::with_code(
+                                                "type.mismatch",
+                                                "invalid right-hand side for pipeline operator '>>'; use '>>>' for integer bit shift",
+                                            ));
+                                        }
+                                    }
+                                    ExprKind::Ident(func_name)
+                                        if self.funcs.has_any_global(func_name) =>
+                                    {
+                                        frames.push(Frame::PipeFuncSingle {
+                                            func_name: func_name.clone(),
+                                        });
+                                        frames
+                                            .push(Frame::EvalExpr(mk_expr(left)));
+                                    }
+                                    ExprKind::Ident(_) | ExprKind::Member { .. } => {
+                                        if let Some(target_path) =
+                                            self.resolve_streamable_target(right)
+                                        {
+                                            frames.push(Frame::PipeStreamable { target_path });
+                                            frames.push(Frame::EvalExpr(mk_expr(left)));
+                                        } else {
+                                            return Err(RuntimeError::with_code(
+                                                "type.mismatch",
+                                                "invalid right-hand side for pipeline operator '>>'; use '>>>' for integer bit shift",
+                                            ));
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::with_code(
+                                            "type.mismatch",
+                                            "invalid right-hand side for pipeline operator '>>'; use '>>>' for integer bit shift",
+                                        ));
+                                    }
+                                }
+                            } else if *op == BinaryOp::And {
+                                frames.push(Frame::BinaryAndRight {
+                                    right: mk_expr(right),
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(left)));
+                            } else if *op == BinaryOp::Or {
+                                frames.push(Frame::BinaryOrRight {
+                                    right: mk_expr(right),
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(left)));
+                            } else {
+                                frames.push(Frame::BinaryRight {
+                                    op: *op,
+                                    right: mk_expr(right),
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(left)));
+                            }
+                        }
+                        ExprKind::Unary { op, expr: inner } => {
+                            if *op == UnaryOp::Plus {
+                                frames.push(Frame::EvalExpr(mk_expr(inner)));
+                            } else {
+                                frames.push(Frame::UnaryFinish { op: *op });
+                                frames.push(Frame::EvalExpr(mk_expr(inner)));
+                            }
+                        }
+                        ExprKind::Index { target, index } => {
+                            frames.push(Frame::IndexAfterKey {
+                                target: mk_expr(target),
+                            });
+                            frames.push(Frame::EvalExpr(mk_expr(index)));
+                        }
+                        ExprKind::Call { callee, args } => {
+                            let mut matched = None;
+                            if let ExprKind::Ident(func_name) = &callee.kind {
+                                if let Some(func) = self
+                                    .funcs
+                                    .resolve_global_ref(func_name, "_")
+                                    .map_err(|e| RuntimeError::with_code("message.ambiguous", e))?
+                                {
+                                    let origin = self
+                                        .funcs
+                                        .script_func_origins
+                                        .get(&func.name)
+                                        .cloned();
+                                    matched = Some((func, origin));
+                                }
+                            }
+                            if let Some((func, origin)) = matched {
+                                if args.is_empty() {
+                                    self.push_call_frame(
+                                        frames,
+                                        CallSpec {
+                                            func: FuncRef::Borrowed(func),
+                                            target_binding: None,
+                                            origin_boundary: origin,
+                                            args: Vec::new(),
+                                            arg_boundaries: Vec::new(),
+                                        },
+                                    )?;
+                                } else {
+                                    let first = mk_expr(&args[0]);
+                                    frames.push(Frame::CallArgs {
+                                        func,
+                                        origin,
+                                        args: mk_exprs(args),
+                                        idx: 1,
+                                        values: Vec::with_capacity(args.len()),
+                                        boundaries: Vec::with_capacity(args.len()),
+                                    });
+                                    if let Some(snap) = self.try_capture_boundary(first.as_expr()) {
+                                        val_stack.push(Value::Void);
+                                        if let Some(Frame::CallArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(Some(snap));
+                                        }
+                                    } else {
+                                        if let Some(Frame::CallArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(None);
+                                        }
+                                        frames.push(Frame::EvalExpr(first));
+                                    }
+                                }
+                            } else {
+                                return Err(RuntimeError::with_code(
+                                    "name.undefined",
+                                    format!("undefined function '{}'", format_callee_name(callee)),
+                                ));
+                            }
+                        }
+                        ExprKind::Message {
+                            target,
+                            qualifier,
+                            selector,
+                            args,
+                        } => {
+                            if let Ok(target_path) =
+                                self.resolve_message_target(target, qualifier.as_deref(), selector)
+                            {
+                                if args.is_empty() {
+                                    match self.dispatch_message(
+                                        &target_path,
+                                        qualifier.as_deref(),
+                                        selector,
+                                        &[],
+                                    )? {
+                                        DispatchOutcome::Value(v) => val_stack.push(v),
+                                        DispatchOutcome::Call(spec) => {
+                                            self.push_call_frame(frames, spec)?;
+                                        }
+                                    }
+                                } else {
+                                    let first = mk_expr(&args[0]);
+                                    frames.push(Frame::MsgArgs {
+                                        target_path,
+                                        qualifier: qualifier.clone(),
+                                        selector: selector.clone(),
+                                        args: mk_exprs(args),
+                                        idx: 1,
+                                        values: Vec::with_capacity(args.len()),
+                                        boundaries: Vec::with_capacity(args.len()),
+                                    });
+                                    if let Some(snap) = self.try_capture_boundary(first.as_expr()) {
+                                        val_stack.push(Value::Void);
+                                        if let Some(Frame::MsgArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(Some(snap));
+                                        }
+                                    } else {
+                                        if let Some(Frame::MsgArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(None);
+                                        }
+                                        frames.push(Frame::EvalExpr(first));
+                                    }
+                                }
+                            } else {
+                                frames.push(Frame::MsgValueFallback {
+                                    selector: selector.clone(),
+                                    qualifier_none: qualifier.is_none(),
+                                    args_empty: args.is_empty(),
+                                });
+                                frames.push(Frame::EvalExpr(mk_expr(target)));
+                            }
+                        }
+                        ExprKind::PipeRecover {
+                            expr: inner,
+                            err_var,
+                            recover_body,
+                        } => {
+                            let snapshot = self.take_snapshot();
+                            frames.push(Frame::PipeRecover {
+                                err_var: err_var.clone(),
+                                recover_body: mk_stmts(recover_body),
+                                snapshot,
+                            });
+                            frames.push(Frame::EvalExpr(mk_expr(inner)));
+                        }
+                    }
+
+        Ok(())
+    }
+
+    fn drive<'a>(
+        &mut self,
+        frames: &mut Vec<Frame<'a, 'f>>,
+        val_stack: &mut Vec<Value>,
+    ) -> Result<ControlFlow, RuntimeError>
+    where
+        'f: 'a,
+    {
+        let mut pending_cf: Option<ControlFlow> = None;
+        let mut pending_err: Option<RuntimeError> = None;
+
+        while let Some(frame) = frames.pop() {
+            // Unwind on runtime error until a `TryAttempt` or `PipeRecover` handler catches it
+            if let Some(err) = pending_err.take() {
+                match frame {
+                    Frame::TryAttempt {
+                        body,
+                        err_var,
+                        recover_body,
+                        attempt,
+                        max_attempts,
+                        snapshot,
+                    } => {
+                        self.restore_snapshot(*snapshot);
+                        // ADR-010: Non-retryable errors (including `bail` and stack overflow)
+                        // stop immediately after 1 attempt
+                        if err.retryable && attempt < max_attempts {
+                            let next_snap = self.take_snapshot();
+                            frames.push(Frame::TryAttempt {
+                                body: body.clone(),
+                                err_var,
+                                recover_body,
+                                attempt: attempt + 1,
+                                max_attempts,
+                                snapshot: next_snap,
+                            });
+                            frames.push(Frame::ExecStmts {
+                                stmts: body,
+                                idx: 0,
+                                skip_define: false,
+                            });
+                        } else if let Some(rbody) = recover_body {
+                            self.bind_recover_scope(
+                                frames,
+                                err_var.as_deref(),
+                                &err,
+                                attempt,
+                                rbody,
+                            );
+                        } else {
+                            pending_err = Some(err);
+                        }
+                    }
+                    Frame::PipeRecover {
+                        err_var,
+                        recover_body,
+                        snapshot,
+                    } => {
+                        self.restore_snapshot(*snapshot);
+                        let prev_last = self.last_expr_value.take();
+                        frames.push(Frame::PipeRecoverFinish { prev_last });
+                        self.bind_recover_scope(
+                            frames,
+                            err_var.as_deref(),
+                            &err,
+                            1,
+                            recover_body,
+                        );
+                    }
+                    _ => {
+                        // Discard intermediate frames; enclosing handler restores full snapshot
+                        pending_err = Some(err);
+                    }
+                }
+                continue;
+            }
+
+            // Unwind on `return` / `break` / `continue` / `eof`
+            if let Some(cf) = pending_cf.take() {
+                match (&cf, frame) {
+                    (
+                        ControlFlow::Return(v),
+                        Frame::CallReturn {
+                            func_name,
+                            return_type,
+                            saved,
+                        },
+                    ) => {
+                        let ret_val = v.clone();
+                        self.pop_call_frame(*saved);
+                        if let Some(ret_ty) = &return_type {
+                            let expected = ret_ty.join(".");
+                            if !value_matches_type(&ret_val, &expected) {
+                                pending_err = Some(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!(
+                                        "TypeError: func '{}' return value expects type '{}', got {:?} (ADR-016)",
+                                        func_name, expected, ret_val
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                        val_stack.push(ret_val);
+                    }
+                    (ControlFlow::Break, Frame::SwitchBody) => {
+                        // ADR-014: C-style `break` exits only the innermost `switch`
+                    }
+                    (
+                        ControlFlow::Break | ControlFlow::Eof,
+                        Frame::LoopStep { .. },
+                    ) => {
+                        // Exit innermost loop
+                    }
+                    (
+                        ControlFlow::Continue,
+                        Frame::LoopStep {
+                            body,
+                            iters,
+                            kind,
+                            ..
+                        },
+                    ) => {
+                        let next_phase = match &kind {
+                            LoopKind::Loop => LoopPhase::Body,
+                            LoopKind::While { .. } => LoopPhase::Cond,
+                            // ADR-014: `do-while` continue skips trailing condition -> loop header
+                            LoopKind::DoWhile { .. } => LoopPhase::Body,
+                            LoopKind::For { .. } => LoopPhase::ForPost,
+                        };
+                        frames.push(Frame::LoopStep {
+                            body,
+                            iters,
+                            kind,
+                            phase: next_phase,
+                        });
+                    }
+                    (
+                        ControlFlow::Break | ControlFlow::Eof,
+                        Frame::ForEachStep {
+                            ident, prev_map, ..
+                        },
+                    ) => {
+                        if let Some(prev) = prev_map {
+                            self.name_map.insert(ident, prev);
+                        } else {
+                            self.name_map.remove(&ident);
+                        }
+                    }
+                    (
+                        ControlFlow::Continue,
+                        Frame::ForEachStep {
+                            ident,
+                            elements,
+                            idx,
+                            body,
+                            prev_map,
+                        },
+                    ) => {
+                        frames.push(Frame::ForEachStep {
+                            ident,
+                            elements,
+                            idx,
+                            body,
+                            prev_map,
+                        });
+                    }
+                    (ControlFlow::Return(_), Frame::ForEachStep { ident, prev_map, .. }) => {
+                        if let Some(prev) = prev_map {
+                            self.name_map.insert(ident, prev);
+                        } else {
+                            self.name_map.remove(&ident);
+                        }
+                        pending_cf = Some(cf);
+                    }
+                    (_, Frame::RecoverScope { prev_binding }) => {
+                        self.restore_recover_binding(prev_binding);
+                        pending_cf = Some(cf);
+                    }
+                    (
+                        ControlFlow::Return(v),
+                        Frame::PipeRecoverFinish { prev_last },
+                    ) => {
+                        self.last_expr_value = prev_last;
+                        val_stack.push(v.clone());
+                    }
+                    (_, Frame::PipeRecoverFinish { prev_last }) => {
+                        self.last_expr_value = prev_last;
+                        pending_cf = Some(cf);
+                    }
+                    _ => {
+                        pending_cf = Some(cf);
+                    }
+                }
+                continue;
+            }
+
+            // Normal execution step
+            let step_res: Result<(), RuntimeError> = (|| match frame {
+                Frame::ExecStmts {
+                    stmts,
+                    idx,
+                    skip_define,
+                } => {
+                    let mut cur = idx;
+                    while let Some(s) = stmts.get(cur) {
+                        cur += 1;
+                        if skip_define && matches!(s.as_stmt(), Stmt::Define(_)) {
+                            continue;
+                        }
+                        frames.push(Frame::ExecStmts {
+                            stmts,
+                            idx: cur,
+                            skip_define,
+                        });
+                        frames.push(Frame::ExecStmt(s));
+                        break;
+                    }
+                    Ok(())
+                }
+                Frame::ExecStmt(stmt_ref) => {
+                    match stmt_ref {
+                        StmtRef::Borrowed(stmt) => pending_cf = self.step_exec_stmt(
+                            stmt,
+                            frames,
+                            ExprRef::Borrowed,
+                            StmtList::Borrowed,
+                            |d| VarDeclRef::Borrowed(d),
+                            |el| ElseIfList::Borrowed(el),
+                            |cs| SwitchCaseList::Borrowed(cs),
+                        )?,
+                        StmtRef::Owned(ref stmt) => pending_cf = self.step_exec_stmt(
+                            stmt,
+                            frames,
+                            |e| ExprRef::Owned(e.clone()),
+                            |ss| StmtList::Owned(std::rc::Rc::new(ss.to_vec())),
+                            |d| VarDeclRef::Owned(d.clone()),
+                            |el| ElseIfList::Owned(std::rc::Rc::new(el.to_vec())),
+                            |cs| SwitchCaseList::Owned(std::rc::Rc::new(cs.to_vec())),
+                        )?,
+                    }
+                    Ok(())
+                }
+                Frame::VarDeclNext { decl, idx } => {
+                    let init_ref = match &decl {
+                        VarDeclRef::Borrowed(d) => match &d.bindings.get(idx) {
+                            Some(b) => match &b.init {
+                                Some(e) => Ok(Some(ExprRef::Borrowed(e))),
+                                None => Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!("variable '{}' must be initialized (ADR-011)", b.name),
+                                )),
+                            },
+                            None => Ok(None),
+                        },
+                        VarDeclRef::Owned(d) => match &d.bindings.get(idx) {
+                            Some(b) => match &b.init {
+                                Some(e) => Ok(Some(ExprRef::Owned(e.clone()))),
+                                None => Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!("variable '{}' must be initialized (ADR-011)", b.name),
+                                )),
+                            },
+                            None => Ok(None),
+                        },
+                    }?;
+                    if let Some(expr_ref) = init_ref {
+                        frames.push(Frame::VarDeclStore { decl, idx });
+                        frames.push(Frame::EvalExpr(expr_ref));
+                    }
+                    Ok(())
+                }
+                Frame::VarDeclStore { decl, idx } => {
+                    let val = val_stack.pop().unwrap_or(Value::Void);
+                    let (b_name, b_hint, is_const, is_strict) = {
+                        let d = decl.as_decl();
+                        let b = &d.bindings[idx];
+                        (b.name.clone(), b.type_hint.clone(), d.is_const, d.is_strict)
+                    };
+                    if matches!(val, Value::Void) {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!(
+                                "cannot initialize variable '{}' with void result of a function with no return value (ADR-011)",
+                                b_name
+                            ),
+                        ));
+                    }
+                    let path = if self.in_func {
+                        let local = format!("__arg.{b_name}");
+                        self.name_map.insert(b_name.clone(), local.clone());
+                        local
+                    } else {
+                        match self.name_map.get(&b_name) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let local = format!("__arg.{b_name}");
+                                self.name_map.insert(b_name.clone(), local.clone());
+                                local
+                            }
+                        }
+                    };
+                    if let Some(hint) = &b_hint {
+                        let expected = hint.join(".");
+                        if !value_matches_type(&val, &expected) {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "TypeError: variable '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                    b_name, expected, val, expected
+                                ),
+                            ));
+                        }
+                        self.type_constraints.insert(path.clone(), expected);
+                    }
+                    if !path.starts_with(ARG_RANGE_START) && !self.memory.contains_key(&path) {
+                        self.ext_map_valid = false;
+                    }
+                    self.memory.insert(path.clone(), val);
+                    if is_const {
+                        self.const_paths.insert(path.clone());
+                    }
+                    if is_strict && !path.starts_with(ARG_RANGE_START) {
+                        self.strict_paths.insert(path);
+                    }
+                    frames.push(Frame::VarDeclNext {
+                        decl,
+                        idx: idx + 1,
+                    });
+                    Ok(())
+                }
+                Frame::ExprStmtFinish {
+                    is_side_effect_only,
+                } => {
+                    let val = val_stack.pop().unwrap_or(Value::Void);
+                    if self.eof_hit {
+                        self.eof_hit = false;
+                        pending_cf = Some(ControlFlow::Eof);
+                    } else if !is_side_effect_only {
+                        self.last_expr_value = Some(val);
+                    }
+                    Ok(())
+                }
+                Frame::DiscardValue => {
+                    let _ = val_stack.pop();
+                    Ok(())
+                }
+                Frame::ReplaceTopValue(val) => {
+                    let _ = val_stack.pop();
+                    val_stack.push(val);
+                    Ok(())
+                }
+                Frame::IfBranch {
+                    cond_label,
+                    then_body,
+                    else_ifs,
+                    else_body,
+                    elif_idx,
+                } => {
+                    let cond_val = val_stack.pop().unwrap_or(Value::Void);
+                    if expect_bool(&cond_val, cond_label)? {
+                        frames.push(Frame::ExecStmts {
+                            stmts: then_body,
+                            idx: 0,
+                            skip_define: false,
+                        });
+                    } else if let Some((next_cond, next_body)) = else_ifs.get(elif_idx) {
+                        frames.push(Frame::IfBranch {
+                            cond_label: "else if condition",
+                            then_body: next_body,
+                            else_ifs,
+                            else_body,
+                            elif_idx: elif_idx + 1,
+                        });
+                        frames.push(Frame::EvalExpr(next_cond));
+                    } else if let Some(eb) = else_body {
+                        frames.push(Frame::ExecStmts {
+                            stmts: eb,
+                            idx: 0,
+                            skip_define: false,
+                        });
+                    }
+                    Ok(())
+                }
+                Frame::SwitchMatch { cases, default } => {
+                    let target = val_stack.pop().unwrap_or(Value::Void);
+                    let mut seen_labels: Vec<Value> = Vec::new();
+                    let mut matched_case_idx: Option<usize> = None;
+
+                    // ADR-013: Validate all case labels upfront (const-only, strict type match, no duplicates)
+                    for (idx, case) in cases.as_slice().iter().enumerate() {
+                        for label in &case.labels {
+                            let case_val = match label {
+                                muton_lang::ast::CaseLabel::Literal(lit) => literal_to_value(lit),
+                                muton_lang::ast::CaseLabel::ConstPath(parts) => {
+                                    let raw = parts.join(".");
+                                    let path = if parts.len() == 1 {
+                                        self.name_map
+                                            .get(&parts[0])
+                                            .cloned()
+                                            .unwrap_or_else(|| raw.clone())
+                                    } else if let Some(first_mapped) = self.name_map.get(&parts[0]) {
+                                        let rest = parts[1..].join(".");
+                                        format!("{first_mapped}.{rest}")
+                                    } else {
+                                        raw.clone()
+                                    };
+                                    if !crate::object_graph::path_or_ancestor_in(
+                                        &self.const_paths,
+                                        &path,
+                                    ) {
+                                        return Err(RuntimeError::with_code(
+                                            "type.mismatch",
+                                            format!(
+                                                "switch case label '{raw}' must be a const value (ADR-013)"
+                                            ),
+                                        ));
+                                    }
+                                    self.memory.get(&path).cloned().ok_or_else(|| {
+                                        RuntimeError::with_code(
+                                            "name.undefined",
+                                            format!(
+                                                "undefined const switch case label '{raw}' ({path})"
+                                            ),
+                                        )
+                                    })?
+                                }
+                            };
+                            if std::mem::discriminant(&target) != std::mem::discriminant(&case_val)
+                            {
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!(
+                                        "switch case label type mismatch: target is {:?}, case label is {:?} (implicit conversion is forbidden, ADR-013)",
+                                        target, case_val
+                                    ),
+                                ));
+                            }
+                            if seen_labels.iter().any(|prev| prev == &case_val) {
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!(
+                                        "duplicate switch case label {:?} (ADR-013)",
+                                        case_val
+                                    ),
+                                ));
+                            }
+                            if matched_case_idx.is_none() && target == case_val {
+                                matched_case_idx = Some(idx);
+                            }
+                            seen_labels.push(case_val);
+                        }
+                    }
+
+                    if let Some(idx) = matched_case_idx {
+                        let body = cases.body_at(idx);
+                        frames.push(Frame::SwitchBody);
+                        frames.push(Frame::ExecStmts {
+                            stmts: body,
+                            idx: 0,
+                            skip_define: false,
+                        });
+                    } else if let Some(def) = default {
+                        frames.push(Frame::SwitchBody);
+                        frames.push(Frame::ExecStmts {
+                            stmts: def,
+                            idx: 0,
+                            skip_define: false,
+                        });
+                    }
+                    Ok(())
+                }
+                Frame::SwitchBody => Ok(()),
+                Frame::ReturnFinish => {
+                    let v = val_stack.pop().unwrap_or(Value::Void);
+                    pending_cf = Some(ControlFlow::Return(v));
+                    Ok(())
+                }
+                Frame::BailEval {
+                    second_arg,
+                    first_val,
+                } => {
+                    let v = val_stack.pop().unwrap_or(Value::Void);
+                    match (first_val, second_arg) {
+                        (None, None) => match v {
+                            Value::Int(code) => return Err(RuntimeError::bailed(code, "")),
+                            Value::String(msg) => return Err(RuntimeError::bailed(-1, msg)),
+                            other => {
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!(
+                                        "bail argument must be integer or string, got {:?}",
+                                        other
+                                    ),
+                                ));
+                            }
+                        },
+                        (None, Some(arg2)) => {
+                            frames.push(Frame::BailEval {
+                                second_arg: None,
+                                first_val: Some(v),
+                            });
+                            frames.push(Frame::EvalExpr(arg2));
+                        }
+                        (Some(first), None) => match (first, v) {
+                            (Value::Int(code), Value::String(msg)) => {
+                                return Err(RuntimeError::bailed(code, msg));
+                            }
+                            (a, b) => {
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!(
+                                        "bail with 2 arguments requires (integer, string), got ({:?}, {:?})",
+                                        a, b
+                                    ),
+                                ));
+                            }
+                        },
+                        (Some(_), Some(_)) => unreachable!(),
+                    }
+                    Ok(())
+                }
+                Frame::ConditionCheck => {
+                    let val = val_stack.pop().unwrap_or(Value::Void);
+                    if !expect_bool(&val, "condition statement")? {
+                        pending_cf = Some(ControlFlow::Break);
+                    }
+                    Ok(())
+                }
+                Frame::LoopStep {
+                    body,
+                    mut iters,
+                    kind,
+                    phase,
+                } => {
+                    match phase {
+                        LoopPhase::Cond => match &kind {
+                            LoopKind::While { cond } => {
+                                cooperative_loop_yield(&mut iters);
+                                let c = cond.clone();
+                                frames.push(Frame::LoopStep {
+                                    body,
+                                    iters,
+                                    kind,
+                                    phase: LoopPhase::AfterCond,
+                                });
+                                frames.push(Frame::EvalExpr(c));
+                            }
+                            LoopKind::For { cond, .. } => {
+                                cooperative_loop_yield(&mut iters);
+                                if let Some(c) = cond.clone() {
+                                    frames.push(Frame::LoopStep {
+                                        body,
+                                        iters,
+                                        kind,
+                                        phase: LoopPhase::AfterCond,
+                                    });
+                                    frames.push(Frame::EvalExpr(c));
+                                } else {
+                                    frames.push(Frame::LoopStep {
+                                        body,
+                                        iters,
+                                        kind,
+                                        phase: LoopPhase::Body,
+                                    });
+                                }
+                            }
+                            _ => {
+                                frames.push(Frame::LoopStep {
+                                    body,
+                                    iters,
+                                    kind,
+                                    phase: LoopPhase::Body,
+                                });
+                            }
+                        },
+                        LoopPhase::AfterCond => {
+                            let cond_val = val_stack.pop().unwrap_or(Value::Void);
+                            let label = match &kind {
+                                LoopKind::While { .. } => "while condition",
+                                LoopKind::DoWhile { .. } => "do-while condition",
+                                LoopKind::For { .. } => "for condition",
+                                LoopKind::Loop => "condition",
+                            };
+                            if expect_bool(&cond_val, label)? {
+                                frames.push(Frame::LoopStep {
+                                    body,
+                                    iters,
+                                    kind,
+                                    phase: LoopPhase::Body,
+                                });
+                            }
+                        }
+                        LoopPhase::Body => {
+                            if matches!(kind, LoopKind::Loop | LoopKind::DoWhile { .. }) {
+                                cooperative_loop_yield(&mut iters);
+                            }
+                            let skip_define = matches!(kind, LoopKind::Loop);
+                            let next_phase = match &kind {
+                                LoopKind::Loop => LoopPhase::Body,
+                                LoopKind::While { .. } => LoopPhase::Cond,
+                                LoopKind::DoWhile { .. } => LoopPhase::DoWhileCond,
+                                LoopKind::For { .. } => LoopPhase::ForPost,
+                            };
+                            let run_body = body.clone();
+                            frames.push(Frame::LoopStep {
+                                body,
+                                iters,
+                                kind,
+                                phase: next_phase,
+                            });
+                            frames.push(Frame::ExecStmts {
+                                stmts: run_body,
+                                idx: 0,
+                                skip_define,
+                            });
+                        }
+                        LoopPhase::DoWhileCond => {
+                            if let LoopKind::DoWhile { cond } = &kind {
+                                let c = cond.clone();
+                                frames.push(Frame::LoopStep {
+                                    body,
+                                    iters,
+                                    kind,
+                                    phase: LoopPhase::AfterCond,
+                                });
+                                frames.push(Frame::EvalExpr(c));
+                            }
+                        }
+                        LoopPhase::ForPost => {
+                            if let LoopKind::For { post: Some(p), .. } = &kind {
+                                let p = p.clone();
+                                frames.push(Frame::LoopStep {
+                                    body,
+                                    iters,
+                                    kind,
+                                    phase: LoopPhase::Cond,
+                                });
+                                frames.push(Frame::DiscardValue);
+                                frames.push(Frame::EvalExpr(p));
+                            } else {
+                                frames.push(Frame::LoopStep {
+                                    body,
+                                    iters,
+                                    kind,
+                                    phase: LoopPhase::Cond,
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::ForEachIter { ident, body } => {
+                    let iter_val = val_stack.pop().unwrap_or(Value::Void);
+                    let elements = match iter_val {
+                        Value::Array(elems) => elems,
+                        other => {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!("foreach expects an array, found {other:?}"),
+                            ));
+                        }
+                    };
+                    let item_key = format!("__arg.{ident}");
+                    let prev_map = self.name_map.insert(ident.clone(), item_key);
+                    frames.push(Frame::ForEachStep {
+                        ident,
+                        elements,
+                        idx: 0,
+                        body,
+                        prev_map,
+                    });
+                    Ok(())
+                }
+                Frame::ForEachStep {
+                    ident,
+                    elements,
+                    idx,
+                    body,
+                    prev_map,
+                } => {
+                    if idx < elements.len() {
+                        let elem = elements[idx].clone();
+                        let item_key = format!("__arg.{ident}");
+                        self.memory.insert(item_key, elem);
+                        let run_body = body.clone();
+                        frames.push(Frame::ForEachStep {
+                            ident,
+                            elements,
+                            idx: idx + 1,
+                            body,
+                            prev_map,
+                        });
+                        frames.push(Frame::ExecStmts {
+                            stmts: run_body,
+                            idx: 0,
+                            skip_define: false,
+                        });
+                    } else if let Some(prev) = prev_map {
+                        self.name_map.insert(ident, prev);
+                    } else {
+                        self.name_map.remove(&ident);
+                    }
+                    Ok(())
+                }
+                Frame::TryStart {
+                    body,
+                    err_var,
+                    recover_body,
+                } => {
+                    let max_attempts = match val_stack.pop().unwrap_or(Value::Void) {
+                        Value::Int(n) if n >= 1 => n,
+                        Value::Int(n) => {
+                            return Err(RuntimeError::new(format!(
+                                "retry count must be >= 1, got {n}"
+                            )));
+                        }
+                        other => {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!("retry count must be an integer, got {other:?}"),
+                            ));
+                        }
+                    };
+                    let snapshot = self.take_snapshot();
+                    frames.push(Frame::TryAttempt {
+                        body: body.clone(),
+                        err_var,
+                        recover_body,
+                        attempt: 1,
+                        max_attempts,
+                        snapshot,
+                    });
+                    frames.push(Frame::ExecStmts {
+                        stmts: body,
+                        idx: 0,
+                        skip_define: false,
+                    });
+                    Ok(())
+                }
+                Frame::TryAttempt { .. } => Ok(()),
+                Frame::RecoverScope { prev_binding } => {
+                    self.restore_recover_binding(prev_binding);
+                    Ok(())
+                }
+                Frame::PipeRecover { .. } => Ok(()),
+                Frame::PipeRecoverFinish { prev_last } => {
+                    let result = self.last_expr_value.take().unwrap_or(Value::Void);
+                    self.last_expr_value = prev_last;
+                    val_stack.push(result);
+                    Ok(())
+                }
+                Frame::CallReturn {
+                    func_name,
+                    return_type,
+                    saved,
+                } => {
+                    self.pop_call_frame(*saved);
+                    let result = Value::Void;
+                    if let Some(ret_ty) = &return_type {
+                        let expected = ret_ty.join(".");
+                        if !value_matches_type(&result, &expected) {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "TypeError: func '{}' return value expects type '{}', got {:?} (ADR-016)",
+                                    func_name, expected, result
+                                ),
+                            ));
+                        }
+                    }
+                    val_stack.push(result);
+                    Ok(())
+                }
+                Frame::EvalExpr(expr_ref) => {
+                    match expr_ref {
+                        ExprRef::Borrowed(expr) => self.step_eval_expr(
+                            expr,
+                            frames,
+                            val_stack,
+                            ExprRef::Borrowed,
+                            ExprList::Borrowed,
+                            StmtList::Borrowed,
+                        )?,
+                        ExprRef::Owned(ref expr) => self.step_eval_expr(
+                            expr,
+                            frames,
+                            val_stack,
+                            |e| ExprRef::Owned(e.clone()),
+                            |es| ExprList::Owned(std::rc::Rc::new(es.to_vec())),
+                            |ss| StmtList::Owned(std::rc::Rc::new(ss.to_vec())),
+                        )?,
+                    }
+                    Ok(())
+                }
+                Frame::ArrayElem {
+                    elems,
+                    idx,
+                    mut values,
+                } => {
+                    values.push(val_stack.pop().unwrap_or(Value::Void));
+                    if let Some(next) = elems.get(idx) {
+                        frames.push(Frame::ArrayElem {
+                            elems,
+                            idx: idx + 1,
+                            values,
+                        });
+                        frames.push(Frame::EvalExpr(next));
+                    } else {
+                        val_stack.push(Value::Array(values));
+                    }
+                    Ok(())
+                }
+                Frame::AssignKey { op, base, value } => {
+                    let key = match val_stack.pop().unwrap_or(Value::Void) {
+                        Value::String(s) => s,
+                        other => {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "dynamic object key assignment expects string key, found {other:?}"
+                                ),
+                            ));
+                        }
+                    };
+                    let path = format!("{base}.{key}");
+                    self.check_writable(&path)?;
+                    frames.push(Frame::AssignRhs { op, path });
+                    frames.push(Frame::EvalExpr(value));
+                    Ok(())
+                }
+                Frame::AssignRhs { op, path } => {
+                    let rhs = val_stack.pop().unwrap_or(Value::Void);
+                    if matches!(rhs, Value::Void) {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!(
+                                "cannot assign void result of a function with no return value to '{}' (ADR-011)",
+                                path
+                            ),
+                        ));
+                    }
+                    let new_val = match op {
+                        AssignOp::Assign => rhs,
+                        _ => {
+                            let cur = self.memory.get(&path).cloned().ok_or_else(|| {
+                                RuntimeError::with_code(
+                                    "name.undefined",
+                                    format!("undefined variable '{path}'"),
+                                )
+                            })?;
+                            let bin_op = match op {
+                                AssignOp::AddAssign => BinaryOp::Add,
+                                AssignOp::SubAssign => BinaryOp::Sub,
+                                AssignOp::MulAssign => BinaryOp::Mul,
+                                AssignOp::DivAssign => BinaryOp::Div,
+                                AssignOp::ModAssign => BinaryOp::Mod,
+                                AssignOp::ShlAssign => BinaryOp::Shl,
+                                AssignOp::ShrAssign => BinaryOp::Shr,
+                                AssignOp::Assign => unreachable!(),
+                            };
+                            eval_binary(bin_op, cur, rhs)?
+                        }
+                    };
+                    if let Some(expected) = self.type_constraints.get(&path) {
+                        if !value_matches_type(&new_val, expected) {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                    path, expected, new_val, expected
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(Some(expected)) = self.funcs.contract_protected_fields.get(&path) {
+                        if !value_matches_type(&new_val, expected) {
+                            return Err(RuntimeError::with_code(
+                                "contract.violation",
+                                format!(
+                                    "ContractViolation: '{}' expects contract type '{}', got {:?} (ADR-016)",
+                                    path, expected, new_val
+                                ),
+                            ));
+                        }
+                    }
+                    if !path.starts_with(ARG_RANGE_START) && !self.memory.contains_key(&path) {
+                        self.ext_map_valid = false;
+                    }
+                    self.memory.insert(path.clone(), new_val.clone());
+                    self.deleted_paths.remove(&path);
+                    self.mutated_paths.insert(path.clone());
+                    if self.pending_consts.remove(&path) {
+                        self.const_paths.insert(path);
+                    }
+                    val_stack.push(new_val);
+                    Ok(())
+                }
+                Frame::StreamOutLeft { kind, right } => {
+                    let _ = val_stack.pop();
+                    frames.push(Frame::StreamOutRight { kind });
+                    frames.push(Frame::EvalExpr(right));
+                    Ok(())
+                }
+                Frame::StreamOutRight { kind } => {
+                    let val = val_stack.pop().unwrap_or(Value::Void);
+                    match kind {
+                        StreamKind::Stdout => {
+                            if !self.eof_hit {
+                                let s = val.to_string();
+                                self.stdio.emit_stdout(&s);
+                                self.stdout.push_str(&s);
+                            }
+                            val_stack.push(Value::String("<stdout>".to_string()));
+                        }
+                        StreamKind::Stderr => {
+                            if !self.eof_hit {
+                                let s = val.to_string();
+                                self.stdio.emit_stderr(&s);
+                                self.stderr.push_str(&s);
+                            }
+                            val_stack.push(Value::String("<stderr>".to_string()));
+                        }
+                        StreamKind::Streamable(target_path) => {
+                            let stream_tag = Value::String(format!("<stream:{target_path}>"));
+                            if !self.eof_hit {
+                                match self.dispatch_message(&target_path, None, "write", &[val])? {
+                                    DispatchOutcome::Value(_) => val_stack.push(stream_tag),
+                                    DispatchOutcome::Call(spec) => {
+                                        frames.push(Frame::ReplaceTopValue(stream_tag));
+                                        self.push_call_frame(frames, spec)?;
+                                    }
+                                }
+                            } else {
+                                val_stack.push(stream_tag);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::PipeStdout { is_stderr } => {
+                    let val = val_stack.pop().unwrap_or(Value::Void);
+                    if !self.eof_hit {
+                        let s = val.to_string();
+                        if is_stderr {
+                            self.stdio.emit_stderr(&s);
+                            self.stderr.push_str(&s);
+                        } else {
+                            self.stdio.emit_stdout(&s);
+                            self.stdout.push_str(&s);
+                        }
+                    }
+                    val_stack.push(val);
+                    Ok(())
+                }
+                Frame::PipeMsg {
+                    target,
+                    qualifier,
+                    selector,
+                    args,
+                } => {
+                    let piped = val_stack.pop().unwrap_or(Value::Void);
+                    if self.eof_hit {
+                        val_stack.push(Value::Void);
+                    } else {
+                        let target_path = self.resolve_message_target(
+                            target.as_expr(),
+                            qualifier.as_deref(),
+                            &selector,
+                        )?;
+                        let mut values = Vec::with_capacity(args.len() + 1);
+                        values.push(piped);
+                        if let Some(first) = args.get(0) {
+                            frames.push(Frame::MsgArgs {
+                                target_path,
+                                qualifier,
+                                selector,
+                                args,
+                                idx: 1,
+                                values,
+                                boundaries: vec![None],
+                            });
+                            frames.push(Frame::EvalExpr(first));
+                        } else {
+                            match self.dispatch_message(
+                                &target_path,
+                                qualifier.as_deref(),
+                                &selector,
+                                &values,
+                            )? {
+                                DispatchOutcome::Value(v) => val_stack.push(v),
+                                DispatchOutcome::Call(spec) => {
+                                    self.push_call_frame(frames, spec)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::PipeCall { func, origin, args } => {
+                    let piped = val_stack.pop().unwrap_or(Value::Void);
+                    if self.eof_hit {
+                        val_stack.push(Value::Void);
+                    } else {
+                        let mut values = Vec::with_capacity(args.len() + 1);
+                        values.push(piped);
+                        if let Some(first) = args.get(0) {
+                            frames.push(Frame::CallArgs {
+                                func,
+                                origin,
+                                args,
+                                idx: 1,
+                                values,
+                                boundaries: vec![None],
+                            });
+                            frames.push(Frame::EvalExpr(first));
+                        } else {
+                            self.push_call_frame(
+                                frames,
+                                CallSpec {
+                                    func: FuncRef::Borrowed(func),
+                                    target_binding: None,
+                                    origin_boundary: origin,
+                                    args: values,
+                                    arg_boundaries: Vec::new(),
+                                },
+                            )?;
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::PipeFuncSingle { func_name } => {
+                    let piped = val_stack.pop().unwrap_or(Value::Void);
+                    if self.eof_hit {
+                        val_stack.push(Value::Void);
+                    } else {
+                        let func = self
+                            .funcs
+                            .resolve_global_ref(&func_name, "_")
+                            .map_err(|e| RuntimeError::with_code("message.ambiguous", e))?
+                            .ok_or_else(|| {
+                                RuntimeError::with_code(
+                                    "name.undefined",
+                                    format!("undefined function '{func_name}'"),
+                                )
+                            })?;
+                        let origin = self.funcs.script_func_origins.get(&func.name).cloned();
+                        self.push_call_frame(
+                            frames,
+                            CallSpec {
+                                func: FuncRef::Borrowed(func),
+                                target_binding: None,
+                                origin_boundary: origin,
+                                args: vec![piped],
+                                arg_boundaries: Vec::new(),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                }
+                Frame::PipeStreamable { target_path } => {
+                    let piped = val_stack.pop().unwrap_or(Value::Void);
+                    if self.eof_hit {
+                        val_stack.push(Value::Void);
+                    } else {
+                        match self.dispatch_message(
+                            &target_path,
+                            None,
+                            "write",
+                            std::slice::from_ref(&piped),
+                        )? {
+                            DispatchOutcome::Value(_) => val_stack.push(piped),
+                            DispatchOutcome::Call(spec) => {
+                                frames.push(Frame::ReplaceTopValue(piped));
+                                self.push_call_frame(frames, spec)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::BinaryAndRight { right } => {
+                    let l = val_stack.pop().unwrap_or(Value::Void);
+                    if !expect_bool(&l, "operator '&&'")? {
+                        val_stack.push(Value::Bool(false));
+                    } else {
+                        frames.push(Frame::BinaryAndFinish);
+                        frames.push(Frame::EvalExpr(right));
+                    }
+                    Ok(())
+                }
+                Frame::BinaryAndFinish => {
+                    let r = val_stack.pop().unwrap_or(Value::Void);
+                    val_stack.push(Value::Bool(expect_bool(&r, "operator '&&'")?));
+                    Ok(())
+                }
+                Frame::BinaryOrRight { right } => {
+                    let l = val_stack.pop().unwrap_or(Value::Void);
+                    if expect_bool(&l, "operator '||'")? {
+                        val_stack.push(Value::Bool(true));
+                    } else {
+                        frames.push(Frame::BinaryOrFinish);
+                        frames.push(Frame::EvalExpr(right));
+                    }
+                    Ok(())
+                }
+                Frame::BinaryOrFinish => {
+                    let r = val_stack.pop().unwrap_or(Value::Void);
+                    val_stack.push(Value::Bool(expect_bool(&r, "operator '||'")?));
+                    Ok(())
+                }
+                Frame::BinaryRight { op, right } => {
+                    frames.push(Frame::BinaryFinish { op });
+                    frames.push(Frame::EvalExpr(right));
+                    Ok(())
+                }
+                Frame::BinaryFinish { op } => {
+                    let r = val_stack.pop().unwrap_or(Value::Void);
+                    let l = val_stack.pop().unwrap_or(Value::Void);
+                    val_stack.push(eval_binary(op, l, r)?);
+                    Ok(())
+                }
+                Frame::UnaryFinish { op } => {
+                    let v = val_stack.pop().unwrap_or(Value::Void);
+                    match op {
+                        UnaryOp::Plus => val_stack.push(v),
+                        UnaryOp::Minus => match v {
+                            Value::Int(n) => {
+                                let res = n.checked_neg().ok_or_else(|| {
+                                    RuntimeError::with_code(
+                                        "math.overflow",
+                                        format!("integer overflow in -{n}"),
+                                    )
+                                })?;
+                                val_stack.push(Value::Int(res));
+                            }
+                            Value::Float(f) => val_stack.push(Value::Float(-f)),
+                            other => {
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!("cannot negate {other:?}"),
+                                ));
+                            }
+                        },
+                        UnaryOp::Not => {
+                            val_stack.push(Value::Bool(!expect_bool(&v, "unary '!'")?));
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::IndexAfterKey { target } => {
+                    let idx_val = val_stack.pop().unwrap_or(Value::Void);
+                    if let Value::String(key) = idx_val {
+                        let base = self.resolve_object_base(target.as_expr())?;
+                        if base == "muton.env" {
+                            let val = std::env::var(&key).map(Value::String).map_err(|_| {
+                                RuntimeError::with_code(
+                                    "env.not_found",
+                                    format!("environment variable '{key}' is not set"),
+                                )
+                            })?;
+                            val_stack.push(val);
+                        } else {
+                            let full_path = format!("{base}.{key}");
+                            let val = self.memory.get(&full_path).cloned().ok_or_else(|| {
+                                RuntimeError::with_code(
+                                    "name.undefined",
+                                    format!("undefined object key '{full_path}'"),
+                                )
+                            })?;
+                            val_stack.push(val);
+                        }
+                    } else {
+                        frames.push(Frame::IndexAfterArr { idx_val });
+                        frames.push(Frame::EvalExpr(target));
+                    }
+                    Ok(())
+                }
+                Frame::IndexAfterArr { idx_val } => {
+                    let arr = val_stack.pop().unwrap_or(Value::Void);
+                    match (arr, idx_val) {
+                        (Value::Array(elems), Value::Int(i))
+                            if i >= 0 && (i as usize) < elems.len() =>
+                        {
+                            val_stack.push(elems[i as usize].clone());
+                        }
+                        _ => {
+                            return Err(RuntimeError::new("invalid array index operation"));
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::CallArgs {
+                    func,
+                    origin,
+                    args,
+                    idx,
+                    mut values,
+                    mut boundaries,
+                } => {
+                    values.push(val_stack.pop().unwrap_or(Value::Void));
+                    if let Some(next) = args.get(idx) {
+                        if let Some(snap) = self.try_capture_boundary(next.as_expr()) {
+                            boundaries.push(Some(snap));
+                            val_stack.push(Value::Void);
+                            frames.push(Frame::CallArgs {
+                                func,
+                                origin,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                        } else {
+                            boundaries.push(None);
+                            frames.push(Frame::CallArgs {
+                                func,
+                                origin,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                            frames.push(Frame::EvalExpr(next));
+                        }
+                    } else {
+                        self.push_call_frame(
+                            frames,
+                            CallSpec {
+                                func: FuncRef::Borrowed(func),
+                                target_binding: None,
+                                origin_boundary: origin,
+                                args: values,
+                                arg_boundaries: boundaries,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                }
+                Frame::MsgArgs {
+                    target_path,
+                    qualifier,
+                    selector,
+                    args,
+                    idx,
+                    mut values,
+                    mut boundaries,
+                } => {
+                    values.push(val_stack.pop().unwrap_or(Value::Void));
+                    if let Some(next) = args.get(idx) {
+                        if let Some(snap) = self.try_capture_boundary(next.as_expr()) {
+                            boundaries.push(Some(snap));
+                            val_stack.push(Value::Void);
+                            frames.push(Frame::MsgArgs {
+                                target_path,
+                                qualifier,
+                                selector,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                        } else {
+                            boundaries.push(None);
+                            frames.push(Frame::MsgArgs {
+                                target_path,
+                                qualifier,
+                                selector,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                            frames.push(Frame::EvalExpr(next));
+                        }
+                    } else {
+                        match self.dispatch_message(
+                            &target_path,
+                            qualifier.as_deref(),
+                            &selector,
+                            &values,
+                        )? {
+                            DispatchOutcome::Value(v) => val_stack.push(v),
+                            DispatchOutcome::Call(mut spec) => {
+                                spec.arg_boundaries = boundaries;
+                                self.push_call_frame(frames, spec)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Frame::MsgValueFallback {
+                    selector,
+                    qualifier_none,
+                    args_empty,
+                } => {
+                    let val = val_stack.pop().unwrap_or(Value::Void);
+                    if qualifier_none && args_empty {
+                        if matches!(
+                            selector.as_str(),
+                            "integer" | "float" | "string" | "bool" | "array" | "accessor"
+                        ) {
+                            let cast = val
+                                .cast_to(&selector)
+                                .map_err(|e| RuntimeError::with_code("type.mismatch", e))?;
+                            val_stack.push(cast);
+                            return Ok(());
+                        }
+                        if selector == "len" {
+                            match val {
+                                Value::Array(items) => {
+                                    val_stack.push(Value::Int(items.len() as i64));
+                                    return Ok(());
+                                }
+                                Value::String(s) => {
+                                    val_stack.push(Value::Int(s.chars().count() as i64));
+                                    return Ok(());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(RuntimeError::with_code(
+                        "message.unknown",
+                        format!("unknown message ':{selector}' for value {val:?}"),
+                    ))
+                }
+            })();
+
+            if let Err(mut err) = step_res {
+                if err.span.is_none() {
+                    err.span = self.current_span;
+                }
+                pending_err = Some(err);
+            }
+        }
+
+        if let Some(err) = pending_err {
+            return Err(err);
+        }
+        Ok(pending_cf.unwrap_or(ControlFlow::Normal))
     }
 
     fn has_stream_write(&self, target_path: &str) -> bool {
@@ -1679,7 +4238,12 @@ impl<'f> ExecContext<'f> {
             }
             // If not a local variable in memory, treat raw namespace as the object base
             let resolved = self.resolve_path(target)?;
-            if !self.memory.contains_key(&resolved) {
+            let resolved_dot = format!("{resolved}.");
+            if !self
+                .memory
+                .keys()
+                .any(|k| k == &resolved || k.starts_with(&resolved_dot))
+            {
                 return Ok(raw);
             }
             return Ok(resolved);
@@ -1712,6 +4276,32 @@ impl<'f> ExecContext<'f> {
             if raw == self.engine_id && !self.memory.contains_key(&resolved_path) {
                 return Ok(format!("mutonse.{}", self.engine_id));
             }
+        let resolved_dot = format!("{resolved_path}.");
+        let is_file_boundary_target = resolved_path != raw
+            && self
+                .engine_prefix
+                .as_ref()
+                .is_some_and(|p| resolved_path.starts_with(&format!("{p}.")));
+        let resolved_exists = resolved_path != raw
+            && (self
+                .memory
+                .keys()
+                .any(|k| k == &resolved_path || k.starts_with(&resolved_dot))
+                || self
+                    .funcs
+                    .module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &resolved_path)
+                || self
+                    .local_module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &resolved_path));
+        if resolved_exists
+            || (is_file_boundary_target
+                && (selector == "restore" || self.funcs.has_any_global(selector)))
+        {
+            return Ok(resolved_path);
+        }
             if raw == "mutonse"
                 || raw == "this"
                 || self.engine_prefix.as_deref() == Some(raw.as_str())
@@ -1739,7 +4329,7 @@ impl<'f> ExecContext<'f> {
         qualifier: Option<&[String]>,
         selector: &str,
         args: &[Value],
-    ) -> Result<Value, RuntimeError> {
+    ) -> Result<DispatchOutcome<'f>, RuntimeError> {
         let prefix = if target_path == "this" {
             self.engine_prefix
                 .clone()
@@ -1752,18 +4342,32 @@ impl<'f> ExecContext<'f> {
         // Directly invokes the specified boundary without implicit search or network broadcast.
         if let Some(q_parts) = qualifier {
             let qual_ns = q_parts.join(".");
-            if let Some(func) = self.funcs.find_qualified(&qual_ns, selector) {
+            if let Some(func) = self.funcs.find_qualified_ref(&qual_ns, selector) {
                 if let Some(contract_path) = &func.target_contract {
                     self.verify_contract(&prefix, contract_path)?;
                 }
                 let alias = func.target_param.clone();
-                return self.invoke_func(&func, Some((alias, prefix)), args);
+                let origin = self
+                    .funcs
+                    .module_func_origins
+                    .get(&(qual_ns.clone(), selector.to_string()))
+                    .or_else(|| self.funcs.script_func_origins.get(selector))
+                    .cloned();
+                return Ok(DispatchOutcome::Call(CallSpec {
+                    func: FuncRef::Borrowed(func),
+                    target_binding: Some((alias, prefix)),
+                    origin_boundary: origin,
+                    args: args.to_vec(),
+                    arg_boundaries: Vec::new(),
+                }));
             }
             if let Some(native_fn) = self.funcs.natives.get(&qual_ns, selector) {
-                return native_fn(args);
+                return native_fn(args).map(DispatchOutcome::Value);
             }
             if let Some(wasm_plugin) = self.funcs.wasm_plugins.get(&qual_ns) {
-                return wasm_plugin.call(&self.engine_id, &prefix, selector, args);
+                return wasm_plugin
+                    .call(&self.engine_id, &prefix, selector, args)
+                    .map(DispatchOutcome::Value);
             }
             if let Some((endpoint, _)) = self.find_grpc_plugin(&qual_ns) {
                 return crate::mesh::call_remote_message_blocking(
@@ -1773,27 +4377,52 @@ impl<'f> ExecContext<'f> {
                     selector.to_string(),
                     args.to_vec(),
                 )
+                .map(DispatchOutcome::Value)
                 .map_err(RuntimeError::new);
             }
-            return Err(RuntimeError::new(format!(
-                "qualified message ':{qual_ns}.{selector}' not found"
-            )));
+            return Err(RuntimeError::with_code(
+                "message.unknown",
+                format!("qualified message ':{qual_ns}.{selector}' not found"),
+            ));
         }
 
-        // L1: Target-owned members (module-scoped `func`, target-owned Rust native, Wasm, gRPC)
-        if let Some(func) = self
-            .funcs
-            .module_funcs
-            .get(&(prefix.clone(), selector.to_string()))
-            .cloned()
-        {
-            return self.invoke_func(&func, Some((None, prefix)), args);
+        // L1: Target-owned members (local dynamic include shadows static registry)
+        let l1_key = (prefix.clone(), selector.to_string());
+        if let Some(func) = self.local_module_funcs.get(&l1_key).cloned() {
+            let origin = self
+                .local_module_func_origins
+                .get(&l1_key)
+                .or_else(|| self.funcs.module_func_origins.get(&l1_key))
+                .cloned();
+            return Ok(DispatchOutcome::Call(CallSpec {
+                func: FuncRef::Owned(Box::new(func)),
+                target_binding: Some((None, prefix)),
+                origin_boundary: origin,
+                args: args.to_vec(),
+                arg_boundaries: Vec::new(),
+            }));
+        }
+        if let Some(func) = self.funcs.module_funcs.get(&l1_key) {
+            let origin = self
+                .local_module_func_origins
+                .get(&l1_key)
+                .or_else(|| self.funcs.module_func_origins.get(&l1_key))
+                .cloned();
+            return Ok(DispatchOutcome::Call(CallSpec {
+                func: FuncRef::Borrowed(func),
+                target_binding: Some((None, prefix)),
+                origin_boundary: origin,
+                args: args.to_vec(),
+                arg_boundaries: Vec::new(),
+            }));
         }
         if let Some(native_fn) = self.funcs.natives.get(&prefix, selector) {
-            return native_fn(args);
+            return native_fn(args).map(DispatchOutcome::Value);
         }
         if let Some(wasm_plugin) = self.funcs.wasm_plugins.get(&prefix) {
-            return wasm_plugin.call(&self.engine_id, &prefix, selector, args);
+            return wasm_plugin
+                .call(&self.engine_id, &prefix, selector, args)
+                .map(DispatchOutcome::Value);
         }
         if let Some((endpoint, remote_target)) = self.find_grpc_plugin(&prefix) {
             return crate::mesh::call_remote_message_blocking(
@@ -1803,37 +4432,45 @@ impl<'f> ExecContext<'f> {
                 selector.to_string(),
                 args.to_vec(),
             )
+            .map(DispatchOutcome::Value)
             .map_err(RuntimeError::new);
         }
 
         // L3 (Script-local `func<T>`) > L4 (Imported library `func<T>`, fail-fast on sibling ambiguity)
         if let Some(func) = self
             .funcs
-            .resolve_global(selector, &prefix)
-            .map_err(RuntimeError::new)?
+            .resolve_global_ref(selector, &prefix)
+            .map_err(|e| RuntimeError::with_code("message.ambiguous", e))?
         {
             if let Some(contract_path) = &func.target_contract {
                 self.verify_contract(&prefix, contract_path)?;
             }
             let alias = func.target_param.clone();
-            return self.invoke_func(&func, Some((alias, prefix)), args);
+            let origin = self.funcs.script_func_origins.get(selector).cloned();
+            return Ok(DispatchOutcome::Call(CallSpec {
+                func: FuncRef::Borrowed(func),
+                target_binding: Some((alias, prefix)),
+                origin_boundary: origin,
+                args: args.to_vec(),
+                arg_boundaries: Vec::new(),
+            }));
         }
 
         // L5: Universal built-in object primitives & stdio messages
         let prefix_dot = format!("{prefix}.");
-        match selector {
+        let val = match selector {
             "read_line" if target_path == "stdin" || target_path == "muton.stdio" => {
                 match self.stdio.read_line()? {
-                    Some(line) => Ok(Value::String(line)),
-                    None => Ok(Value::String(String::new())),
+                    Some(line) => Value::String(line),
+                    None => Value::String(String::new()),
                 }
             }
             "is_eof" if target_path == "stdin" || target_path == "muton.stdio" => {
-                Ok(Value::Bool(self.stdio.is_eof()?))
+                Value::Bool(self.stdio.is_eof()?)
             }
             "lines" if target_path == "stdin" || target_path == "muton.stdio" => {
                 let lines = self.stdio.read_all_lines()?;
-                Ok(Value::Array(lines.into_iter().map(Value::String).collect()))
+                Value::Array(lines.into_iter().map(Value::String).collect())
             }
             "ls" | "objects" => {
                 let keys: Vec<Value> = self
@@ -1843,7 +4480,7 @@ impl<'f> ExecContext<'f> {
                     .cloned()
                     .map(Value::String)
                     .collect();
-                Ok(Value::Array(keys))
+                Value::Array(keys)
             }
             "count" => {
                 let count = self
@@ -1851,7 +4488,7 @@ impl<'f> ExecContext<'f> {
                     .keys()
                     .filter(|k| *k == &prefix || k.starts_with(&prefix_dot))
                     .count() as i64;
-                Ok(Value::Int(count))
+                Value::Int(count)
             }
             "keys" => {
                 let keys: Vec<Value> = self
@@ -1860,18 +4497,20 @@ impl<'f> ExecContext<'f> {
                     .filter_map(|k| k.strip_prefix(&prefix_dot))
                     .map(|rel| Value::String(rel.to_string()))
                     .collect();
-                Ok(Value::Array(keys))
+                Value::Array(keys)
             }
             "delete" => {
                 if prefix == "muton.env" {
-                    return Err(RuntimeError::new(
+                    return Err(RuntimeError::with_code(
+                        "access.readonly",
                         "muton.env is a read-only OS environment boundary",
                     ));
                 }
                 let key = match args.first() {
                     Some(Value::String(s)) => s.as_str(),
                     _ => {
-                        return Err(RuntimeError::new(
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
                             ":delete expects a string key argument",
                         ))
                     }
@@ -1891,77 +4530,85 @@ impl<'f> ExecContext<'f> {
                     self.mutated_paths.remove(&full_key);
                     self.deleted_paths.insert(full_key);
                 }
-                Ok(Value::Bool(removed))
+                Value::Bool(removed)
             }
             "len" => match self.memory.get(&prefix) {
-                Some(Value::Array(items)) => Ok(Value::Int(items.len() as i64)),
-                Some(Value::String(s)) => Ok(Value::Int(s.chars().count() as i64)),
+                Some(Value::Array(items)) => Value::Int(items.len() as i64),
+                Some(Value::String(s)) => Value::Int(s.chars().count() as i64),
                 _ => {
                     let count = self
                         .memory
                         .keys()
                         .filter(|k| k.starts_with(&prefix_dot))
                         .count() as i64;
-                    Ok(Value::Int(count))
+                    Value::Int(count)
                 }
             },
             "push" => {
-                let item = args
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::new(":push expects 1 argument"))?;
+                let item = args.first().cloned().ok_or_else(|| {
+                    RuntimeError::with_code("call.arity_mismatch", ":push expects 1 argument")
+                })?;
                 match self.memory.get_mut(&prefix) {
                     Some(Value::Array(items)) => {
                         items.push(item);
                         let new_len = items.len() as i64;
                         self.mutated_paths.insert(prefix);
-                        Ok(Value::Int(new_len))
+                        Value::Int(new_len)
                     }
-                    _ => Err(RuntimeError::new(format!(
-                        "':push' target '{prefix}' is not an array"
-                    ))),
+                    _ => {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!("':push' target '{prefix}' is not an array"),
+                        ));
+                    }
                 }
             }
             "serialize" => crate::serializer::serialize_object(&self.memory, &prefix, args)
-                .map_err(RuntimeError::new),
+                .map_err(RuntimeError::new)?,
             "restore" => {
                 self.check_writable(&prefix)?;
-                let restored = crate::serializer::restore_object(&prefix, args)
-                    .map_err(RuntimeError::new)?;
+                let restored =
+                    crate::serializer::restore_object(&prefix, args).map_err(RuntimeError::new)?;
                 let count = restored.len() as i64;
                 for (full_path, val) in restored {
                     self.check_writable(&full_path)?;
+                    if !full_path.starts_with(ARG_RANGE_START)
+                        && !self.memory.contains_key(&full_path)
+                    {
+                        self.ext_map_valid = false;
+                    }
                     self.memory.insert(full_path.clone(), val);
                     self.mutated_paths.insert(full_path);
                 }
-                Ok(Value::Int(count))
+                Value::Int(count)
             }
             "freeze" => {
                 self.frozen_paths.insert(prefix);
                 self.frozen_changed = true;
-                Ok(Value::Bool(true))
+                Value::Bool(true)
             }
             "unfreeze" => {
                 if crate::object_graph::path_or_ancestor_in(&self.const_paths, &prefix) {
-                    return Err(RuntimeError::new(format!(
-                        "cannot unfreeze const object '{prefix}'"
-                    )));
+                    return Err(RuntimeError::with_code(
+                        "access.readonly",
+                        format!("cannot unfreeze const object '{prefix}'"),
+                    ));
                 }
                 self.frozen_paths.remove(&prefix);
                 self.frozen_changed = true;
-                Ok(Value::Bool(true))
+                Value::Bool(true)
             }
-            "is_frozen" => Ok(Value::Bool(crate::object_graph::path_or_ancestor_in(
+            "is_frozen" => Value::Bool(crate::object_graph::path_or_ancestor_in(
                 &self.frozen_paths,
                 &prefix,
-            ))),
+            )),
             "ir" => match self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
-                Some(ir) => Ok(Value::String(format!("{ir}"))),
+                Some(ir) => Value::String(format!("{ir}")),
                 None => {
                     if is_engine_target(&prefix, &self.engine_id) {
-                        Ok(Value::String("(no IR yet)".to_string()))
+                        Value::String("(no IR yet)".to_string())
                     } else {
-                        Ok(Value::String(format!("(no IR for boundary '{prefix}')")))
+                        Value::String(format!("(no IR for boundary '{prefix}')"))
                     }
                 }
             },
@@ -1976,25 +4623,25 @@ impl<'f> ExecContext<'f> {
                             &self.engine_id,
                             format,
                         ) {
-                            Ok(Value::String(diagram))
-                        } else if let Some(ir) = self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
-                            Ok(Value::String(generate_uml(&ir, kind, format)))
+                            Value::String(diagram)
+                        } else if let Some(ir) =
+                            self.funcs.ir_for_boundary(&prefix, &self.engine_id)
+                        {
+                            Value::String(generate_uml(&ir, kind, format))
                         } else if is_engine_target(&prefix, &self.engine_id) {
-                            Ok(Value::String("(no objects or IR yet)".to_string()))
+                            Value::String("(no objects or IR yet)".to_string())
                         } else {
-                            Ok(Value::String(format!(
-                                "(no objects or IR for boundary '{prefix}')"
-                            )))
+                            Value::String(format!("(no objects or IR for boundary '{prefix}')"))
                         }
                     }
                     UmlKind::Sequence | UmlKind::Dag => {
                         match self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
-                            Some(ir) => Ok(Value::String(generate_uml(&ir, kind, format))),
+                            Some(ir) => Value::String(generate_uml(&ir, kind, format)),
                             None => {
                                 if is_engine_target(&prefix, &self.engine_id) {
-                                    Ok(Value::String("(no IR yet)".to_string()))
+                                    Value::String("(no IR yet)".to_string())
                                 } else {
-                                    Ok(Value::String(format!("(no IR for boundary '{prefix}')")))
+                                    Value::String(format!("(no IR for boundary '{prefix}')"))
                                 }
                             }
                         }
@@ -2002,23 +4649,46 @@ impl<'f> ExecContext<'f> {
                 }
             }
             "id" if is_engine_target(&prefix, &self.engine_id) => {
-                Ok(Value::String(self.engine_id.clone()))
+                Value::String(self.engine_id.clone())
             }
             "integer" | "float" | "string" | "bool" | "array" | "accessor"
                 if args.is_empty() =>
             {
                 if let Some(val) = self.memory.get(&prefix) {
-                    val.cast_to(selector).map_err(RuntimeError::new)
+                    val.cast_to(selector)
+                        .map_err(|e| RuntimeError::with_code("type.mismatch", e))?
                 } else {
-                    Err(RuntimeError::new(format!(
-                        "cannot convert memory space '{target_path}' to '{selector}' (no scalar value and no L1 'func {selector}' override)"
-                    )))
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "cannot convert memory space '{target_path}' to '{selector}' (no scalar value and no L1 'func {selector}' override)"
+                        ),
+                    ));
                 }
             }
-            other => Err(RuntimeError::new(format!(
-                "unknown message ':{other}' for memory space '{target_path}'"
-            ))),
-        }
+            other => {
+                let short = target_path.rsplit('.').next().unwrap_or(target_path);
+                let candidates = self.suggest_sibling_paths(short);
+                let err = RuntimeError::with_code(
+                    "message.unknown",
+                    format!("unknown message ':{other}' for memory space '{target_path}'"),
+                );
+                if candidates.len() == 1 {
+                    return Err(err.with_hint(format!(
+                        "did you mean '{}:{other}'?",
+                        candidates[0]
+                    )));
+                } else if candidates.len() > 1 {
+                    return Err(err.with_hint(format!(
+                        "found in other namespace(s): {} — specify a fully qualified name",
+                        candidates.join(", ")
+                    )));
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        Ok(DispatchOutcome::Value(val))
     }
 
     fn find_grpc_plugin(&self, target_path: &str) -> Option<(String, String)> {
@@ -2048,122 +4718,6 @@ impl<'f> ExecContext<'f> {
             contract_path,
             true,
         )
-    }
-
-    fn invoke_func(
-        &mut self,
-        func: &FuncDecl,
-        target_binding: Option<(Option<String>, String)>,
-        args: &[Value],
-    ) -> Result<Value, RuntimeError> {
-        if args.len() != func.params.len() {
-            return Err(RuntimeError::new(format!(
-                "func '{}' expected {} argument(s), got {}",
-                func.name,
-                func.params.len(),
-                args.len()
-            )));
-        }
-
-        let mut child_memory = self.memory.clone();
-        let mut child_name_map = self.external_name_map.clone();
-        let mut child_type_constraints = HashMap::new();
-        for (param, val) in func.params.iter().zip(args.iter()) {
-            let local_key = format!("__arg.{}", param.name);
-            if let Some(hint) = &param.type_hint {
-                let expected = hint.join(".");
-                if !value_matches_type(val, &expected) {
-                    return Err(RuntimeError::new(format!(
-                        "TypeError: parameter '{}' of func '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                        param.name, func.name, expected, val, expected
-                    )));
-                }
-                child_type_constraints.insert(local_key.clone(), expected);
-            }
-            child_name_map.insert(param.name.clone(), local_key.clone());
-            child_memory.insert(local_key, val.clone());
-        }
-
-        let (target_alias, module_scope) = match target_binding {
-            Some((Some(alias), path)) => (Some((alias, path)), None),
-            Some((None, path)) => (None, Some(path)),
-            None => (None, None),
-        };
-
-        let mut child = ExecContext {
-            memory: child_memory,
-            name_map: child_name_map,
-            external_name_map: self.external_name_map.clone(),
-            in_func: true,
-            target_alias,
-            module_scope,
-            funcs: self.funcs,
-            stdio: self.stdio,
-            engine_id: self.engine_id.clone(),
-            engine_prefix: self.engine_prefix.clone(),
-            stdout: String::new(),
-            stderr: String::new(),
-            last_expr_value: None,
-            mutated_paths: BTreeSet::new(),
-            deleted_paths: BTreeSet::new(),
-            const_paths: self.const_paths.clone(),
-            pending_consts: BTreeSet::new(),
-            type_constraints: child_type_constraints,
-            frozen_paths: self.frozen_paths.clone(),
-            frozen_changed: false,
-            eof_hit: false,
-        };
-
-        let mut ret_val: Option<Value> = None;
-        for stmt in &func.body {
-            match child.exec_stmt(stmt)? {
-                ControlFlow::Normal => {}
-                ControlFlow::Return(v) => {
-                    ret_val = Some(v);
-                    break;
-                }
-                ControlFlow::Break | ControlFlow::Continue | ControlFlow::Eof => break,
-            }
-        }
-
-        // Propagate stdout/stderr and non-argument mutations/deletions/freeze state back to caller context
-        self.stdout.push_str(&child.stdout);
-        self.stderr.push_str(&child.stderr);
-        if child.frozen_changed {
-            self.frozen_paths = child.frozen_paths;
-            self.frozen_changed = true;
-        }
-        for mutated in child.mutated_paths {
-            if !mutated.starts_with("__arg.") {
-                if let Some(val) = child.memory.get(&mutated) {
-                    self.memory.insert(mutated.clone(), val.clone());
-                    self.deleted_paths.remove(&mutated);
-                    self.mutated_paths.insert(mutated);
-                }
-            }
-        }
-        for deleted in child.deleted_paths {
-            if !deleted.starts_with("__arg.") {
-                self.memory.remove(&deleted);
-                self.mutated_paths.remove(&deleted);
-                self.deleted_paths.insert(deleted);
-            }
-        }
-
-        let result = ret_val.unwrap_or(Value::Void);
-        if let Some(ret_ty) = &func.return_type {
-            let expected = ret_ty.join(".");
-            if !value_matches_type(&result, &expected) {
-                return Err(RuntimeError::with_code(
-                    "type.mismatch",
-                    format!(
-                        "TypeError: func '{}' return value expects type '{}', got {:?} (ADR-016)",
-                        func.name, expected, result
-                    ),
-                ));
-            }
-        }
-        Ok(result)
     }
 }
 
@@ -2335,6 +4889,38 @@ fn is_stream_chain(expr: &Expr, stream_name: &str) -> bool {
     }
 }
 
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::VarDecl(d) | Stmt::Define(d) => d.span,
+        Stmt::Condition { span, .. }
+        | Stmt::Loop { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::DoWhile { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
+        | Stmt::Use { span, .. }
+        | Stmt::Include { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::Switch { span, .. }
+        | Stmt::Break(span)
+        | Stmt::Continue(span)
+        | Stmt::Return { span, .. }
+        | Stmt::Bail { span, .. }
+        | Stmt::TryRecover { span, .. }
+        | Stmt::Block { span, .. }
+        | Stmt::Expr { span, .. }
+        | Stmt::Empty(span) => *span,
+    }
+}
+
+fn format_callee_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Member { target, field } => format!("{}.{field}", format_callee_name(target)),
+        _ => "<expr>".to_string(),
+    }
+}
+
 fn literal_to_value(lit: &Literal) -> Value {
     match lit {
         Literal::Int(v) => Value::Int(*v),
@@ -2359,47 +4945,115 @@ fn extract_member_chain(expr: &Expr) -> Option<Vec<String>> {
 fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, RuntimeError> {
     match op {
         BinaryOp::Add => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_add(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} + {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + b as f64)),
             (Value::String(a), Value::String(b)) => Ok(Value::String(a + &b)),
-            (l, r) => Err(RuntimeError::new(format!("cannot add {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot add {l:?} and {r:?}"),
+            )),
         },
         BinaryOp::Sub => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_sub(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} - {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 - b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - b as f64)),
-            (l, r) => Err(RuntimeError::new(format!("cannot subtract {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot subtract {l:?} and {r:?}"),
+            )),
         },
         BinaryOp::Mul => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_mul(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} * {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 * b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * b as f64)),
-            (l, r) => Err(RuntimeError::new(format!("cannot multiply {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot multiply {l:?} and {r:?}"),
+            )),
         },
         BinaryOp::Div => match (left, right) {
-            (Value::Int(_), Value::Int(0)) => Err(RuntimeError::new("division by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a / b)),
+            (Value::Int(_), Value::Int(0)) => {
+                Err(RuntimeError::with_code("math.division_by_zero", "division by zero"))
+            }
+            (Value::Int(a), Value::Int(b)) => a.checked_div(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} / {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 / b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a / b as f64)),
-            (l, r) => Err(RuntimeError::new(format!("cannot divide {l:?} and {r:?}"))),
+            (l, r) => Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot divide {l:?} and {r:?}"),
+            )),
         },
         BinaryOp::Mod => match (left, right) {
-            (Value::Int(_), Value::Int(0)) => Err(RuntimeError::new("modulo by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a % b)),
-            (l, r) => Err(RuntimeError::new(format!("cannot mod {l:?} and {r:?}"))),
+            (Value::Int(_), Value::Int(0)) => {
+                Err(RuntimeError::with_code("math.division_by_zero", "modulo by zero"))
+            }
+            (Value::Int(a), Value::Int(b)) => a.checked_rem(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} % {b}"),
+                )
+            }),
+            (l, r) => Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot mod {l:?} and {r:?}"),
+            )),
         },
         BinaryOp::Shl => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a << b)),
-            (l, r) => Err(RuntimeError::new(format!("cannot shift-left {l:?} and {r:?}"))),
+            (Value::Int(a), Value::Int(b)) => {
+                if !(0..64).contains(&b) {
+                    Err(RuntimeError::with_code(
+                        "math.overflow",
+                        format!("integer shift overflow in {a} <<< {b} (shift count must be in 0..64)"),
+                    ))
+                } else {
+                    Ok(Value::Int(a << (b as u32)))
+                }
+            }
+            (l, r) => Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot shift-left {l:?} and {r:?}"),
+            )),
         },
         BinaryOp::Shr => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a >> b)),
-            (l, r) => Err(RuntimeError::new(format!("cannot shift-right {l:?} and {r:?}"))),
+            (Value::Int(a), Value::Int(b)) => {
+                if !(0..64).contains(&b) {
+                    Err(RuntimeError::with_code(
+                        "math.overflow",
+                        format!("integer shift overflow in {a} >>> {b} (shift count must be in 0..64)"),
+                    ))
+                } else {
+                    Ok(Value::Int(a >> (b as u32)))
+                }
+            }
+            (l, r) => Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot shift-right {l:?} and {r:?}"),
+            )),
         },
         BinaryOp::Eq => Ok(Value::Bool(values_equal(&left, &right))),
         BinaryOp::Ne => Ok(Value::Bool(!values_equal(&left, &right))),
@@ -2426,9 +5080,12 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
 fn expect_bool(val: &Value, context: &str) -> Result<bool, RuntimeError> {
     match val {
         Value::Bool(b) => Ok(*b),
-        other => Err(RuntimeError::new(format!(
-            "TypeError: {context} expects bool, got {other:?} (implicit truthy conversion is forbidden)"
-        ))),
+        other => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!(
+                "TypeError: {context} expects bool, got {other:?} (implicit truthy conversion is forbidden)"
+            ),
+        )),
     }
 }
 
@@ -2452,18 +5109,25 @@ fn compare_ord<F: FnOnce(std::cmp::Ordering) -> bool>(
         (Value::Int(a), Value::Int(b)) => a.cmp(&b),
         (Value::Float(a), Value::Float(b)) => a
             .partial_cmp(&b)
-            .ok_or_else(|| RuntimeError::new("cannot compare NaN"))?,
+            .ok_or_else(|| {
+                RuntimeError::with_code("math.invalid_comparison", "cannot compare NaN")
+            })?,
         (Value::Int(a), Value::Float(b)) => (a as f64)
             .partial_cmp(&b)
-            .ok_or_else(|| RuntimeError::new("cannot compare NaN"))?,
+            .ok_or_else(|| {
+                RuntimeError::with_code("math.invalid_comparison", "cannot compare NaN")
+            })?,
         (Value::Float(a), Value::Int(b)) => a
             .partial_cmp(&(b as f64))
-            .ok_or_else(|| RuntimeError::new("cannot compare NaN"))?,
+            .ok_or_else(|| {
+                RuntimeError::with_code("math.invalid_comparison", "cannot compare NaN")
+            })?,
         (Value::String(a), Value::String(b)) => a.cmp(&b),
         (l, r) => {
-            return Err(RuntimeError::new(format!(
-                "cannot compare {l:?} and {r:?}"
-            )))
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("cannot compare {l:?} and {r:?}"),
+            ))
         }
     };
     Ok(Value::Bool(pred(ord)))
@@ -2515,9 +5179,10 @@ fn parse_uml_args(args: &[Value]) -> Result<(UmlKind, UmlFormat), RuntimeError> 
             }
         },
         Some(other) => {
-            return Err(RuntimeError::new(format!(
-                ":uml kind argument must be a string, got {other}"
-            )))
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!(":uml kind argument must be a string, got {other}"),
+            ))
         }
     };
     let format = match args.get(1) {
@@ -2532,9 +5197,10 @@ fn parse_uml_args(args: &[Value]) -> Result<(UmlKind, UmlFormat), RuntimeError> 
             }
         },
         Some(other) => {
-            return Err(RuntimeError::new(format!(
-                ":uml format argument must be a string, got {other}"
-            )))
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!(":uml format argument must be a string, got {other}"),
+            ))
         }
     };
     Ok((kind, format))

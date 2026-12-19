@@ -1,0 +1,4 @@
+// 目的: スクリプトの取り込み構文 warding <name> "<path>"; が受理されること（ADR-015 5 章、v0.2.0）
+// 状態: FAIL（KNOWN_ISSUES #27。v0.1.4: block modifier must be followed by a block ...）
+warding util "./libs/my_util.mtn";
+warding my.tools "../shared/my tools.mtn";

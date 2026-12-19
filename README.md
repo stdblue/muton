@@ -1,4 +1,4 @@
-# スクリプト言語 MuTON (`version 0.1.4`)
+# スクリプト言語 MuTON (`version 0.2.0`)
 
 **MuTON : The Multi-Threaded Object Notation**
 
@@ -129,9 +129,11 @@ muton_cli stop main_server
 muton[main_server]> public app { var count = 1; }
 muton[main_server]> app.count = 42;
 muton[main_server]> :ls
+  [public] app/ (1)
+muton[main_server]> :ls app
   [public] app.count = 42
 muton[main_server]> :undo
-muton[main_server]> :ls
+muton[main_server]> :ls app
   [public] app.count = 1
 muton[main_server]> :detach
 ```
@@ -178,7 +180,7 @@ muton[node_a]> public shared room { var count = 10; }
 > muton_cli attach http://127.0.0.1:50052
 muton[node_b]> :connect http://127.0.0.1:50051
 connected to mutonse.node_a (http://127.0.0.1:50051)
-muton[node_b]> :ls
+muton[node_b]> :ls -R
   [public] mutonse.node_a.service.status = ready
   [public] room.count = 10
 muton[node_b]> room.count = 20;

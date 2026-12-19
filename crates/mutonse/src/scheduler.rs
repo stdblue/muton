@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
-use muton_lang::ast::{Literal, Visibility};
-use muton_lang::ir::IrProgram;
+use muton_lang::ast::{Expr, ExprKind, Literal, UnaryOp, Visibility};
+use muton_lang::ir::{IrBlock, IrProgram, LockMode, LockTarget};
 
 use crate::executor::{FuncRegistry, RuntimeError};
 use crate::jit::{execute_block_with_mode, ExecutionMode};
@@ -34,25 +34,113 @@ pub fn run_program(
     mode: ExecutionMode,
     anon_counter: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<ScheduleResult, RuntimeError> {
-    let mut all_attached: Vec<(String, Value)> = Vec::new();
+    run_program_with_origin(ir, graph, locks, funcs, stdio, mode, anon_counter, None)
+}
 
-    // Register module-scoped and standalone `func` / `contract` definitions into FuncRegistry
-    if !ir.funcs.is_empty()
-        || !ir.contracts.is_empty()
-        || ir.modules.iter().any(|m| !m.funcs.is_empty())
+/// Multi-threaded Promise DAG scheduler with optional canonical `source_file` path for
+/// shared-boundary (`//! muton:boundary`) collision detection (Issue #23).
+#[allow(clippy::too_many_arguments)]
+pub fn run_program_with_origin(
+    ir: &IrProgram,
+    graph: &Arc<RwLock<ObjectGraph>>,
+    locks: &Arc<LockManager>,
+    funcs: &Arc<RwLock<FuncRegistry>>,
+    stdio: &Arc<StdioContext>,
+    mode: ExecutionMode,
+    anon_counter: &Arc<std::sync::atomic::AtomicUsize>,
+    source_file: Option<&str>,
+) -> Result<ScheduleResult, RuntimeError> {
+    let mut all_attached: Vec<(String, Value)> = Vec::new();
+    let boundary_ns = format!("mutonse.{}.{}", ir.engine_id, ir.script_id);
+    let boundary_dot = format!("{boundary_ns}.");
+    let engine_prefix = format!("mutonse.{}.", ir.engine_id);
+    let is_repl = ir.script_id == "repl";
+
+    // Pre-execution validation (Issue #23): shared-boundary name collision check.
+    // Fails fast before registering any symbols or executing any block.
+    let mut declared_syms: Vec<String> = Vec::new();
+    if !is_repl {
+        for b in &ir.blocks {
+            for v in &b.init_vars {
+                if let Some(rest) = v.path.strip_prefix(&boundary_dot) {
+                    if !rest.contains('.') && !rest.is_empty() {
+                        declared_syms.push(rest.to_string());
+                    }
+                }
+            }
+        }
+        for m in &ir.modules {
+            let full = m.full_name();
+            if let Some(rest) = full.strip_prefix(&boundary_dot) {
+                if !rest.is_empty() && !rest.contains('.') {
+                    declared_syms.push(rest.to_string());
+                }
+            }
+        }
+        for f in &ir.funcs {
+            declared_syms.push(f.name.clone());
+        }
+        for c in &ir.contracts {
+            declared_syms.push(c.name.clone());
+        }
+        if !declared_syms.is_empty() {
+            let reg = funcs.read().expect("func registry poisoned");
+            if let Some(existing_map) = reg.script_symbols.get(&boundary_ns) {
+                for sym in &declared_syms {
+                    if let Some(prev_origin) = existing_map.get(sym) {
+                        let same_file = matches!(
+                            (prev_origin.as_deref(), source_file),
+                            (Some(a), Some(b)) if a == b
+                        );
+                        if !same_file {
+                            return Err(RuntimeError::with_code(
+                                "name.collision",
+                                format!(
+                                    "name collision: '{boundary_ns}.{sym}' is already defined in shared boundary '{boundary_ns}'"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Register declared symbols, module-scoped and standalone `func` / `contract` definitions into FuncRegistry
     {
         let mut reg = funcs.write().expect("func registry poisoned");
+        if !is_repl && !declared_syms.is_empty() {
+            let entry = reg.script_symbols.entry(boundary_ns.clone()).or_default();
+            for sym in declared_syms {
+                entry.insert(sym, source_file.map(|s| s.to_string()));
+            }
+        }
         for c in &ir.contracts {
             reg.contracts.insert(c.name.clone(), c.clone());
         }
         for f in &ir.funcs {
-            reg.register_standalone(&ir.script_id, f.clone());
+            reg.register_standalone_with_origin(&ir.engine_id, &ir.script_id, f.clone());
         }
         for m in &ir.modules {
             let ns = m.full_name();
+            if m.is_shared {
+                if let Some(root) = m.path.first() {
+                    reg.shared_roots.insert(root.clone());
+                }
+            } else if matches!(m.visibility, Visibility::Public | Visibility::Protected) {
+                if let Some(rest) = ns.strip_prefix(&engine_prefix) {
+                    if let Some(root) = rest.split('.').next() {
+                        if !root.is_empty() {
+                            reg.engine_roots.insert(root.to_string());
+                        }
+                    }
+                }
+            }
             for f in &m.funcs {
                 reg.module_funcs
                     .insert((ns.clone(), f.name.clone()), f.clone());
+                reg.module_func_origins
+                    .insert((ns.clone(), f.name.clone()), boundary_ns.clone());
             }
         }
     }
@@ -64,6 +152,7 @@ pub fn run_program(
         let mut public_ns_to_mark = Vec::new();
         let mut shared_ns_to_mark = Vec::new();
         let mut const_to_mark = Vec::new();
+        let mut strict_to_mark = Vec::new();
         {
             let g = graph.read().expect("object graph poisoned");
             for m in &ir.modules {
@@ -81,6 +170,9 @@ pub fn run_program(
                     if v.is_const {
                         const_to_mark.push(v.path.clone());
                     }
+                    if v.is_strict {
+                        strict_to_mark.push(v.path.clone());
+                    }
                     let effective = match (m.visibility, v.visibility) {
                         (Visibility::Public, _) | (_, Visibility::Public) => Visibility::Public,
                         (Visibility::Protected, _) | (_, Visibility::Protected) => {
@@ -92,21 +184,31 @@ pub fn run_program(
                         vis_to_mark.push((v.path.clone(), effective));
                     }
                     if g.read(&v.path).is_none() {
-                        let init_val = match &v.init_literal {
-                            Some(Literal::Int(n)) => Value::Int(*n),
-                            Some(Literal::Float(f)) => Value::Float(*f),
-                            Some(Literal::String(s)) => Value::String(s.clone()),
-                            Some(Literal::Bool(b)) => Value::Bool(*b),
-                            None => Value::Int(0),
-                        };
+                        let resolved = v
+                            .init_expr
+                            .as_ref()
+                            .and_then(eval_const_init_expr)
+                            .or_else(|| {
+                                v.init_literal.as_ref().map(|lit| match lit {
+                                    Literal::Int(n) => Value::Int(*n),
+                                    Literal::Float(f) => Value::Float(*f),
+                                    Literal::String(s) => Value::String(s.clone()),
+                                    Literal::Bool(b) => Value::Bool(*b),
+                                })
+                            });
+                        let has_static_init = resolved.is_some();
+                        let init_val = resolved.unwrap_or(Value::Int(0));
                         if let Some(expected) = &v.explicit_type {
-                            if v.init_literal.is_some()
+                            if has_static_init
                                 && !crate::executor::value_matches_type(&init_val, expected)
                             {
-                                return Err(RuntimeError::new(format!(
-                                    "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                                    v.path, expected, init_val, expected
-                                )));
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!(
+                                        "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                        v.path, expected, init_val, expected
+                                    ),
+                                ));
                             }
                         }
                         init_changes.insert(v.path.clone(), init_val);
@@ -170,6 +272,7 @@ pub fn run_program(
             || !public_ns_to_mark.is_empty()
             || !shared_ns_to_mark.is_empty()
             || !const_to_mark.is_empty()
+            || !strict_to_mark.is_empty()
         {
             let mut g = graph.write().expect("object graph poisoned");
             for ns in public_ns_to_mark {
@@ -180,6 +283,9 @@ pub fn run_program(
             }
             for cp in const_to_mark {
                 g.mark_const(cp);
+            }
+            for sp in strict_to_mark {
+                g.mark_strict(sp);
             }
             for (p, vis) in vis_to_mark {
                 g.set_visibility(p, vis);
@@ -193,13 +299,16 @@ pub fn run_program(
         }
     }
 
-    // Also mark any top-level `public` / `protected` var declarations in blocks
+    // Also mark any top-level `public` / `protected` / `strict` var declarations in blocks
     {
         let mut g = graph.write().expect("object graph poisoned");
         for block in &ir.blocks {
             for v in &block.init_vars {
                 if v.visibility != Visibility::Private {
                     g.set_visibility(v.path.clone(), v.visibility);
+                }
+                if v.is_strict {
+                    g.mark_strict(v.path.clone());
                 }
             }
         }
@@ -235,8 +344,6 @@ pub fn run_program(
     let block_freezes: Arc<Mutex<Vec<Vec<(String, bool)>>>> =
         Arc::new(Mutex::new(vec![Vec::new(); n]));
 
-    let funcs_snapshot = Arc::new(funcs.read().expect("func registry poisoned").clone());
-
     thread::scope(|scope| {
         for block in &ir.blocks {
             let completed = Arc::clone(&completed);
@@ -250,7 +357,7 @@ pub fn run_program(
             let block_freezes = Arc::clone(&block_freezes);
             let graph = Arc::clone(graph);
             let locks = Arc::clone(locks);
-            let funcs_snapshot = Arc::clone(&funcs_snapshot);
+            let funcs = Arc::clone(funcs);
             let stdio = Arc::clone(stdio);
             let anon_counter = Arc::clone(anon_counter);
 
@@ -270,17 +377,27 @@ pub fn run_program(
                     return;
                 }
 
-                // 2. Acquire hierarchical locks (`warding` / `unwarded` / `strict`)
-                let _guard = locks.acquire(&block.lock_targets);
-                if !block.modifiers.strict {
-                    locks.wait_if_strict_locked(&block.inputs);
+                // 2. Acquire hierarchical locks (`warding` / `unwarded` + ADR-018 `strict var`)
+                let (effective_locks, wait_reads) = {
+                    let strict_paths = graph.read().expect("object graph poisoned").strict_paths();
+                    let engine_roots = funcs
+                        .read()
+                        .expect("func registry poisoned")
+                        .engine_roots
+                        .clone();
+                    build_effective_locks(block, &strict_paths, &ir.engine_id, &engine_roots)
+                };
+                let _guard = locks.acquire(&effective_locks);
+                if !wait_reads.is_empty() {
+                    locks.wait_if_strict_locked(&wait_reads);
                 }
 
-                // 3. Clone working copy & protection metadata from Object Graph (Step 4)
+                // 3. Clone working copy, protection metadata, and latest FuncRegistry (Step 4)
                 let (working_copy, const_paths, frozen_paths) = {
                     let g = graph.read().expect("object graph poisoned");
                     (g.clone_working_copy(), g.const_paths(), g.frozen_paths())
                 };
+                let funcs_snapshot = funcs.read().expect("func registry poisoned").clone();
 
                 // 4. Execute block (Step 5) via selected backend (Interpreter or LLVM JIT)
                 match execute_block_with_mode(
@@ -309,11 +426,12 @@ pub fn run_program(
                             }
                         }
 
-                        // 5. Attach outputs, deletions, const & freeze state to Object Graph (Step 6)
+                        // 5. Attach outputs, deletions, const, strict & freeze state to Object Graph (Step 6)
                         if !res.changes.is_empty()
                             || !res.deleted.is_empty()
                             || res.frozen_changed
                             || !res.new_consts.is_empty()
+                            || !res.new_stricts.is_empty()
                         {
                             let pairs: Vec<(String, Value)> = res
                                 .changes
@@ -336,6 +454,9 @@ pub fn run_program(
                                 for cp in res.new_consts {
                                     g.mark_const(cp);
                                 }
+                                for sp in res.new_stricts {
+                                    g.mark_strict(sp);
+                                }
                                 if !res.changes.is_empty()
                                     || !res.deleted.is_empty()
                                     || res.frozen_changed
@@ -354,6 +475,15 @@ pub fn run_program(
                             dl[block.id] = deleted_list;
                             let mut fr = block_freezes.lock().expect("freezes mutex poisoned");
                             fr[block.id] = freeze_diffs;
+                        }
+                        if !res.new_module_funcs.is_empty()
+                            || !res.new_module_func_origins.is_empty()
+                            || !res.new_loaded_includes.is_empty()
+                        {
+                            let mut reg = funcs.write().expect("func registry poisoned");
+                            reg.module_funcs.extend(res.new_module_funcs);
+                            reg.module_func_origins.extend(res.new_module_func_origins);
+                            reg.loaded_includes.extend(res.new_loaded_includes);
                         }
                         if !res.stdout.is_empty() {
                             let mut outs = block_stdouts.lock().expect("stdout mutex poisoned");
@@ -431,4 +561,157 @@ pub fn run_program(
         attached_deletes: all_deleted,
         attached_freezes: all_freezes,
     })
+}
+
+fn eval_const_init_expr(expr: &Expr) -> Option<Value> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(n)) => Some(Value::Int(*n)),
+        ExprKind::Literal(Literal::Float(f)) => Some(Value::Float(*f)),
+        ExprKind::Literal(Literal::String(s)) => Some(Value::String(s.clone())),
+        ExprKind::Literal(Literal::Bool(b)) => Some(Value::Bool(*b)),
+        ExprKind::Unary {
+            op: UnaryOp::Plus,
+            expr: inner,
+        } => eval_const_init_expr(inner),
+        ExprKind::Unary {
+            op: UnaryOp::Minus,
+            expr: inner,
+        } => match eval_const_init_expr(inner)? {
+            Value::Int(n) => n.checked_neg().map(Value::Int),
+            Value::Float(f) => Some(Value::Float(-f)),
+            _ => None,
+        },
+        ExprKind::Array(elems) => {
+            let mut vals = Vec::with_capacity(elems.len());
+            for e in elems {
+                vals.push(eval_const_init_expr(e)?);
+            }
+            Some(Value::Array(vals))
+        }
+        _ => None,
+    }
+}
+
+fn parent_boundary_of(path: &str) -> &str {
+    match path.rsplit_once('.') {
+        Some((parent, _)) => parent,
+        None => path,
+    }
+}
+
+fn resolve_strict_candidate(
+    raw: &str,
+    engine_id: &str,
+    engine_roots: &BTreeSet<String>,
+) -> String {
+    let eng_prefix = format!("mutonse.{engine_id}.");
+    if let Some(after_eng) = raw.strip_prefix(&eng_prefix) {
+        if let Some((_sid, rest)) = after_eng.split_once('.') {
+            let root = rest.split('.').next().unwrap_or("");
+            if engine_roots.contains(root) {
+                return format!("{eng_prefix}{rest}");
+            }
+        }
+        return raw.to_string();
+    }
+    let root = raw.split('.').next().unwrap_or("");
+    if engine_roots.contains(root) {
+        return format!("{eng_prefix}{raw}");
+    }
+    raw.to_string()
+}
+
+/// Merge static `block.lock_targets` with runtime `strict_paths` (ADR-018, #26).
+/// Returns `(effective_locks, remaining_non_strict_read_paths)`.
+///
+/// - Any read/write to a known `strict var` gets a variable-level `LockMode::Strict` lock
+///   (with parent intention lock), unless its parent boundary is already exclusively write-locked
+///   by this same block (preventing self-deadlock between parent exclusive write and intention).
+/// - Short references to `public` / `protected` engine-root boundaries are normalized using
+///   `engine_roots` so cross-script reads always lock the owning strict variable.
+/// - Dynamic accesses (`obj[key]`) conservatively lock every known `strict var` under that base.
+/// - Paths already covered by this block's own `Strict` or warded `Write` lock are excluded from
+///   `wait_if_strict_locked` so a block never waits on its own lock.
+pub(crate) fn build_effective_locks(
+    block: &IrBlock,
+    strict_paths: &BTreeSet<String>,
+    engine_id: &str,
+    engine_roots: &BTreeSet<String>,
+) -> (Vec<LockTarget>, Vec<String>) {
+    let mut lock_map: BTreeMap<String, (bool, LockMode)> = BTreeMap::new();
+    let mut warded_write_parents: BTreeSet<String> = BTreeSet::new();
+
+    for t in &block.lock_targets {
+        if t.warding && t.mode == LockMode::Write {
+            warded_write_parents.insert(t.target_path.clone());
+        }
+        lock_map.insert(t.target_path.clone(), (t.warding, t.mode));
+    }
+
+    let mut strict_to_add: BTreeSet<String> = BTreeSet::new();
+    if !strict_paths.is_empty() {
+        for p in block.inputs.iter().chain(block.outputs.iter()) {
+            if strict_paths.contains(p) {
+                strict_to_add.insert(p.clone());
+            } else {
+                let norm = resolve_strict_candidate(p, engine_id, engine_roots);
+                if strict_paths.contains(&norm) {
+                    strict_to_add.insert(norm);
+                }
+            }
+        }
+        for base in &block.dynamic_bases {
+            let norm_base = resolve_strict_candidate(base, engine_id, engine_roots);
+            for b in [base.as_str(), norm_base.as_str()] {
+                let base_dot = format!("{b}.");
+                for sp in strict_paths {
+                    if sp == b || sp.starts_with(&base_dot) {
+                        strict_to_add.insert(sp.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut own_strict_paths: BTreeSet<String> = BTreeSet::new();
+    for sp in strict_to_add {
+        let parent = parent_boundary_of(&sp);
+        if warded_write_parents.contains(parent) {
+            // Parent boundary is already exclusively write-locked by this block
+            own_strict_paths.insert(sp);
+            continue;
+        }
+        lock_map.insert(sp.clone(), (false, LockMode::Strict));
+        own_strict_paths.insert(sp);
+    }
+
+    let effective_locks: Vec<LockTarget> = lock_map
+        .into_iter()
+        .map(|(target_path, (warding, mode))| LockTarget {
+            target_path,
+            warding,
+            mode,
+        })
+        .collect();
+
+    let wait_reads: Vec<String> = block
+        .inputs
+        .iter()
+        .filter(|p| {
+            let parent = parent_boundary_of(p);
+            !own_strict_paths.contains(*p)
+                && !warded_write_parents.contains(parent)
+                && !matches!(lock_map_mode(&effective_locks, p), Some(LockMode::Strict))
+        })
+        .cloned()
+        .collect();
+
+    (effective_locks, wait_reads)
+}
+
+fn lock_map_mode(locks: &[LockTarget], path: &str) -> Option<LockMode> {
+    locks
+        .iter()
+        .find(|t| t.target_path == path)
+        .map(|t| t.mode)
 }

@@ -1,0 +1,5 @@
+// 目的: import は func や制御文のブロックの中では構文エラーになること（ADR-003 改訂 2026-12-19）
+// 状態: PASS
+func f() {
+    import muton.str;
+}

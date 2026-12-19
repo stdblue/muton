@@ -2,6 +2,7 @@
 //!
 //! Runtime environment for muton : The Multi-Threaded Object Notation.
 
+mod admin_ls;
 pub mod auth;
 pub mod config;
 pub mod event_log;
@@ -83,6 +84,7 @@ impl From<RuntimeError> for EngineError {
 pub struct RunOutput {
     pub stdout: String,
     pub stderr: String,
+    pub warnings: Vec<String>,
     pub executed_blocks: usize,
     pub ir: IrProgram,
     pub anonymous_result: Option<(String, Value)>,
@@ -395,6 +397,11 @@ impl Engine {
         self.stdio.set_stdin_str(input);
     }
 
+    /// Enable immediate flushing of `stdout` / `stderr` directly to process streams (#13).
+    pub fn enable_live_stdio(&self) {
+        self.stdio.enable_live_stream();
+    }
+
     /// Add a directory to the `.mtn` module import search path.
     pub fn add_search_path(&self, path: impl Into<PathBuf>) {
         self.search_paths
@@ -434,7 +441,28 @@ impl Engine {
             )?;
         }
         let base_dir = path.parent().map(Path::to_path_buf);
-        self.run_source_with_header(&source, base_dir.as_deref(), header)
+        let canonical = fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        let default_sid = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|stem| {
+                let cleaned: String = stem
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                cleaned
+            })
+            .filter(|s| !s.is_empty());
+        self.run_source_with_header_and_origin(
+            &source,
+            base_dir.as_deref(),
+            header,
+            Some(&canonical),
+            default_sid,
+        )
     }
 
     /// Parse, lower to Block IR, and execute a muton script across the multi-threaded scheduler.
@@ -453,23 +481,46 @@ impl Engine {
             muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
                 .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
         }
-        self.run_source_with_header(source, base_dir, header)
+        self.run_source_with_header_and_origin(source, base_dir, header, None, None)
     }
 
-    fn run_source_with_header(
+    fn run_source_with_header_and_origin(
         &self,
         source: &str,
         base_dir: Option<&Path>,
         header: muton_lang::header::FileHeader,
+        source_file: Option<&str>,
+        default_sid: Option<String>,
     ) -> Result<RunOutput, EngineError> {
-        let program = muton_lang::parse(source)?;
+        let mut program = muton_lang::parse(source)?;
+        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+            .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
         let sid = header
             .boundary
+            .or(default_sid)
             .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)));
-        let ir = muton_lang::ir::lower_to_ir(&program, &self.id, &sid);
+        let ir = muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, &sid, header.warding);
+        let mut warnings = ir.warnings.clone();
+        let mut include_stack = Vec::new();
+        if let Some(sf) = source_file {
+            include_stack.push(sf.to_string());
+        }
+        let mut prevalidated = std::collections::HashMap::new();
+        self.prevalidate_includes_program(
+            &program,
+            base_dir,
+            &mut include_stack,
+            &mut prevalidated,
+            &mut warnings,
+        )?;
+        {
+            let mut reg = self.funcs.write().expect("func registry poisoned");
+            reg.prevalidated_includes.extend(prevalidated);
+            reg.active_base_dir = base_dir.map(Path::to_path_buf);
+        }
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, base_dir, &mut loading)?;
-        let res = scheduler::run_program(
+        let res = scheduler::run_program_with_origin(
             &ir,
             &self.graph,
             &self.locks,
@@ -477,15 +528,25 @@ impl Engine {
             &self.stdio,
             self.mode,
             &self.anon_counter,
+            source_file,
         )?;
         self.propagate_changes(
             &res.attached_changes,
             &res.attached_deletes,
             &res.attached_freezes,
         );
+        let mut stderr = res.stderr;
+        for w in &warnings {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(w);
+            stderr.push('\n');
+        }
         Ok(RunOutput {
             stdout: res.stdout,
-            stderr: res.stderr,
+            stderr,
+            warnings,
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
@@ -501,9 +562,27 @@ impl Engine {
             muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
                 .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
         }
-        let program = muton_lang::parse(source)?;
+        let mut program = muton_lang::parse(source)?;
+        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+            .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
         let boundary = header.boundary.as_deref().unwrap_or("repl");
-        let ir = muton_lang::ir::lower_to_ir(&program, &self.id, boundary);
+        let ir =
+            muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, boundary, header.warding);
+        let mut warnings = ir.warnings.clone();
+        let mut include_stack = Vec::new();
+        let mut prevalidated = std::collections::HashMap::new();
+        self.prevalidate_includes_program(
+            &program,
+            None,
+            &mut include_stack,
+            &mut prevalidated,
+            &mut warnings,
+        )?;
+        {
+            let mut reg = self.funcs.write().expect("func registry poisoned");
+            reg.prevalidated_includes.extend(prevalidated);
+            reg.active_base_dir = None;
+        }
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, None, &mut loading)?;
         let res = scheduler::run_program(
@@ -520,13 +599,274 @@ impl Engine {
             &res.attached_deletes,
             &res.attached_freezes,
         );
+        let mut stderr = res.stderr;
+        for w in &warnings {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(w);
+            stderr.push('\n');
+        }
         Ok(RunOutput {
             stdout: res.stdout,
-            stderr: res.stderr,
+            stderr,
+            warnings,
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
         })
+    }
+
+    /// Pre-validate all `warding` / `unwarded <name> "<path>";` includes recursively before
+    /// executing a single statement (ADR-004 / ADR-015 5.4, 5.6).
+    fn prevalidate_includes_program(
+        &self,
+        program: &muton_lang::ast::Program,
+        base_dir: Option<&Path>,
+        stack: &mut Vec<String>,
+        cache: &mut std::collections::HashMap<String, executor::PrevalidatedInclude>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), EngineError> {
+        let mut seen = std::collections::HashMap::new();
+        for item in &program.items {
+            self.prevalidate_includes_item(item, base_dir, stack, cache, warnings, &mut seen)?;
+        }
+        Ok(())
+    }
+
+    fn prevalidate_includes_item(
+        &self,
+        item: &muton_lang::ast::Item,
+        base_dir: Option<&Path>,
+        stack: &mut Vec<String>,
+        cache: &mut std::collections::HashMap<String, executor::PrevalidatedInclude>,
+        warnings: &mut Vec<String>,
+        block_seen: &mut std::collections::HashMap<String, String>,
+    ) -> Result<(), EngineError> {
+        use muton_lang::ast::Item;
+        match item {
+            Item::Module { items, .. } => {
+                let mut m_seen = std::collections::HashMap::new();
+                for sub in items {
+                    self.prevalidate_includes_item(sub, base_dir, stack, cache, warnings, &mut m_seen)?;
+                }
+            }
+            Item::Func(f) => {
+                let mut f_seen = std::collections::HashMap::new();
+                for s in &f.body {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut f_seen)?;
+                }
+            }
+            Item::Stmt(s) => {
+                self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, block_seen)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn prevalidate_includes_stmt(
+        &self,
+        stmt: &muton_lang::ast::Stmt,
+        base_dir: Option<&Path>,
+        stack: &mut Vec<String>,
+        cache: &mut std::collections::HashMap<String, executor::PrevalidatedInclude>,
+        warnings: &mut Vec<String>,
+        block_seen: &mut std::collections::HashMap<String, String>,
+    ) -> Result<(), EngineError> {
+        use muton_lang::ast::{SpaceKind, Stmt};
+        match stmt {
+            Stmt::Include {
+                kind, name, path, ..
+            } => {
+                let resolved = match base_dir {
+                    Some(dir) => dir.join(path),
+                    None => PathBuf::from(path),
+                };
+                let canonical = fs::canonicalize(&resolved).map_err(|e| {
+                    EngineError::Runtime(RuntimeError::with_code(
+                        "io.not_found",
+                        format!(
+                            "script include file '{path}' not found ({}): {e}",
+                            resolved.display()
+                        ),
+                    ))
+                })?;
+                let canonical_str = canonical.to_string_lossy().to_string();
+
+                let name_key = name.join(".");
+                if let Some(prev_path) = block_seen.get(&name_key) {
+                    if prev_path != &canonical_str {
+                        return Err(EngineError::Runtime(RuntimeError::with_code(
+                            "name.collision",
+                            format!(
+                                "name collision: '{name_key}' included with conflicting paths '{prev_path}' and '{canonical_str}'"
+                            ),
+                        )));
+                    }
+                } else {
+                    block_seen.insert(name_key.clone(), canonical_str.clone());
+                }
+
+                if stack.contains(&canonical_str) {
+                    return Err(EngineError::Runtime(RuntimeError::with_code(
+                        "include.circular",
+                        format!(
+                            "circular script include detected: {} -> {}",
+                            stack.join(" -> "),
+                            canonical.display()
+                        ),
+                    )));
+                }
+
+                let (sub_prog, sub_warding, sub_base) = if let Some(existing) =
+                    cache.get(&canonical_str)
+                {
+                    (
+                        existing.program.clone(),
+                        existing.warding,
+                        existing.base_dir.clone(),
+                    )
+                } else {
+                    let bytes = fs::read(&canonical).map_err(|e| {
+                        EngineError::Runtime(RuntimeError::with_code(
+                            "io.not_found",
+                            format!(
+                                "failed to read script include '{}': {e}",
+                                canonical.display()
+                            ),
+                        ))
+                    })?;
+                    let (hdr, src) =
+                        muton_lang::header::parse_header_bytes(&bytes).map_err(|e| {
+                            EngineError::Runtime(RuntimeError::new(format!(
+                                "{}: {e}",
+                                canonical.display()
+                            )))
+                        })?;
+                    if let Some(ref req_ver) = hdr.version {
+                        muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
+                            .map_err(|e| {
+                                EngineError::Runtime(RuntimeError::new(format!(
+                                    "{}: {e}",
+                                    canonical.display()
+                                )))
+                            })?;
+                    }
+                    let mut parsed = muton_lang::parse(&src)?;
+                    muton_lang::alias::resolve_aliases_and_check_imports(&mut parsed).map_err(
+                        |e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())),
+                    )?;
+                    let child_base = canonical.parent().map(Path::to_path_buf);
+                    cache.insert(
+                        canonical_str.clone(),
+                        executor::PrevalidatedInclude {
+                            canonical_path: canonical_str.clone(),
+                            base_dir: child_base.clone(),
+                            program: parsed.clone(),
+                            warding: hdr.warding,
+                        },
+                    );
+                    (parsed, hdr.warding, child_base)
+                };
+
+                // Emit warning when caller's include granularity disagrees with target file header (#25 / #27)
+                if let Some(hdr_kind) = sub_warding {
+                    if hdr_kind != *kind {
+                        let caller_s = if *kind == SpaceKind::Warding {
+                            "warding"
+                        } else {
+                            "unwarded"
+                        };
+                        let hdr_s = if hdr_kind == SpaceKind::Warding {
+                            "warding"
+                        } else {
+                            "unwarded"
+                        };
+                        warnings.push(format!(
+                            "warning: include '{name_key}' specifies '{caller_s}', overriding header '//! muton:{hdr_s}' in '{path}'"
+                        ));
+                    }
+                }
+
+                stack.push(canonical_str);
+                self.prevalidate_includes_program(
+                    &sub_prog,
+                    sub_base.as_deref(),
+                    stack,
+                    cache,
+                    warnings,
+                )?;
+                stack.pop();
+            }
+            Stmt::If {
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                // Exclusive branches may bind the same `<name>` to different paths (ADR-015 5.6)
+                let mut then_seen = block_seen.clone();
+                for s in then_body {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut then_seen)?;
+                }
+                for (_, body) in else_ifs {
+                    let mut ei_seen = block_seen.clone();
+                    for s in body {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut ei_seen)?;
+                    }
+                }
+                if let Some(eb) = else_body {
+                    let mut el_seen = block_seen.clone();
+                    for s in eb {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut el_seen)?;
+                    }
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    let mut c_seen = block_seen.clone();
+                    for s in &c.body {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut c_seen)?;
+                    }
+                }
+                if let Some(db) = default {
+                    let mut d_seen = block_seen.clone();
+                    for s in db {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut d_seen)?;
+                    }
+                }
+            }
+            Stmt::Block { stmts, .. }
+            | Stmt::Loop { body: stmts, .. }
+            | Stmt::While { body: stmts, .. }
+            | Stmt::DoWhile { body: stmts, .. }
+            | Stmt::For { body: stmts, .. }
+            | Stmt::ForEach { body: stmts, .. } => {
+                let mut inner_seen = block_seen.clone();
+                for s in stmts {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut inner_seen)?;
+                }
+            }
+            Stmt::TryRecover {
+                body,
+                recover_body,
+                ..
+            } => {
+                let mut b_seen = block_seen.clone();
+                for s in body {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut b_seen)?;
+                }
+                if let Some(rb) = recover_body {
+                    let mut r_seen = block_seen.clone();
+                    for s in rb {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut r_seen)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn resolve_imports(
@@ -575,7 +915,10 @@ impl Engine {
                                 )))
                             })?;
                     }
-                    let prog = muton_lang::parse(&src)?;
+                    let mut prog = muton_lang::parse(&src)?;
+                    muton_lang::alias::resolve_aliases_and_check_imports(&mut prog).map_err(
+                        |e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())),
+                    )?;
                     let boundary = header.boundary.as_deref().unwrap_or(&mod_name);
                     let ir = muton_lang::ir::lower_to_ir(&prog, &self.id, boundary);
                     let child_base = file_path.parent();
@@ -1012,24 +1355,14 @@ impl Engine {
         match parts[0] {
             "id" => out.push_str(&format!("{}\n", self.id)),
             "objects" | "ls" => {
+                let opts = admin_ls::parse_ls_args(&parts[1..])?;
                 let snap = self.snapshot();
-                if snap.is_empty() {
-                    out.push_str("(no objects)\n");
-                } else {
-                    for (path, val) in snap {
-                        match self.visibility(&path) {
-                            muton_lang::ast::Visibility::Public => {
-                                out.push_str(&format!("  [public] {path} = {val}\n"))
-                            }
-                            muton_lang::ast::Visibility::Protected => {
-                                out.push_str(&format!("  [protected] {path} = {val}\n"))
-                            }
-                            muton_lang::ast::Visibility::Private => {
-                                out.push_str(&format!("  {path} = {val}\n"))
-                            }
-                        }
-                    }
-                }
+                out.push_str(&admin_ls::render_ls(&snap, &opts, |p| self.visibility(p)));
+            }
+            "count" => {
+                let base = admin_ls::parse_count_args(&parts[1..])?;
+                let snap = self.snapshot();
+                out.push_str(&format!("{}\n", admin_ls::count_under(&snap, &base)));
             }
             "graph" | "history" => {
                 for (id, label, is_cur) in self.history_summary() {
@@ -1288,8 +1621,28 @@ impl Engine {
             .expect("object graph poisoned")
             .clone_working_copy();
         let funcs_snapshot = self.funcs.read().expect("func registry poisoned").clone();
+        let resolved_target = if !target_path.starts_with("mutonse.")
+            && !funcs_snapshot.shared_roots.contains(target_path.split('.').next().unwrap_or(""))
+        {
+            let engine_target = format!("mutonse.{}.{target_path}", self.id);
+            let engine_dot = format!("{engine_target}.");
+            let exists_under_engine = working_copy
+                .keys()
+                .any(|k| k == &engine_target || k.starts_with(&engine_dot))
+                || funcs_snapshot
+                    .module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &engine_target);
+            if exists_under_engine {
+                engine_target
+            } else {
+                target_path.to_string()
+            }
+        } else {
+            target_path.to_string()
+        };
         let (val, changes) = executor::execute_direct_message(
-            target_path,
+            &resolved_target,
             selector,
             args,
             working_copy,
@@ -1429,6 +1782,39 @@ impl Engine {
             remote_hlc
         } else {
             self.hlc.tick()
+        };
+
+        let resolved_remote_path;
+        let path = if !path.starts_with("mutonse.") {
+            let root_seg = path.split('.').next().unwrap_or("");
+            let is_shared_root = self
+                .funcs
+                .read()
+                .expect("func registry poisoned")
+                .shared_roots
+                .contains(root_seg);
+            if !is_shared_root {
+                let candidate = format!("mutonse.{}.{path}", self.id);
+                let g = self.graph.read().expect("object graph poisoned");
+                let snap = g.snapshot();
+                let parent_exists = snap.contains_key(&candidate)
+                    || candidate
+                        .rsplit_once('.')
+                        .is_some_and(|(parent, _)| {
+                            let pd = format!("{parent}.");
+                            snap.keys().any(|k| k == parent || k.starts_with(&pd))
+                        });
+                if parent_exists {
+                    resolved_remote_path = candidate;
+                    resolved_remote_path.as_str()
+                } else {
+                    path
+                }
+            } else {
+                path
+            }
+        } else {
+            path
         };
 
         let (applied, is_shared) = {
@@ -1828,9 +2214,10 @@ impl Engine {
             ));
         }
 
-        let old_repl_prefix = format!("mutonse.{}.repl.", snap.engine_id);
-        let new_repl_prefix = format!("mutonse.{}.repl.", self.id);
+        let old_engine_prefix = format!("mutonse.{}.", snap.engine_id);
+        let new_engine_prefix = format!("mutonse.{}.", self.id);
 
+        let mut restored_engine_roots = BTreeSet::new();
         let mut restored_objects = Vec::with_capacity(snap.objects.len());
         for entry in snap.objects {
             let val = entry
@@ -1843,15 +2230,30 @@ impl Engine {
                 2 => muton_lang::ast::Visibility::Public,
                 _ => muton_lang::ast::Visibility::Private,
             };
-            // Remap previous session's REPL-scoped variables to this engine's ID
+            // Remap previous session's engine-scoped paths (`mutonse.<old_id>.*`) to this engine's ID
             let remapped_path = if !snap.engine_id.is_empty()
-                && entry.path.starts_with(&old_repl_prefix)
+                && entry.path.starts_with(&old_engine_prefix)
             {
-                format!("{new_repl_prefix}{}", &entry.path[old_repl_prefix.len()..])
+                let rest = &entry.path[old_engine_prefix.len()..];
+                if matches!(
+                    vis,
+                    muton_lang::ast::Visibility::Public | muton_lang::ast::Visibility::Protected
+                ) {
+                    if let Some(root) = rest.split('.').next() {
+                        if !root.is_empty() && root != "repl" {
+                            restored_engine_roots.insert(root.to_string());
+                        }
+                    }
+                }
+                format!("{new_engine_prefix}{rest}")
             } else {
                 entry.path
             };
             restored_objects.push((remapped_path, val, vis));
+        }
+        if !restored_engine_roots.is_empty() {
+            let mut reg = self.funcs.write().expect("func registry poisoned");
+            reg.engine_roots.extend(restored_engine_roots);
         }
 
         let count = self
@@ -2006,7 +2408,7 @@ mod tests {
                 r#"
                 warding space.a { var x = 0; }
                 unwarded space.b { var y = 0; }
-                strict {
+                warding {
                     space.a.x = 42;
                 }
                 unwarded {
@@ -2016,22 +2418,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.executed_blocks, 2);
-        assert_eq!(engine.read("space.a.x"), Some(Value::Int(42)));
-        assert_eq!(engine.read("space.b.y"), Some(Value::Int(99)));
+        assert_eq!(
+            engine.read("mutonse.local.script_1.space.a.x"),
+            Some(Value::Int(42))
+        );
+        assert_eq!(
+            engine.read("mutonse.local.script_1.space.b.y"),
+            Some(Value::Int(99))
+        );
     }
 
     #[test]
     fn fail_fast_does_not_attach_on_division_by_zero() {
         let engine = Engine::new("local");
         engine
-            .run_source("safe.box { var v = 0; } { safe.box.v = 7; }")
+            .run_interactive("safe.box { var v = 0; } { safe.box.v = 7; }")
             .unwrap();
-        assert_eq!(engine.read("safe.box.v"), Some(Value::Int(7)));
+        assert_eq!(
+            engine.read("mutonse.local.repl.safe.box.v"),
+            Some(Value::Int(7))
+        );
 
-        let err = engine.run_source("{ safe.box.v = 100; safe.box.v = 1 / 0; }");
+        let err = engine.run_interactive("{ safe.box.v = 100; safe.box.v = 1 / 0; }");
         assert!(err.is_err());
         // Working copy was discarded without attaching -> original value 7 preserved!
-        assert_eq!(engine.read("safe.box.v"), Some(Value::Int(7)));
+        assert_eq!(
+            engine.read("mutonse.local.repl.safe.box.v"),
+            Some(Value::Int(7))
+        );
     }
 
     #[test]
@@ -2133,7 +2547,10 @@ mod tests {
             .run_source(&format!("{{ {mounted_count} = 100; }}"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("shared.space.count"), Some(Value::Int(100)));
+        assert_eq!(
+            engine_a.read(&format!("mutonse.{}.shared.space.count", engine_a.id)),
+            Some(Value::Int(100))
+        );
 
         // 3. Declaring a brand-new qualified `var` inside Engine A's `public` module from Engine B
         let new_remote_var = format!("mutonse.{}.shared.space.added", engine_a.id);
@@ -2141,8 +2558,8 @@ mod tests {
             .run_source(&format!("var {new_remote_var} = 777;"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("shared.space.added"), Some(Value::Int(777)));
-        assert!(engine_a.is_public("shared.space.added"));
+        assert_eq!(engine_a.read(&new_remote_var), Some(Value::Int(777)));
+        assert!(engine_a.is_public(&new_remote_var));
 
         // 4. `protected` module allows reading/writing existing variable, but FORBIDS adding a new variable
         let guarded_val = format!("mutonse.{}.guarded.box.value", engine_a.id);
@@ -2151,14 +2568,14 @@ mod tests {
             .run_source(&format!("{{ {guarded_val} = 55; }}"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("guarded.box.value"), Some(Value::Int(55)));
+        assert_eq!(engine_a.read(&guarded_val), Some(Value::Int(55)));
 
         let forbidden_ext = format!("mutonse.{}.guarded.box.injected", engine_a.id);
         engine_b
             .run_source(&format!("var {forbidden_ext} = 999;"))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert_eq!(engine_a.read("guarded.box.injected"), None);
+        assert_eq!(engine_a.read(&forbidden_ext), None);
     }
 
     #[test]
@@ -2185,8 +2602,8 @@ mod tests {
         assert_eq!(
             ls_out.anonymous_result.map(|(_, v)| v),
             Some(Value::Array(vec![
-                Value::String("SampleA.x".to_string()),
-                Value::String("SampleA.y".to_string()),
+                Value::String("mutonse.local.repl.SampleA.x".to_string()),
+                Value::String("mutonse.local.repl.SampleA.y".to_string()),
             ]))
         );
     }
@@ -2218,8 +2635,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.stdout, "42,7,12");
-        assert_eq!(engine.read("SampleB.count"), Some(Value::Int(12)));
-        assert!(engine.is_public("SampleB.count"));
+        assert_eq!(
+            engine.read("mutonse.local.SampleB.count"),
+            Some(Value::Int(12))
+        );
+        assert!(engine.is_public("mutonse.local.SampleB.count"));
     }
 
     #[test]
@@ -2668,18 +3088,37 @@ mod tests {
         assert_eq!(restored, 4);
 
         // Module objects and their visibility / public namespaces are preserved
-        assert_eq!(engine2.read("App.count"), Some(Value::Int(42)));
+        let app_prefix = format!("mutonse.{}.App", engine2.id);
+        let vault_prefix = format!("mutonse.{}.Vault", engine2.id);
+        let snap = engine2.snapshot();
+        let app_count_key = snap
+            .keys()
+            .find(|k| k.ends_with(".App.count"))
+            .unwrap()
+            .clone();
+        let app_title_key = snap
+            .keys()
+            .find(|k| k.ends_with(".App.title"))
+            .unwrap()
+            .clone();
+        let vault_secret_key = snap
+            .keys()
+            .find(|k| k.ends_with(".Vault.secret"))
+            .unwrap()
+            .clone();
+        let _ = (app_prefix, vault_prefix);
+        assert_eq!(engine2.read(&app_count_key), Some(Value::Int(42)));
         assert_eq!(
-            engine2.read("App.title"),
+            engine2.read(&app_title_key),
             Some(Value::String("hello muton".to_string()))
         );
-        assert_eq!(engine2.read("Vault.secret"), Some(Value::Int(999)));
+        assert_eq!(engine2.read(&vault_secret_key), Some(Value::Int(999)));
         assert_eq!(
-            engine2.visibility("App.count"),
+            engine2.visibility(&app_count_key),
             muton_lang::ast::Visibility::Public
         );
         assert_eq!(
-            engine2.visibility("Vault.secret"),
+            engine2.visibility(&vault_secret_key),
             muton_lang::ast::Visibility::Protected
         );
 
@@ -2740,11 +3179,11 @@ mod tests {
         let out = engine.run_source(&script).unwrap();
         assert_eq!(out.stdout, "42,true,3.5,42,42");
         assert_eq!(
-            engine.read("FromTxt.name"),
+            engine.read("mutonse.local.script_1.FromTxt.name"),
             Some(Value::String("Hello\nmuton".to_string()))
         );
         assert_eq!(
-            engine.read("FromBin.name"),
+            engine.read("mutonse.local.script_1.FromBin.name"),
             Some(Value::String("Hello\nmuton".to_string()))
         );
 
@@ -2799,12 +3238,12 @@ mod tests {
             .run_interactive(r#"stdout << User:remove("role") << "," << User:has("role");"#)
             .unwrap();
         assert_eq!(rem_out.stdout, "true,false");
-        assert_eq!(engine.read("User.role"), None);
+        assert_eq!(engine.read("mutonse.local.repl.User.role"), None);
 
         // Undo restores the deleted key!
         assert!(engine.undo());
         assert_eq!(
-            engine.read("User.role"),
+            engine.read("mutonse.local.repl.User.role"),
             Some(Value::String("admin".to_string()))
         );
 
@@ -2899,12 +3338,15 @@ mod tests {
             r#"{"age":30,"name":"Alice","profile":{"email":"alice@example.com"}}"#
         );
         assert_eq!(
-            engine.read("CloneUser.name"),
+            engine.read("mutonse.local.repl.CloneUser.name"),
             Some(Value::String("Alice".to_string()))
         );
-        assert_eq!(engine.read("CloneUser.age"), Some(Value::Int(30)));
         assert_eq!(
-            engine.read("CloneUser.profile.email"),
+            engine.read("mutonse.local.repl.CloneUser.age"),
+            Some(Value::Int(30))
+        );
+        assert_eq!(
+            engine.read("mutonse.local.repl.CloneUser.profile.email"),
             Some(Value::String("alice@example.com".to_string()))
         );
 
@@ -2966,7 +3408,7 @@ mod tests {
 
                 try {
                     Account.balance = 9999;
-                    stdout << "SHOULD_BE_ROLLED_BACK";
+                    stdout << "BEFORE_ERR|";
                     var boom = 10 / 0;
                 } recover (err) {
                     Account.status = "recovered";
@@ -2975,10 +3417,14 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(out1.stdout, "100|recovered|1");
-        assert_eq!(engine.read("Account.balance"), Some(Value::Int(100)));
+        // ADR-019: engine state rolls back, stdout is NOT rolled back
+        assert_eq!(out1.stdout, "BEFORE_ERR|100|recovered|1");
         assert_eq!(
-            engine.read("Account.status"),
+            engine.read("mutonse.local.repl.Account.balance"),
+            Some(Value::Int(100))
+        );
+        assert_eq!(
+            engine.read("mutonse.local.repl.Account.status"),
             Some(Value::String("recovered".to_string()))
         );
 
@@ -2996,7 +3442,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out2.stdout, "100|1|false|-1");
-        assert_eq!(engine.read("Account.balance"), Some(Value::Int(100)));
+        assert_eq!(
+            engine.read("mutonse.local.repl.Account.balance"),
+            Some(Value::Int(100))
+        );
 
         // `retry(2)` without `recover` fails fast after 1 attempt for non-retryable error
         let err_no_recover = engine.run_interactive("retry(2) { var x = 1 / 0; }");
@@ -3060,7 +3509,7 @@ mod tests {
                 State { var n = 10; }
                 retry(5) {
                     State.n = 999;
-                    stdout << "ROLLED_BACK";
+                    stdout << "BEFORE_BAIL|";
                     bail 7, "give up";
                 } recover (err) {
                     stdout << State.n << "|" << err.attempts << "|" << err.code << "|" << err.user_code << "|" << err.message;
@@ -3068,8 +3517,12 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(out2.stdout, "10|1|user.bailed|7|give up");
-        assert_eq!(engine.read("State.n"), Some(Value::Int(10)));
+        // ADR-019: engine state rolls back, stdout is NOT rolled back
+        assert_eq!(out2.stdout, "BEFORE_BAIL|10|1|user.bailed|7|give up");
+        assert_eq!(
+            engine.read("mutonse.local.repl.State.n"),
+            Some(Value::Int(10))
+        );
 
         // 3. `bail` propagates across `func` boundaries to the enclosing `try` / `recover`
         let out3 = engine
@@ -4164,15 +4617,18 @@ stdout << c << "|" << d << "|" << e << endl;
         let id_out = client.exec_command("id").await.unwrap();
         assert_eq!(id_out.trim(), "srv_attach");
 
-        let ls_out = client.exec_command("ls").await.unwrap();
-        assert!(ls_out.contains("[public] app.count = 42"), "ls_out={ls_out}");
+        let ls_out = client.exec_command("ls mutonse.srv_attach.app").await.unwrap();
+        assert!(
+            ls_out.contains("[public] mutonse.srv_attach.app.count = 42"),
+            "ls_out={ls_out}"
+        );
 
         // 4. `:undo` over gRPC rolls back the remote Object Graph cleanly
         let undo_out = client.exec_command("undo").await.unwrap();
         assert!(undo_out.contains("undone"));
-        let ls_after_undo = client.exec_command("ls").await.unwrap();
+        let ls_after_undo = client.exec_command("ls mutonse.srv_attach.app").await.unwrap();
         assert!(
-            ls_after_undo.contains("[public] app.count = 10"),
+            ls_after_undo.contains("[public] mutonse.srv_attach.app.count = 10"),
             "ls_after_undo={ls_after_undo}"
         );
 
@@ -4216,8 +4672,14 @@ stdout << c << "|" << d << "|" << e << endl;
             .unwrap();
         assert_eq!(out.stdout, "via-pipe");
 
-        let ls = client.exec_command("ls").await.unwrap();
-        assert!(ls.contains("[public] pipe_obj.msg = via-pipe"), "ls={ls}");
+        let ls = client
+            .exec_command(&format!("ls mutonse.{pipe_id}.pipe_obj"))
+            .await
+            .unwrap();
+        assert!(
+            ls.contains(&format!("[public] mutonse.{pipe_id}.pipe_obj.msg = via-pipe")),
+            "ls={ls}"
+        );
 
         server_handle.abort();
     }
@@ -4347,7 +4809,7 @@ stdout << c << "|" << d << "|" << e << endl;
             other => panic!("expected string, got {other:?}"),
         };
         assert!(uml_str.contains("classDiagram"), "got:\n{uml_str}");
-        assert!(uml_str.contains("class app[\"app\"]"), "got:\n{uml_str}");
+        assert!(uml_str.contains("class mutonse_e_test123_app"), "got:\n{uml_str}");
         assert!(uml_str.contains("+count : Int"), "got:\n{uml_str}");
         assert!(uml_str.contains("+:inc()"), "got:\n{uml_str}");
 
@@ -4361,7 +4823,7 @@ stdout << c << "|" << d << "|" << e << endl;
             other => panic!("expected string, got {other:?}"),
         };
         assert!(puml.contains("@startuml"), "got:\n{puml}");
-        assert!(puml.contains("object \"app\""), "got:\n{puml}");
+        assert!(puml.contains("object \"mutonse.e_test123.app\""), "got:\n{puml}");
 
         // 3. Boundary-scoped `:ir` and engine-id shorthand `e_test123:ir;`
         let out = engine.run_interactive("app:ir;").unwrap();
@@ -4393,6 +4855,53 @@ stdout << c << "|" << d << "|" << e << endl;
 
         let cmd_ir = rt.block_on(engine.execute_admin_command(":ir")).unwrap();
         assert!(cmd_ir.contains("// muton Block IR"), "got:\n{cmd_ir}");
+    }
+
+    #[test]
+    fn admin_ls_path_depth_long_and_count() {
+        let engine = Arc::new(Engine::new("ls_args"));
+        engine
+            .run_interactive(
+                r#"
+                warding bank { var alice = 10; var bob = 20; }
+                warding bank.vault { var gold = 5; var silver = 7; }
+                var note = "0123456789012345678901234567890123456789012345678901234567890123456789";
+                "#,
+            )
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let run = |cmd: &str| rt.block_on(engine.execute_admin_command(cmd));
+
+        // 既定: 1 階層だけ。すべて mutonse.ls_args 配下に置かれる
+        let top = run(":ls").unwrap();
+        assert!(top.contains("mutonse/ (1)"), "top={top}");
+        let script = run(":ls mutonse.ls_args.repl").unwrap();
+        assert!(script.contains("mutonse.ls_args.repl.note = 0123"), "script={script}");
+        assert!(script.contains("... (+10 chars)"), "script={script}");
+        assert!(script.contains("mutonse.ls_args.repl.bank/ (3)"), "script={script}");
+
+        // パス指定（mutonse:ls 形式・末尾 ; も可）
+        let bank = run("mutonse:ls mutonse.ls_args.repl.bank;").unwrap();
+        assert!(bank.contains("mutonse.ls_args.repl.bank.alice = 10"), "bank={bank}");
+        assert!(bank.contains("mutonse.ls_args.repl.bank.vault/ (2)"), "bank={bank}");
+
+        // -R で全展開、-l で値を切り詰めない
+        let all = run(":ls -R -l").unwrap();
+        assert!(all.contains("mutonse.ls_args.repl.bank.vault.gold = 5"), "all={all}");
+        assert!(all.contains("0123456789012345678901234567890123456789012345678901234567890123456789"));
+        let d2 = run(":objects --depth 5").unwrap();
+        assert!(d2.contains("bank.vault/ (2)") && d2.contains("bank.bob = 20"), "d2={d2}");
+
+        // :count は配下の値の数（スクリプト側 bank:count と同じ）
+        assert_eq!(run(":count mutonse.ls_args.repl.bank").unwrap().trim(), "4");
+        assert_eq!(run(":count mutonse.ls_args.repl.bank.vault").unwrap().trim(), "2");
+        assert_eq!(run(":count nope").unwrap().trim(), "0");
+        let script_count = engine.run_interactive("stdout << bank:count;").unwrap();
+        assert_eq!(script_count.stdout, "4");
+
+        // 不正な引数は使い方を返す
+        assert!(run(":ls --limit 10").unwrap_err().contains("usage: :ls"));
+        assert!(run(":count a b").unwrap_err().contains("usage: :count"));
     }
 
     #[test]
@@ -4877,5 +5386,559 @@ stdout << c << "|" << d << "|" << e << endl;
             assert_eq!(out.stdout, "5a");
         }
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn issue_27_and_25_script_include_prevalidation_warning_nesting_and_lifetime() {
+        let dir = std::env::temp_dir().join(format!("muton_inc_{}", Engine::generate_id()));
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        // Nested include: `sub/nested.mtn` included by `sub/entry.mtn` relative to `sub/`
+        fs::write(
+            sub.join("nested.mtn"),
+            "var base = 40;\nfunc get_base() { return base; }\n",
+        )
+        .unwrap();
+        fs::write(
+            sub.join("entry.mtn"),
+            "//! muton:unwarded\nwarding inner \"./nested.mtn\";\nvar offset = 2;\nfunc total() { return inner.base + offset; }\n",
+        )
+        .unwrap();
+
+        // Main file overrides `//! muton:unwarded` with `warding` -> warning in both `warnings` and `stderr`
+        let main_path = dir.join("main.mtn");
+        fs::write(
+            &main_path,
+            "warding util \"./sub/entry.mtn\";\nstdout << util.offset << \",\" << util:total();\n",
+        )
+        .unwrap();
+
+        let engine = Engine::new("local");
+        let out = engine.run_file(&main_path).unwrap();
+        assert_eq!(out.stdout, "2,42");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("overriding header")),
+            "expected warning in RunOutput.warnings, got: {:?}",
+            out.warnings
+        );
+        assert!(
+            out.stderr.contains("overriding header"),
+            "expected warning in stderr, got: {}",
+            out.stderr
+        );
+
+        // Missing file fails fast before execution (`io.not_found`)
+        let missing_res = engine.run_source("warding missing \"./does_not_exist.mtn\";");
+        assert!(missing_res.is_err());
+
+        // Circular include fails fast before execution (`include.circular`)
+        fs::write(dir.join("cyc_a.mtn"), "warding b \"./cyc_b.mtn\";\n").unwrap();
+        fs::write(dir.join("cyc_b.mtn"), "warding a \"./cyc_a.mtn\";\n").unwrap();
+        let cyc_res = engine.run_file(dir.join("cyc_a.mtn"));
+        assert!(
+            cyc_res.is_err(),
+            "circular include must fail fast"
+        );
+        let cyc_err = format!("{:?}", cyc_res.unwrap_err());
+        assert!(
+            cyc_err.contains("include.circular"),
+            "expected include.circular, got: {cyc_err}"
+        );
+
+        // Duplicate same-name conflicting paths in same block fails fast (`name.collision`)
+        fs::write(dir.join("alt.mtn"), "var x = 1;\n").unwrap();
+        let dup_path = dir.join("dup.mtn");
+        fs::write(
+            &dup_path,
+            "warding same \"./sub/nested.mtn\";\nwarding same \"./alt.mtn\";\n",
+        )
+        .unwrap();
+        let dup_res = engine.run_file(&dup_path);
+        assert!(dup_res.is_err());
+        let dup_err = format!("{:?}", dup_res.unwrap_err());
+        assert!(
+            dup_err.contains("name.collision"),
+            "expected name.collision, got: {dup_err}"
+        );
+
+        // Exclusive if/else branches with same `<name>` and different paths are allowed
+        let branch_path = dir.join("branch.mtn");
+        fs::write(
+            &branch_path,
+            r#"
+            var use_fast = true;
+            if (use_fast) {
+                warding impl "./sub/nested.mtn";
+            } else {
+                warding impl "./alt.mtn";
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(engine.run_file(&branch_path).is_ok());
+
+        // Explicit parent boundary must exist (`name.undefined`)
+        let bad_parent = dir.join("bad_parent.mtn");
+        fs::write(&bad_parent, "warding nope.child \"./alt.mtn\";\n").unwrap();
+        let bp_res = engine.run_file(&bad_parent);
+        assert!(bp_res.is_err());
+        assert!(format!("{:?}", bp_res.unwrap_err()).contains("name.undefined"));
+
+        // Func with explicit parent boundary persists across calls; short name is auto-var
+        let func_inc = dir.join("func_inc.mtn");
+        fs::write(
+            &func_inc,
+            r#"
+            app { var ready = true; }
+            func run_it() {
+                warding app.cache "./alt.mtn";
+                warding tmp "./sub/nested.mtn";
+                stdout << app.cache.x << "," << tmp.base;
+            }
+            run_it();
+            "#,
+        )
+        .unwrap();
+        let fi_out = engine.run_file(&func_inc).unwrap();
+        assert_eq!(fi_out.stdout, "1,40");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_14_integer_overflow_fails_fast() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                var max_i = 9223372036854775807;
+                var min_i = -max_i - 1;
+                try { var x = max_i + 1; } recover (err) { stdout << err.code << "|" << err.retryable << "|"; }
+                try { var x = min_i - 1; } recover (err) { stdout << err.code << "|"; }
+                try { var x = max_i * 2; } recover (err) { stdout << err.code << "|"; }
+                try { var x = min_i / -1; } recover (err) { stdout << err.code << "|"; }
+                try { var x = min_i % -1; } recover (err) { stdout << err.code << "|"; }
+                try { var x = -min_i; } recover (err) { stdout << err.code << "|"; }
+                try { var x = 1 <<< 64; } recover (err) { stdout << err.code << "|"; }
+                try { var x = 1 >>> -1; } recover (err) { stdout << err.code; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "math.overflow|false|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow"
+        );
+    }
+
+    #[test]
+    fn issue_18_import_alias_use_alias_shadowing_and_chaining() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.str as s;
+                import muton.str as s_dup;
+                import muton.math as m;
+                use m as m2;
+
+                deep {
+                    inner {
+                        var v = 42;
+                    }
+                }
+                use deep.inner as d;
+
+                // Original name `muton.str` and alias `s` / `s_dup` both work, plus pipeline & chained alias
+                var up = "muton" >> s:upper;
+                stdout << up << "|" << s_dup:lower("OK") << "|" << muton.str:upper("hi") << "|" << m2:abs(-7) << "|" << d.v << "|";
+
+                // Block-scoped shadowing does not leak out
+                {
+                    use muton.math as d;
+                    stdout << d:abs(-9) << "|";
+                }
+                stdout << d.v;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "MUTON|ok|HI|7|42|9|42");
+
+        // Using a library before its `import` fails fast with `import.order`
+        let err = engine
+            .run_source(
+                r#"
+                stdout << s:upper("x");
+                import muton.str as s;
+                "#,
+            )
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("import.order"), "got: {err:?}");
+
+        // `import` inside a boundary declaration is rejected at parse time
+        assert!(engine.run_source("tools { import muton.str; }").is_err());
+    }
+
+    #[test]
+    fn issue_9_structured_err_codes() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.fs;
+                import muton.env;
+                import muton.str;
+
+                // Arithmetic & NaN comparison
+                try { var x = 1 / 0; } recover (e) { stdout << e.code << "|"; }
+                try { var x = 1 % 0; } recover (e) { stdout << e.code << "|"; }
+                var nan = 0.0 / 0.0;
+                try { var x = nan < 1.0; } recover (e) { stdout << e.code << "|"; }
+
+                // Type mismatch & cast failure
+                try { var y = "a":integer; } recover (e) { stdout << e.code << "|"; }
+                try { var z = 1 + "a"; } recover (e) { stdout << e.code << "|"; }
+                try { var s = muton.str:upper(123); } recover (e) { stdout << e.code << "|"; }
+
+                // Name, message & arity
+                try { var u = no_such_var; } recover (e) { stdout << e.code << "|"; }
+                try { var m = "abc":no_such_msg; } recover (e) { stdout << e.code << "|"; }
+                func pair(a, b) { return a + b; }
+                try { var p = pair(1); } recover (e) { stdout << e.code << "|"; }
+                try { var s2 = muton.str:upper(); } recover (e) { stdout << e.code << "|"; }
+
+                // Readonly access
+                const C { var v = 1; }
+                try { C.v = 2; } recover (e) { stdout << e.code << "|"; }
+                var f = 1;
+                f:freeze;
+                try { f = 2; } recover (e) { stdout << e.code << "|"; }
+                try { muton.env["__MUTON_RO_TEST__"] = "1"; } recover (e) { stdout << e.code << "|"; }
+
+                // IO & env
+                try { var txt = muton.fs:read("__definitely_missing_muton_file_9__.txt"); } recover (e) { stdout << e.code << "|"; }
+                try { var ev = muton.env:get("__DEFINITELY_MISSING_MUTON_ENV_9__"); } recover (e) { stdout << e.code; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            [
+                "math.division_by_zero",
+                "math.division_by_zero",
+                "math.invalid_comparison",
+                "type.mismatch",
+                "type.mismatch",
+                "type.mismatch",
+                "name.undefined",
+                "message.unknown",
+                "call.arity_mismatch",
+                "call.arity_mismatch",
+                "access.readonly",
+                "access.readonly",
+                "access.readonly",
+                "io.not_found",
+                "env.not_found",
+            ]
+            .join("|")
+        );
+    }
+
+    #[test]
+    fn issue_12_explicit_heap_stack_deep_recursion_and_overflow() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                func d(n) {
+                    if (n == 0) {
+                        return 0;
+                    }
+                    return d(n - 1) + 1;
+                }
+
+                // 1. Deep non-tail recursion completes without OS stack overflow
+                stdout << d(1000) << "|" << d(10000) << "|";
+
+                // 2. Excessively deep recursion raises catchable `runtime.stack_overflow` (non-retryable)
+                try {
+                    var _x = d(100000000);
+                } recover (err) {
+                    stdout << err.code << "|" << err.retryable << "|";
+                }
+
+                retry(3) {
+                    var _y = d(100000000);
+                } recover (err) {
+                    stdout << err.attempts << "|";
+                }
+
+                // 3. Pipeline `>> recover` also catches stack overflow cleanly
+                var fb = d(100000000) >> recover (err) { return -1; };
+                stdout << fb << "|";
+
+                // 4. Local variables remain isolated across deep frames
+                var outer = 7;
+                func iso(n) {
+                    var local = n;
+                    if (n == 0) {
+                        return outer;
+                    }
+                    return iso(n - 1) + local - local;
+                }
+                stdout << iso(500);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "1000|10000|runtime.stack_overflow|false|1|-1|7"
+        );
+    }
+
+    #[test]
+    fn issue_15_loops_have_no_fixed_iteration_limit() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                var s1 = 0;
+                for (var i = 0; i < 1200000; i += 1) { s1 += 1; }
+
+                var s2 = 0;
+                { for (var j = 0; j < 200000; j += 1) { s2 += 1; } }
+
+                var s3 = 0;
+                {
+                    loop {
+                        condition s3 < 150000;
+                        s3 += 1;
+                    }
+                }
+
+                stdout << s1 << "|" << s2 << "|" << s3;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "1200000|200000|150000");
+    }
+
+    #[test]
+    fn issue_26_strict_var_prevents_write_skew_across_scripts_adr018() {
+        let engine = Engine::new("local");
+
+        // 1. Basic `strict var` declaration, update, read, and `ObjectGraph.strict_paths` tracking
+        let out = engine
+            .run_source(
+                r#"
+                public inventory {
+                    strict var stock = 10;
+                    var note = "ok";
+                }
+                { inventory.stock -= 1; }
+                { stdout << inventory.stock; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "9");
+
+        // 2. Verify cross-script read of `inventory.stock` acquires a variable-level `Strict` lock
+        //    (preventing write skew even when writing to disjoint boundaries `order_1` / `order_2`)
+        let strict_paths = engine.graph.read().unwrap().strict_paths();
+        let engine_roots = engine.funcs.read().unwrap().engine_roots.clone();
+        let stock_path = "mutonse.local.inventory.stock".to_string();
+        assert!(strict_paths.contains(&stock_path), "strict_paths={strict_paths:?}");
+
+        let prog_a = muton_lang::parse(
+            "public order_1 { var qty = 0; } { order_1.qty = inventory.stock; }",
+        )
+        .unwrap();
+        let ir_a = muton_lang::ir::lower_to_ir(&prog_a, "local", "s_reader_a");
+        let (locks_a, wait_a) = crate::scheduler::build_effective_locks(
+            &ir_a.blocks[0],
+            &strict_paths,
+            "local",
+            &engine_roots,
+        );
+        assert!(
+            locks_a.iter().any(|t| t.target_path == stock_path
+                && !t.warding
+                && t.mode == muton_lang::ir::LockMode::Strict),
+            "locks_a={locks_a:?}"
+        );
+        assert!(
+            !wait_a.contains(&stock_path),
+            "block must not wait on its own strict lock: {wait_a:?}"
+        );
+
+        let prog_b = muton_lang::parse(
+            "public order_2 { var qty = 0; } { order_2.qty = inventory.stock; }",
+        )
+        .unwrap();
+        let ir_b = muton_lang::ir::lower_to_ir(&prog_b, "local", "s_reader_b");
+        let (locks_b, _) = crate::scheduler::build_effective_locks(
+            &ir_b.blocks[0],
+            &strict_paths,
+            "local",
+            &engine_roots,
+        );
+
+        // 3. Deterministic serialization check via LockManager:
+        //    While script A holds `Strict(inventory.stock)`, script B cannot enter even though
+        //    it writes to a different boundary (`order_2`), whereas reading non-strict `note` proceeds.
+        let lock_mgr = crate::lock::LockManager::new();
+        let guard_a = lock_mgr.acquire(&locks_a);
+
+        let entered_b = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_b_c = std::sync::Arc::clone(&entered_b);
+        let lock_mgr_b = std::sync::Arc::clone(&lock_mgr);
+        let handle_b = std::thread::spawn(move || {
+            let _gb = lock_mgr_b.acquire(&locks_b);
+            entered_b_c.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        // Non-strict read of sibling `inventory.note` is NOT blocked by `Strict(inventory.stock)`
+        lock_mgr.wait_if_strict_locked(&["mutonse.local.inventory.note".to_string()]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !entered_b.load(std::sync::atomic::Ordering::Acquire),
+            "write-skew reader B must wait until A releases strict lock on inventory.stock"
+        );
+
+        drop(guard_a);
+        handle_b.join().unwrap();
+        assert!(entered_b.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn issue_16_boundary_as_func_arg_and_contract_adr012() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                contract ServerOption {
+                    var host : string;
+                    var port : integer;
+                }
+
+                func describe(opt : ServerOption) : string {
+                    return opt.host + ":" + opt.port:string;
+                }
+
+                func port_of(o) {
+                    return o.port;
+                }
+
+                func wrap_port(o) {
+                    return port_of(o);
+                }
+
+                func mutate_copy(o) {
+                    o.port = 1234;
+                    return o.port;
+                }
+
+                server_opt {
+                    var host = "127.0.0.1";
+                    var port = 9000;
+                }
+                bad_opt {
+                    var host = "127.0.0.1";
+                }
+
+                stdout << describe(server_opt) << "|";
+                stdout << wrap_port(server_opt) << "|";
+                // Passing a boundary copies by value: caller boundary is unchanged
+                stdout << mutate_copy(server_opt) << "|" << server_opt.port << "|";
+
+                // Missing required contract field fails fast with contract.violation
+                try {
+                    var s = describe(bad_opt);
+                } recover (err) {
+                    stdout << err.code << "|";
+                }
+
+                // Scalar passed where contract boundary is expected fails fast
+                try {
+                    var s = describe(42);
+                } recover (err) {
+                    stdout << err.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "127.0.0.1:9000|9000|1234|9000|contract.violation|contract.violation"
+        );
+    }
+
+    #[test]
+    fn issue_17_boundary_array_init_and_push() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                o {
+                    var xs = [];
+                    var ys : array = [1, -2, "a"];
+                    var nested = [[10], [20]];
+                }
+                o.xs:push(1);
+                o.xs:push(2);
+                o.ys:push(true);
+                stdout << o.xs:len << "|" << o.xs[1] << "|" << o.ys:len << "|" << o.ys[1] << "|" << o.nested:len;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "2|2|4|-2|2");
+
+        // Explicit `:array` check rejects non-array initializers inside a boundary
+        let err = engine
+            .run_source("bad { var xs : array = 123; }")
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("type.mismatch"),
+            "expected type.mismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn issue_11_and_22_runtime_error_line_and_clean_undefined_func() {
+        let engine = Engine::new("local");
+
+        // 1. Runtime error Display includes `line:col`, and `recover` exposes `err.span.line` / `err.span.col`
+        let err = engine
+            .run_source("var a = 1;\nvar b = 0;\nvar c = a / b;\n")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("3:") && msg.contains("division by zero"),
+            "unexpected error display: {msg}"
+        );
+
+        let out = engine
+            .run_source(
+                r#"var a = 1;
+var b = 0;
+try {
+    var c = a / b;
+} recover (e) {
+    stdout << e.span.line << "|" << (e.span.col > 0);
+}
+"#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "4|true");
+
+        // 2. Undefined function error prints clean function name + line without AST Debug (`Expr {`)
+        let err2 = engine
+            .run_source("stdout << \"a\" << endl;\nvar q = nosuch(1);\n")
+            .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("2:") && msg2.contains("nosuch") && !msg2.contains("Expr {"),
+            "unexpected undefined func error display: {msg2}"
+        );
     }
 }

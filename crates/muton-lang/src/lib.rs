@@ -1,3 +1,4 @@
+pub mod alias;
 pub mod ast;
 pub mod header;
 pub mod ir;
@@ -152,7 +153,7 @@ public warding my.programs.memory.space
     #[test]
     fn parse_loop_and_modifiers() {
         let src = r#"
-strict loop {
+warding loop {
     define var i = 0;
     condition i < 10;
     i += 1;
@@ -160,7 +161,7 @@ strict loop {
 unwarded while (i < 10) {
     i = i:integer + 1;
 }
-strict warding {
+warding {
     i += 1;
 }
 "#;
@@ -170,8 +171,7 @@ strict warding {
             &prog.items[0],
             Item::Stmt(Stmt::Loop {
                 modifiers: BlockModifiers {
-                    strict: true,
-                    warding: None
+                    warding: Some(SpaceKind::Warding)
                 },
                 ..
             })
@@ -180,7 +180,6 @@ strict warding {
             &prog.items[1],
             Item::Stmt(Stmt::While {
                 modifiers: BlockModifiers {
-                    strict: false,
                     warding: Some(SpaceKind::Unwarded)
                 },
                 ..
@@ -190,12 +189,54 @@ strict warding {
             &prog.items[2],
             Item::Stmt(Stmt::Block {
                 modifiers: BlockModifiers {
-                    strict: true,
                     warding: Some(SpaceKind::Warding)
                 },
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn strict_var_accepted_and_block_or_const_strict_rejected_adr018() {
+        let src = r#"
+strict var locked = false;
+public strict var count = 0;
+inventory { strict var stock = 10; var note = ""; }
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 3);
+        assert!(matches!(
+            &prog.items[0],
+            Item::Stmt(Stmt::VarDecl(VarDecl {
+                visibility: Visibility::Private,
+                is_const: false,
+                is_strict: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            &prog.items[1],
+            Item::Stmt(Stmt::VarDecl(VarDecl {
+                visibility: Visibility::Public,
+                is_const: false,
+                is_strict: true,
+                ..
+            }))
+        ));
+        let ir = ir::lower_to_ir(&prog, "eng0", "s_strict");
+        assert!(ir.modules[0].vars[0].is_strict);
+        assert!(!ir.modules[0].vars[1].is_strict);
+
+        // ADR-018 rejections
+        assert!(parse("strict { var c = 0; }").is_err());
+        assert!(parse("strict loop { condition false; }").is_err());
+        assert!(parse("strict warding { var c = 0; }").is_err());
+        assert!(parse("strict func f() { return 1; }").is_err());
+        assert!(parse("public strict func f() { return 1; }").is_err());
+        assert!(parse("strict const LIMIT = 10;").is_err());
+        assert!(parse("public strict const LIMIT = 10;").is_err());
+        assert!(parse("loop { define strict var i = 0; condition false; }").is_err());
+        assert!(parse("strict strict var x = 0;").is_err());
     }
 
     #[test]
@@ -253,7 +294,7 @@ while (i < 10) {
     #[test]
     fn ir_parallel_independent_blocks_and_warding() {
         let src = r#"
-strict {
+warding {
     my.space.a = 1;
 }
 unwarded {
@@ -266,10 +307,10 @@ unwarded {
         // Independent blocks have no Promise dependency -> run in parallel!
         assert!(ir.blocks[0].depends_on.is_empty());
         assert!(ir.blocks[1].depends_on.is_empty());
-        // Block 0 uses warding (parent boundary `my.space`) with strict lock
+        // Block 0 uses warding (parent boundary `my.space`) with write lock
         assert_eq!(ir.blocks[0].lock_targets[0].target_path, "my.space");
         assert!(ir.blocks[0].lock_targets[0].warding);
-        assert_eq!(ir.blocks[0].lock_targets[0].mode, ir::LockMode::Strict);
+        assert_eq!(ir.blocks[0].lock_targets[0].mode, ir::LockMode::Write);
         // Block 1 is unwarded -> individual variable lock `other.space.b`
         assert_eq!(ir.blocks[1].lock_targets[0].target_path, "other.space.b");
         assert!(!ir.blocks[1].lock_targets[0].warding);
@@ -289,17 +330,29 @@ unwarded { Guarded.a = 4; }
         let prog = parse(src).unwrap();
         let ir = ir::lower_to_ir(&prog, "eng0", "s2");
         assert_eq!(ir.blocks.len(), 4);
-        // `warding` boundary -> boundary lock on `Guarded`
-        assert_eq!(ir.blocks[0].lock_targets[0].target_path, "Guarded");
+        // `warding` boundary -> boundary lock on `mutonse.eng0.s2.Guarded`
+        assert_eq!(
+            ir.blocks[0].lock_targets[0].target_path,
+            "mutonse.eng0.s2.Guarded"
+        );
         assert!(ir.blocks[0].lock_targets[0].warding);
-        // `unwarded` boundary -> per-variable lock on `OpenPool.b`
-        assert_eq!(ir.blocks[1].lock_targets[0].target_path, "OpenPool.b");
+        // `unwarded` boundary -> per-variable lock on `mutonse.eng0.s2.OpenPool.b`
+        assert_eq!(
+            ir.blocks[1].lock_targets[0].target_path,
+            "mutonse.eng0.s2.OpenPool.b"
+        );
         assert!(!ir.blocks[1].lock_targets[0].warding);
-        // Explicit `warding` block overrides `unwarded` boundary -> boundary lock on `OpenPool`
-        assert_eq!(ir.blocks[2].lock_targets[0].target_path, "OpenPool");
+        // Explicit `warding` block overrides `unwarded` boundary -> boundary lock on `mutonse.eng0.s2.OpenPool`
+        assert_eq!(
+            ir.blocks[2].lock_targets[0].target_path,
+            "mutonse.eng0.s2.OpenPool"
+        );
         assert!(ir.blocks[2].lock_targets[0].warding);
-        // Explicit `unwarded` block overrides `warding` boundary -> per-variable lock on `Guarded.a`
-        assert_eq!(ir.blocks[3].lock_targets[0].target_path, "Guarded.a");
+        // Explicit `unwarded` block overrides `warding` boundary -> per-variable lock on `mutonse.eng0.s2.Guarded.a`
+        assert_eq!(
+            ir.blocks[3].lock_targets[0].target_path,
+            "mutonse.eng0.s2.Guarded.a"
+        );
         assert!(!ir.blocks[3].lock_targets[0].warding);
     }
 
@@ -651,9 +704,14 @@ stdout << bank.balance << endl;
         let ir = ir::lower_to_ir(&prog, "eng0", "s_fx");
         assert_eq!(ir.blocks.len(), 7);
 
-        // Block 0 & 1: `bank:deposit(1)` writes `bank.balance`, locking `bank` -> serialized (1 depends on 0)
-        assert!(ir.blocks[0].outputs.contains(&"bank.balance".to_string()));
-        assert_eq!(ir.blocks[0].lock_targets[0].target_path, "bank");
+        // Block 0 & 1: `bank:deposit(1)` writes `mutonse.eng0.s_fx.bank.balance`, locking `mutonse.eng0.s_fx.bank` -> serialized (1 depends on 0)
+        assert!(ir.blocks[0]
+            .outputs
+            .contains(&"mutonse.eng0.s_fx.bank.balance".to_string()));
+        assert_eq!(
+            ir.blocks[0].lock_targets[0].target_path,
+            "mutonse.eng0.s_fx.bank"
+        );
         assert_eq!(ir.blocks[1].depends_on, vec![0]);
 
         // Block 2: `other_bank:deposit(1)` touches independent boundary -> parallel (no deps)
@@ -738,5 +796,120 @@ q:restore("target/test.bin");
         assert!(!ir.blocks[3].inputs.contains(&"muton.fs".to_string()));
         assert!(!ir.blocks[3].outputs.contains(&"muton.fs".to_string()));
         assert!(ir.blocks[3].depends_on.is_empty());
+    }
+
+    #[test]
+    fn header_warding_and_unwarded_flags_issue25() {
+        let h_w = header::parse_header_str("//! muton:warding\nvar x = 1;").unwrap();
+        assert_eq!(h_w.warding, Some(ast::SpaceKind::Warding));
+
+        let h_u = header::parse_header_str("//! muton:unwarded\nvar x = 1;").unwrap();
+        assert_eq!(h_u.warding, Some(ast::SpaceKind::Unwarded));
+
+        // Value-less flags reject values, duplicates, and conflicts
+        assert!(header::parse_header_str("//! muton:warding true\n").is_err());
+        assert!(header::parse_header_str("//! muton:unwarded false\n").is_err());
+        assert!(header::parse_header_str("//! muton:warding\n//! muton:warding\n").is_err());
+        assert!(header::parse_header_str("//! muton:warding\n//! muton:unwarded\n").is_err());
+    }
+
+    #[test]
+    fn parse_script_include_syntax_issue27() {
+        // Accepted forms
+        let p = parse(
+            r#"
+            warding util "./libs/my_util.mtn";
+            unwarded counters "./libs/counters.mtn";
+            warding my.tools "../shared/my tools.mtn";
+            func load_plugin() {
+                unwarded plugin "./libs/plugin.mtn";
+            }
+            if (true) {
+                warding impl "./fast.mtn";
+            } else {
+                warding impl "./safe.mtn";
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(p.items.len(), 5);
+
+        // Rejected forms
+        assert!(parse(r#"util "./libs/my_util.mtn";"#).is_err()); // missing warding/unwarded
+        assert!(parse(r#"warding util : Serializable "./libs/my_util.mtn";"#).is_err()); // contract forbidden
+        assert!(parse(r#"public warding util "./libs/my_util.mtn";"#).is_err()); // visibility forbidden
+        assert!(parse(r#"import "./std/muton/str.mtn";"#).is_err()); // file-path import removed
+    }
+
+    #[test]
+    fn import_alias_use_alias_and_placement_issue18() {
+        // Accepted forms
+        let mut prog = parse(
+            r#"
+            import muton.str as s;
+            use muton.str as s2;
+            tools {
+                use muton.str as s3;
+            }
+            func f() {
+                use muton.str as s4;
+                return s4:upper("a");
+            }
+            if (true) {
+                use muton.str as s5;
+            }
+            "#,
+        )
+        .unwrap();
+        alias::resolve_aliases_and_check_imports(&mut prog).unwrap();
+
+        // Rejected: import inside boundary or func/control block
+        assert!(parse("tools { import muton.str; }").is_err());
+        assert!(parse("func f() { import muton.str; }").is_err());
+        assert!(parse("if (true) { import muton.str; }").is_err());
+
+        // Rejected: use before import (by module path or alias)
+        let mut bad_order_path = parse(
+            r#"
+            stdout << muton.str:upper("hi");
+            import muton.str;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            alias::resolve_aliases_and_check_imports(&mut bad_order_path)
+                .unwrap_err()
+                .code,
+            "import.order"
+        );
+
+        let mut bad_order_alias = parse(
+            r#"
+            stdout << s:upper("hi");
+            import muton.str as s;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            alias::resolve_aliases_and_check_imports(&mut bad_order_alias)
+                .unwrap_err()
+                .code,
+            "import.order"
+        );
+
+        // Rejected: same-scope alias collision
+        let mut collision = parse(
+            r#"
+            use a.b as x;
+            use c.d as x;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            alias::resolve_aliases_and_check_imports(&mut collision)
+                .unwrap_err()
+                .code,
+            "name.collision"
+        );
     }
 }

@@ -25,6 +25,7 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     in_returnable_depth: usize,
+    in_module_depth: usize,
 }
 
 impl Parser {
@@ -33,6 +34,7 @@ impl Parser {
             tokens,
             pos: 0,
             in_returnable_depth: 0,
+            in_module_depth: 0,
         }
     }
 
@@ -172,7 +174,17 @@ impl Parser {
 
     fn parse_item(&mut self) -> Result<Item, ParseError> {
         match &self.peek().kind {
-            TokenKind::KwImport => self.parse_import(),
+            TokenKind::KwImport => {
+                if self.in_module_depth > 0 {
+                    let tok = self.peek().clone();
+                    return Err(ParseError {
+                        message: "import is only allowed at file top level (ADR-003)".to_string(),
+                        span: tok.span,
+                    });
+                }
+                self.parse_import()
+            }
+            TokenKind::KwUse => Ok(Item::Stmt(self.parse_use()?)),
             TokenKind::KwConst => {
                 let mut look = 1;
                 while matches!(
@@ -256,11 +268,25 @@ impl Parser {
                         let vis = token_to_visibility(&vis_tok.kind);
                         Ok(Item::Contract(self.parse_contract(vis, Some(vis_tok.span))?))
                     }
-                    TokenKind::KwFunc => {
+                    TokenKind::KwFunc if !saw_strict => {
                         let vis_tok = self.bump();
                         let vis = token_to_visibility(&vis_tok.kind);
                         let (mods, _) = self.parse_block_modifiers()?;
                         Ok(Item::Func(self.parse_func(vis, mods, Some(vis_tok.span))?))
+                    }
+                    TokenKind::KwFunc if saw_strict => {
+                        let tok = self.peek_nth(look - 1).clone();
+                        Err(ParseError {
+                            message: "'strict' is no longer a block or func modifier; declare 'strict var' instead (ADR-018)".to_string(),
+                            span: tok.span,
+                        })
+                    }
+                    k if Self::is_ident_like(k) && self.is_script_include_at(look) => {
+                        let vis_tok = self.peek().clone();
+                        Err(ParseError {
+                            message: "cannot attach visibility modifier ('public'/'protected'/'private') to script include".to_string(),
+                            span: vis_tok.span,
+                        })
                     }
                     _ => Ok(Item::Stmt(self.parse_stmt()?)),
                 }
@@ -278,6 +304,13 @@ impl Parser {
                     look += 1;
                 }
                 if matches!(self.peek_nth(look).kind, TokenKind::KwFunc) {
+                    if saw_strict {
+                        let tok = self.peek().clone();
+                        return Err(ParseError {
+                            message: "'strict' is no longer a block or func modifier; declare 'strict var' instead (ADR-018)".to_string(),
+                            span: tok.span,
+                        });
+                    }
                     let (mods, mod_span) = self.parse_block_modifiers()?;
                     Ok(Item::Func(self.parse_func(
                         Visibility::Private,
@@ -457,9 +490,29 @@ impl Parser {
     fn parse_import(&mut self) -> Result<Item, ParseError> {
         let kw = self.expect(&TokenKind::KwImport)?;
         let (path, _) = self.parse_qualified_ident()?;
+        let alias = if self.eat(&TokenKind::KwAs).is_some() {
+            let (a, _) = self.expect_ident()?;
+            Some(a)
+        } else {
+            None
+        };
         let semi = self.expect(&TokenKind::Semi)?;
         Ok(Item::Import {
             path,
+            alias,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_use(&mut self) -> Result<Stmt, ParseError> {
+        let kw = self.expect(&TokenKind::KwUse)?;
+        let (path, _) = self.parse_qualified_ident()?;
+        self.expect(&TokenKind::KwAs)?;
+        let (alias, _) = self.expect_ident()?;
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::Use {
+            path,
+            alias,
             span: kw.span.merge(semi.span),
         })
     }
@@ -512,10 +565,18 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::LBrace)?;
+        self.in_module_depth += 1;
         let mut items = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
-            items.push(self.parse_item()?);
+            match self.parse_item() {
+                Ok(it) => items.push(it),
+                Err(e) => {
+                    self.in_module_depth -= 1;
+                    return Err(e);
+                }
+            }
         }
+        self.in_module_depth -= 1;
         let end = self.expect(&TokenKind::RBrace)?;
         Ok(Item::Module {
             visibility,
@@ -536,8 +597,10 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::KwStrict => {
                     let t = self.bump();
-                    mods.strict = true;
-                    span = Some(span.map_or(t.span, |s| s.merge(t.span)));
+                    return Err(ParseError {
+                        message: "'strict' is no longer a block or func modifier; declare 'strict var' instead (ADR-018)".to_string(),
+                        span: t.span,
+                    });
                 }
                 TokenKind::KwWarding => {
                     let t = self.bump();
@@ -577,13 +640,80 @@ impl Parser {
         Ok((stmts, open.span.merge(close.span)))
     }
 
+    /// Returns true if tokens starting at `offset` match `<qualified_ident> (':' <contracts>)? <string_literal>`.
+    fn is_script_include_at(&self, mut offset: usize) -> bool {
+        if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+            return false;
+        }
+        offset += 1;
+        while matches!(self.peek_nth(offset).kind, TokenKind::Dot) {
+            offset += 1;
+            if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                return false;
+            }
+            offset += 1;
+        }
+        if matches!(self.peek_nth(offset).kind, TokenKind::Colon) {
+            offset += 1;
+            loop {
+                if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                    return false;
+                }
+                offset += 1;
+                while matches!(self.peek_nth(offset).kind, TokenKind::Dot) {
+                    offset += 1;
+                    if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                        return false;
+                    }
+                    offset += 1;
+                }
+                if matches!(self.peek_nth(offset).kind, TokenKind::Comma) {
+                    offset += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        matches!(self.peek_nth(offset).kind, TokenKind::String(_))
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
-        if matches!(
-            self.peek().kind,
-            TokenKind::KwStrict | TokenKind::KwWarding | TokenKind::KwUnwarded
-        ) {
+        if matches!(self.peek().kind, TokenKind::KwWarding | TokenKind::KwUnwarded) {
             let (modifiers, mod_span) = self.parse_block_modifiers()?;
             let start = mod_span.unwrap();
+            if Self::is_ident_like(&self.peek().kind) && self.is_script_include_at(0) {
+                let kind = modifiers.warding.ok_or_else(|| ParseError {
+                    message: "script include requires 'warding' or 'unwarded'".to_string(),
+                    span: start,
+                })?;
+                let (name, name_span) = self.parse_qualified_ident()?;
+                if self.check(&TokenKind::Colon) {
+                    return Err(ParseError {
+                        message: "cannot attach contract to script include (ADR-015)".to_string(),
+                        span: self.peek().span,
+                    });
+                }
+                let path_tok = self.bump();
+                let path = match path_tok.kind {
+                    TokenKind::String(s) => s,
+                    other => {
+                        return Err(ParseError {
+                            message: format!(
+                                "expected string literal path in script include, found '{other}'"
+                            ),
+                            span: path_tok.span,
+                        });
+                    }
+                };
+                let semi = self.expect(&TokenKind::Semi)?;
+                let _ = name_span;
+                return Ok(Stmt::Include {
+                    kind,
+                    name,
+                    path,
+                    span: start.merge(semi.span),
+                });
+            }
             return match self.peek().kind {
                 TokenKind::KwLoop => self.parse_loop(modifiers, Some(start)),
                 TokenKind::KwWhile => self.parse_while(modifiers, Some(start)),
@@ -616,9 +746,18 @@ impl Parser {
         }
 
         match &self.peek().kind {
+            TokenKind::KwUse => self.parse_use(),
+            TokenKind::KwImport => {
+                let tok = self.peek().clone();
+                Err(ParseError {
+                    message: "import is only allowed at file top level (ADR-003)".to_string(),
+                    span: tok.span,
+                })
+            }
             TokenKind::KwPublic
             | TokenKind::KwProtected
             | TokenKind::KwPrivate
+            | TokenKind::KwStrict
             | TokenKind::KwConst
             | TokenKind::KwVar => Ok(Stmt::VarDecl(self.parse_var_decl()?)),
             TokenKind::KwDefine => {
@@ -710,7 +849,7 @@ impl Parser {
     }
 
     fn parse_var_decl(&mut self) -> Result<VarDecl, ParseError> {
-        let (visibility, is_const, start_span) = match self.peek().kind {
+        let (visibility, is_const, is_strict, start_span) = match self.peek().kind {
             TokenKind::KwPublic | TokenKind::KwProtected | TokenKind::KwPrivate => {
                 let vis_tok = self.bump();
                 let vis = match vis_tok.kind {
@@ -719,20 +858,52 @@ impl Parser {
                     TokenKind::KwPrivate => Visibility::Private,
                     _ => unreachable!(),
                 };
-                if self.eat(&TokenKind::KwConst).is_some() {
-                    (vis, true, vis_tok.span)
+                if self.eat(&TokenKind::KwStrict).is_some() {
+                    if self.check(&TokenKind::KwConst) {
+                        let c_tok = self.peek().clone();
+                        return Err(ParseError {
+                            message: "'strict' can only be applied to 'var', not 'const' (ADR-018)".to_string(),
+                            span: c_tok.span,
+                        });
+                    }
+                    let _var_tok = self.expect(&TokenKind::KwVar)?;
+                    (vis, false, true, vis_tok.span)
+                } else if self.eat(&TokenKind::KwConst).is_some() {
+                    (vis, true, false, vis_tok.span)
                 } else {
                     let _var_tok = self.expect(&TokenKind::KwVar)?;
-                    (vis, false, vis_tok.span)
+                    (vis, false, false, vis_tok.span)
                 }
+            }
+            TokenKind::KwStrict => {
+                let s_tok = self.bump();
+                if self.check(&TokenKind::KwConst) {
+                    let c_tok = self.peek().clone();
+                    return Err(ParseError {
+                        message: "'strict' can only be applied to 'var', not 'const' (ADR-018)".to_string(),
+                        span: c_tok.span,
+                    });
+                }
+                if !self.check(&TokenKind::KwVar) {
+                    let tok = self.peek().clone();
+                    return Err(ParseError {
+                        message: format!(
+                            "'strict' is only allowed on 'var' declarations (ADR-018), found '{}'",
+                            tok.kind
+                        ),
+                        span: s_tok.span,
+                    });
+                }
+                let _var_tok = self.expect(&TokenKind::KwVar)?;
+                (Visibility::Private, false, true, s_tok.span)
             }
             TokenKind::KwConst => {
                 let c_tok = self.bump();
-                (Visibility::Private, true, c_tok.span)
+                (Visibility::Private, true, false, c_tok.span)
             }
             _ => {
                 let var_tok = self.expect(&TokenKind::KwVar)?;
-                (Visibility::Private, false, var_tok.span)
+                (Visibility::Private, false, false, var_tok.span)
             }
         };
 
@@ -744,6 +915,7 @@ impl Parser {
         Ok(VarDecl {
             visibility,
             is_const,
+            is_strict,
             bindings,
             span: start_span.merge(semi.span),
         })
@@ -808,6 +980,13 @@ impl Parser {
                     span: tok.span,
                 });
             }
+            if matches!(self.peek().kind, TokenKind::KwStrict) {
+                let tok = self.peek().clone();
+                return Err(ParseError {
+                    message: "'strict' is not allowed in 'define' (ADR-018)".to_string(),
+                    span: tok.span,
+                });
+            }
             let is_const = if self.eat(&TokenKind::KwConst).is_some() {
                 true
             } else {
@@ -822,6 +1001,7 @@ impl Parser {
             body.push(Stmt::Define(VarDecl {
                 visibility: Visibility::Private,
                 is_const,
+                is_strict: false,
                 bindings,
                 span: def_kw.span.merge(semi.span),
             }));

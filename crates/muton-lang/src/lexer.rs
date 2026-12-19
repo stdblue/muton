@@ -657,6 +657,8 @@ impl<'a> Lexer<'a> {
             "warding" => TokenKind::KwWarding,
             "shared" => TokenKind::KwShared,
             "import" => TokenKind::KwImport,
+            "use" => TokenKind::KwUse,
+            "as" => TokenKind::KwAs,
             "var" => TokenKind::KwVar,
             "const" => TokenKind::KwConst,
             "func" => TokenKind::KwFunc,

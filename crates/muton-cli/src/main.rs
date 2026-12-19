@@ -720,6 +720,8 @@ fn main() {
             for dir in &cfg.search_paths {
                 engine.add_search_path(dir);
             }
+            // ADR-019 / #13: emit stdout/stderr immediately without waiting for block completion
+            engine.enable_live_stdio();
             if let Some(ref sf) = cfg.resolve_state_file(&engine.id) {
                 if let Err(err) = engine.enable_state_file(sf) {
                     eprintln!(
@@ -741,8 +743,9 @@ fn main() {
             };
             match run_result {
                 Ok(out) => {
-                    print!("{}", out.stdout);
-                    eprint!("{}", out.stderr);
+                    for w in &out.warnings {
+                        eprintln!("{w}");
+                    }
                 }
                 Err(err) => {
                     eprintln!("{err}");
@@ -763,7 +766,13 @@ fn main() {
         "ir" => {
             let source = read_source(&args[1..]);
             match muton_lang::parse(&source) {
-                Ok(program) => {
+                Ok(mut program) => {
+                    if let Err(err) =
+                        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+                    {
+                        eprintln!("{err}");
+                        process::exit(1);
+                    }
                     let ir = muton_lang::ir::lower_to_ir(&program, "local", "script");
                     print!("{ir}");
                 }
@@ -812,7 +821,13 @@ fn main() {
             }
             let source = read_source(&rest);
             match muton_lang::parse(&source) {
-                Ok(program) => {
+                Ok(mut program) => {
+                    if let Err(err) =
+                        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+                    {
+                        eprintln!("{err}");
+                        process::exit(1);
+                    }
                     let ir = muton_lang::ir::lower_to_ir(&program, "local", "script");
                     let diagram = muton_lang::uml::generate_uml(&ir, kind, format);
                     print!("{diagram}");

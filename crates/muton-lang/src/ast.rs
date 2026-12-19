@@ -64,6 +64,7 @@ pub enum SpaceKind {
 pub enum Item {
     Import {
         path: Vec<String>,
+        alias: Option<String>,
         span: Span,
     },
     Module {
@@ -91,7 +92,6 @@ pub enum Visibility {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlockModifiers {
-    pub strict: bool,
     /// Explicit lock granularity modifier (`warding` / `unwarded`), or `None` to inherit from the target boundary.
     pub warding: Option<SpaceKind>,
 }
@@ -108,6 +108,8 @@ pub struct VarBinding {
 pub struct VarDecl {
     pub visibility: Visibility,
     pub is_const: bool,
+    /// True for `strict var` declarations (ADR-018: exclusive lock on both reads and writes).
+    pub is_strict: bool,
     pub bindings: Vec<VarBinding>,
     pub span: Span,
 }
@@ -172,6 +174,20 @@ pub enum Stmt {
         ident: String,
         iterable: Expr,
         body: Vec<Stmt>,
+        span: Span,
+    },
+    /// Static path alias (`use <qualified_path> as <alias>;`, ADR-003, #18).
+    Use {
+        path: Vec<String>,
+        alias: String,
+        span: Span,
+    },
+    /// Script include statement (ADR-015 section 5, #27):
+    /// `warding <name> "<path>";` or `unwarded <name> "<path>";`
+    Include {
+        kind: SpaceKind,
+        name: Vec<String>,
+        path: String,
         span: Span,
     },
     If {

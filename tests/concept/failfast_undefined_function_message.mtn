@@ -1,4 +1,4 @@
 // 目的: 未定義関数のエラーが関数名と行を示し、AST の Debug 表現を出さないこと
-// 状態: FAIL (v0.1.3: Expr { kind: Ident(...) } を出力)
+// 状態: PASS (関数名 + 行番号、AST Debug なし、#11/#22)
 stdout << "a" << endl;
 var q = nosuch(1);

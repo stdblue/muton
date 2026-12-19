@@ -1,0 +1,4 @@
+// 目的: ファイルパス指定の import "<path>" は廃止され、構文エラーになること（ADR-015 5 章、2026-12-19）
+//       スクリプトの取り込みは warding / unwarded <name> "<path>"; を使う
+// 状態: PASS（旧 import_path_ok。期待値を「受理」から「拒否」に変更）
+import "./std/muton/str.mtn";

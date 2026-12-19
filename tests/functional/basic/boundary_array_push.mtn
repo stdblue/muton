@@ -1,5 +1,5 @@
 // 目的: バウンダリー内の配列に obj.xs:push(v) で追加できること
-// 状態: FAIL (v0.1.3: ':push' target 'o.xs' is not an array)
+// 状態: PASS (バウンダリー変数の配列初期値を保持、#17)
 o { var xs = []; }
 o.xs:push(1);
 o.xs:push(2);

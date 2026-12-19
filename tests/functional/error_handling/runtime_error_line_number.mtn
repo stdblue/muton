@@ -1,5 +1,5 @@
 // 目的: 実行時エラーのメッセージに発生行が出ること
-// 状態: FAIL (v0.1.3: "RuntimeError: division by zero" のみで行番号なし)
+// 状態: PASS (RuntimeError at line:col + err.span.line、#11)
 var a = 1;
 var b = 0;
 var c = a / b;
