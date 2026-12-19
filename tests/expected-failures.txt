@@ -7,25 +7,15 @@
 # 障害を直した PR では、同じ PR でこの一覧と KNOWN_ISSUES.md の両方を更新してください。
 #
 # 書式: <テストのパス>  # <障害番号（KNOWN_ISSUES.md）> <メモ>
-# 基準: develop 834ba28 ＋ ADR-015 改訂（import "path" 廃止、取り込み構文 #27 を追加）、122 件中 96 PASS / 26 FAIL
+# 基準: develop 17a3dc2（P1 全件解消済み、既知 FAIL 9 件）
 
 # B. トランザクション / エラー処理
 tests/functional/error_handling/runtime_error_line_number.mtn   # 11
 tests/concept/failfast_undefined_function_message.mtn           # 11 22
 
-# C. 実行環境・安定性
-tests/functional/basic/int_overflow_fail_fast.mtn               # 14
-
 # D. 言語機能の未実装
 tests/functional/basic/boundary_as_func_arg.mtn                 # 16
 tests/functional/basic/boundary_array_push.mtn                  # 17
-tests/syntax/import_alias_ok.mtn                                # 18
-tests/syntax/use_alias_ok.mtn                                   # 18
-tests/syntax/use_in_block_ok.mtn                                # 18
-tests/syntax/import_in_boundary_rejected.mtn                    # 18
-tests/syntax/include_warding_ok.mtn                             # 27
-tests/syntax/include_unwarded_ok.mtn                            # 27
-tests/syntax/include_in_block_ok.mtn                            # 27
 tests/syntax/strict_var_ok.mtn                                  # 26
 tests/syntax/strict_block_removed.mtn                           # 26
 tests/syntax/strict_const_rejected.mtn                          # 26
