@@ -25,8 +25,8 @@ shift $((OPTIND-1))
 targets=("$@"); [ ${#targets[@]} -eq 0 ] && targets=(tests)
 files=()
 for t in "${targets[@]}"; do
-  if [ -d "$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "$t" -name '*.mtn' | sort)
-  elif [ -d "tests/$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "tests/$t" -name '*.mtn' | sort)
+  if [ -d "$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "$t" -name '*.mtn' -not -path '*/fixtures/*' | sort)
+  elif [ -d "tests/$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "tests/$t" -name '*.mtn' -not -path '*/fixtures/*' | sort)
   else files+=("$t"); fi
 done
 

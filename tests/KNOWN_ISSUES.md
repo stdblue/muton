@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体（[expected-failures.txt](expected-failures.txt) 基準）: develop `17a3dc2` 時点で **既知 FAIL 9 件**（P2: 8 件、将来版 #20: 1 件）。v0.2.0 P1 課題は全件解消済み。
+全体（[expected-failures.txt](expected-failures.txt) 基準）: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / **既知 FAIL 1 件**（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -99,6 +99,14 @@
 
 #26 の補足: write skew の防止（別スクリプトが strict 変数を読んで別バウンダリーへ書く処理の逐次化）は `tests/run.sh` では再現できないため、実装時に Rust（`Engine` を 2 スレッドから呼ぶ）で試験を追加する。ロックは `lock.rs` の既存の排他・意図ロックで表現できる（strict 変数に排他、親バウンダリーに意図）。
 
+## v0.2.0 コンセプト適合確認で見つかった障害（2026-12-19、develop `426b682`）
+
+| # | 障害 | 再現スクリプト | 期待（ADR-015 5.6-4） | `426b682` での結果 | 再現 |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 28 | func 内で短い名前で取り込んだスクリプト（自動変数）の func を呼ぶと、取り込み先の変数が見えない。呼び出し先から戻ると呼び出し元の取り込み済み func も消える | `tests/functional/basic/include_in_func_auto_var.mtn`<br>`tests/functional/basic/include_in_func_rollback.mtn` | `122 122` / `2`、`1` | `undefined variable '__arg.t.n'`（ブロック内・親を明示した名前の取り込みは正常） | 解消（呼び出し時に呼び出し元の取り込み名前空間を引き継ぎ、戻るときに書き戻す。`executor.rs` `push_call_frame` / `pop_call_frame`） |
+
+#28 の補足: 原因は、func 呼び出しのたびに呼び出し元の自動変数（`__arg.*`）を退避する処理が、取り込み名前空間 `__arg.<name>.*` も退避していたこと。取り込み先の func を呼ぶときだけ、その名前空間を呼び出し先から見えるまま残す。取り込み先の func の仮引数名が取り込み名と同じ場合は `name.collision` で止める。取り込み用のスクリプトは各フォルダーの `fixtures/` に置き、`tests/run.sh` は `fixtures/` を単独では実行しない。
+
 ## 優先度と対応版（2026-12-18 振り分け、master `0564c3e`）
 
 根拠は `docs/roadmap.md` の各版の実現条件・完了条件。
@@ -141,6 +149,7 @@
 
 - ブロック内の do-while で `continue` の警告が作られない。CLI は警告を表示しない（ADR-014）
 - 修飾なしの `:serialize` / `:restore` は、L4 に同名 func があってもファイル操作として扱う（コード読みのみ、未再現）
+- バウンダリーの func から同じバウンダリーの別の func を短い名前で呼べない（`bank { func a() { b(); } func b() { } }` の `bank:a()` が `undefined function 'b'`）。取り込んだスクリプト内の func 同士でも同じ。v0.1.4 から同じ挙動で、func 呼び出し（メッセージではない）の名前解決順が仕様に書かれていない（2026-12-19 確認、未登録）
 
 ## 再確認の手順
 

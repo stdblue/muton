@@ -1,0 +1,4 @@
+// 取り込み用フィクスチャ（tests/run.sh は fixtures/ を単独実行しない）
+var n = 0;
+func inc() { n += 1; }
+func get() { return n; }

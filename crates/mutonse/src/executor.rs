@@ -422,6 +422,14 @@ enum DispatchOutcome<'f> {
 #[derive(Clone)]
 struct SavedCallState {
     prev_args: Vec<(String, Value)>,
+    /// Caller-frame auto-variable include namespace (`__arg.<name>`) shared with the callee
+    /// when calling a func defined by that include (ADR-015 5.6-4).
+    shared_include_ns: Option<String>,
+    /// Caller-frame function-local include funcs/origins/loaded entries (`__arg.*`), restored on return.
+    prev_arg_local_funcs: Vec<((String, String), FuncDecl)>,
+    prev_arg_local_func_origins: Vec<((String, String), String)>,
+    prev_arg_local_includes: Vec<(String, String)>,
+    prev_has_arg_local_funcs: bool,
     prev_arg_consts: Vec<String>,
     prev_arg_frozens: Vec<String>,
     prev_arg_mutated: Vec<String>,
@@ -571,6 +579,50 @@ fn drain_arg_set(set: &mut BTreeSet<String>) -> Vec<String> {
         set.remove(k);
     }
     keys
+}
+
+/// True if `path` is the namespace `ns` itself or lies under it.
+fn in_ns(path: &str, ns: &str) -> bool {
+    path == ns || (path.len() > ns.len() && path.starts_with(ns) && path.as_bytes()[ns.len()] == b'.')
+}
+
+/// Move the entries under `ns` from `drained` back into `map` (they stay visible to the callee).
+fn keep_ns_entries(map: &mut BTreeMap<String, Value>, drained: &mut Vec<(String, Value)>, ns: &str) {
+    drained.retain(|(k, v)| {
+        if in_ns(k, ns) {
+            map.insert(k.clone(), v.clone());
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn keep_ns_set(set: &mut BTreeSet<String>, drained: &mut Vec<String>, ns: &str) {
+    drained.retain(|k| {
+        if in_ns(k, ns) {
+            set.insert(k.clone());
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn take_ns_entries(map: &BTreeMap<String, Value>, ns: &str) -> Vec<(String, Value)> {
+    map.range(ns.to_string()..)
+        .take_while(|(k, _)| k.starts_with(ns))
+        .filter(|(k, _)| in_ns(k, ns))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn take_ns_set(set: &BTreeSet<String>, ns: &str) -> Vec<String> {
+    set.range(ns.to_string()..)
+        .take_while(|k| k.starts_with(ns))
+        .filter(|k| in_ns(k, ns))
+        .cloned()
+        .collect()
 }
 
 pub fn execute_direct_message(
@@ -1688,6 +1740,28 @@ impl<'f> ExecContext<'f> {
             ));
         }
 
+        // A parameter must not shadow the shared include namespace (ADR-015 5.6-4)
+        if let Some(ns) = spec
+            .origin_boundary
+            .as_deref()
+            .filter(|o| o.starts_with(ARG_RANGE_START))
+        {
+            for param in &decl.params {
+                let local_key = format!("__arg.{}", param.name);
+                if in_ns(&local_key, ns) || in_ns(ns, &local_key) {
+                    return Err(RuntimeError::with_code(
+                        "name.collision",
+                        format!(
+                            "parameter '{}' of func '{}' collides with the function-local script include '{}' (ADR-015 5.6-4)",
+                            param.name,
+                            decl.name,
+                            ns.trim_start_matches(ARG_RANGE_START)
+                        ),
+                    ));
+                }
+            }
+        }
+
         // Validate parameter types before mutating caller state
         let mut child_type_constraints = HashMap::new();
         let mut contract_checks: Vec<(String, Vec<String>)> = Vec::new();
@@ -1754,11 +1828,85 @@ impl<'f> ExecContext<'f> {
             (Some(prev_ext), prev_valid, child_nm)
         };
 
-        let prev_args = drain_arg_map(&mut self.memory);
-        let prev_arg_consts = drain_arg_set(&mut self.const_paths);
-        let prev_arg_frozens = drain_arg_set(&mut self.frozen_paths);
-        let prev_arg_mutated = drain_arg_set(&mut self.mutated_paths);
-        let prev_arg_deleted = drain_arg_set(&mut self.deleted_paths);
+        // A func defined by an auto-variable include (`__arg.<name>`, ADR-015 5.6-4) operates on
+        // the caller frame's include namespace, so that namespace stays visible to the callee.
+        let shared_include_ns = spec
+            .origin_boundary
+            .as_deref()
+            .filter(|o| o.starts_with(ARG_RANGE_START))
+            .map(str::to_string);
+
+        let mut prev_args = drain_arg_map(&mut self.memory);
+        let mut prev_arg_consts = drain_arg_set(&mut self.const_paths);
+        let mut prev_arg_frozens = drain_arg_set(&mut self.frozen_paths);
+        let mut prev_arg_mutated = drain_arg_set(&mut self.mutated_paths);
+        let mut prev_arg_deleted = drain_arg_set(&mut self.deleted_paths);
+        if let Some(ns) = &shared_include_ns {
+            keep_ns_entries(&mut self.memory, &mut prev_args, ns);
+            keep_ns_set(&mut self.const_paths, &mut prev_arg_consts, ns);
+            keep_ns_set(&mut self.frozen_paths, &mut prev_arg_frozens, ns);
+            keep_ns_set(&mut self.mutated_paths, &mut prev_arg_mutated, ns);
+            keep_ns_set(&mut self.deleted_paths, &mut prev_arg_deleted, ns);
+        }
+
+        // Function-local include funcs belong to the caller frame: hide them from the callee
+        // (except the shared namespace) and restore them on return.
+        let prev_has_arg_local_funcs = self.has_arg_local_funcs;
+        let mut prev_arg_local_funcs = Vec::new();
+        let mut prev_arg_local_func_origins = Vec::new();
+        let mut prev_arg_local_includes = Vec::new();
+        if self.has_arg_local_funcs {
+            let keys: Vec<(String, String)> = self
+                .local_module_funcs
+                .keys()
+                .filter(|k| k.0.starts_with(ARG_RANGE_START))
+                .cloned()
+                .collect();
+            for k in keys {
+                let shared = shared_include_ns.as_deref().is_some_and(|ns| in_ns(&k.0, ns));
+                let f = if shared {
+                    self.local_module_funcs.get(&k).cloned()
+                } else {
+                    self.local_module_funcs.remove(&k)
+                };
+                if let Some(f) = f {
+                    prev_arg_local_funcs.push((k, f));
+                }
+            }
+            let keys: Vec<(String, String)> = self
+                .local_module_func_origins
+                .keys()
+                .filter(|k| k.0.starts_with(ARG_RANGE_START))
+                .cloned()
+                .collect();
+            for k in keys {
+                let shared = shared_include_ns.as_deref().is_some_and(|ns| in_ns(&k.0, ns));
+                let o = if shared {
+                    self.local_module_func_origins.get(&k).cloned()
+                } else {
+                    self.local_module_func_origins.remove(&k)
+                };
+                if let Some(o) = o {
+                    prev_arg_local_func_origins.push((k, o));
+                }
+            }
+            let keys: Vec<String> = self
+                .local_loaded_includes
+                .keys()
+                .filter(|k| k.starts_with(ARG_RANGE_START))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(v) = self.local_loaded_includes.remove(&k) {
+                    prev_arg_local_includes.push((k, v));
+                }
+            }
+            self.has_arg_local_funcs = shared_include_ns.is_some()
+                && self
+                    .local_module_funcs
+                    .keys()
+                    .any(|k| k.0.starts_with(ARG_RANGE_START));
+        }
 
         let mut new_name_map = child_name_map;
         let mut arg_boundaries = spec.arg_boundaries;
@@ -1786,6 +1934,11 @@ impl<'f> ExecContext<'f> {
 
         let saved = Box::new(SavedCallState {
             prev_args,
+            shared_include_ns,
+            prev_arg_local_funcs,
+            prev_arg_local_func_origins,
+            prev_arg_local_includes,
+            prev_has_arg_local_funcs,
             prev_arg_consts,
             prev_arg_frozens,
             prev_arg_mutated,
@@ -1863,11 +2016,28 @@ impl<'f> ExecContext<'f> {
     }
 
     fn pop_call_frame(&mut self, saved: SavedCallState) {
+        // Carry the callee's updates to the caller's shared include namespace back (ADR-015 5.6-4)
+        let shared_back = saved.shared_include_ns.as_deref().map(|ns| {
+            (
+                take_ns_entries(&self.memory, ns),
+                take_ns_set(&self.const_paths, ns),
+                take_ns_set(&self.frozen_paths, ns),
+                take_ns_set(&self.mutated_paths, ns),
+                take_ns_set(&self.deleted_paths, ns),
+            )
+        });
         let _ = drain_arg_map(&mut self.memory);
         let _ = drain_arg_set(&mut self.const_paths);
         let _ = drain_arg_set(&mut self.frozen_paths);
         let _ = drain_arg_set(&mut self.mutated_paths);
         let _ = drain_arg_set(&mut self.deleted_paths);
+        if let Some((mem, consts, frozens, mutated, deleted)) = shared_back {
+            self.memory.extend(mem);
+            self.const_paths.extend(consts);
+            self.frozen_paths.extend(frozens);
+            self.mutated_paths.extend(mutated);
+            self.deleted_paths.extend(deleted);
+        }
 
         if self.has_arg_local_funcs {
             self.local_module_funcs
@@ -1878,6 +2048,16 @@ impl<'f> ExecContext<'f> {
                 .retain(|k, _| !k.starts_with(ARG_RANGE_START));
             self.has_arg_local_funcs = false;
         }
+        for (k, f) in saved.prev_arg_local_funcs {
+            self.local_module_funcs.insert(k, f);
+        }
+        for (k, o) in saved.prev_arg_local_func_origins {
+            self.local_module_func_origins.insert(k, o);
+        }
+        for (k, v) in saved.prev_arg_local_includes {
+            self.local_loaded_includes.insert(k, v);
+        }
+        self.has_arg_local_funcs = saved.prev_has_arg_local_funcs;
 
         for (k, v) in saved.prev_args {
             self.memory.insert(k, v);
