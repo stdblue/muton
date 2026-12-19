@@ -1,8 +1,14 @@
-// 目的: try 内の muton.fs:write が失敗時にロールバックされること（前回課題 4）
-// 状態: FAIL (v0.1.3: true)
+// 目的: ロールバックは外部 I/O を取り消さないこと（ADR-019）。try 内の muton.fs:write は
+//       bail でロールバックした後も残り、内容も書いたとおりであること
+// 状態: PASS（v0.1.4。旧 KNOWN_ISSUES #8 は ADR-019 で仕様どおりに変更）
 import muton.fs;
+const path = "target/muton-tests-try_fs_write.out";
+var n = 0;
 try {
-    muton.fs:write("target/muton-tests-try_fs_write.out", "x");
+    n = 1;
+    muton.fs:write(path, "written-before-bail");
     bail "boom";
 } recover (err) { stdout << "recovered " << err.code << endl; }
-stdout << muton.fs:exists("target/muton-tests-try_fs_write.out") << endl;
+stdout << n << endl;
+stdout << muton.fs:exists(path) << endl;
+stdout << muton.fs:read(path) << endl;

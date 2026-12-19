@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体: `tests/` 114 件中 91 PASS / 23 FAIL（`47421a2`、#26 の 4 件を追加。旧 `strict_block` は `strict_var` に置き換え）。`63eabe4` 時点は 111 件中 92 PASS / 19 FAIL（`b285de9` 77 / 34、`b1d66e5` 83 / 28、`4cfa6b1` 90 / 21、`d6e2644` 91 / 20）。23 件はすべて下表の未解消の障害に対応。
+全体: `tests/` 114 件中 92 PASS / 22 FAIL（develop `babe603` ＋ ADR-019。#8 を仕様どおりに変更し、`rollback_external_fs` の期待値を「ファイルが残る」に変えて PASS）。`47421a2` 時点は 114 件中 91 PASS / 23 FAIL（#26 の 4 件を追加。旧 `strict_block` は `strict_var` に置き換え）。`63eabe4` 時点は 111 件中 92 PASS / 19 FAIL（`b285de9` 77 / 34、`b1d66e5` 83 / 28、`4cfa6b1` 90 / 21、`d6e2644` 91 / 20）。22 件はすべて下表の未解消の障害に対応。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -35,7 +35,7 @@
 
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 8 | try のロールバック後も try 内で `fs:write` したファイルが残る | `tests/concept/rollback_external_fs.mtn` | `false` | 毎回 `true` | する |
+| 8 | （仕様どおりと判断。下の「優先度と対応版」を参照）try のロールバック後も try 内で `fs:write` したファイルが残る | `tests/concept/rollback_external_fs.mtn` | ファイルが残る（ADR-019。旧期待は `false`） | 毎回残る | 仕様どおり（障害ではない） |
 | 9 | `err.code` が `runtime.error` に潰れる | `tests/functional/error_handling/err_codes_distinguish_kinds.mtn`<br>`examples/llm/pending/err_code_kinds.mtn` | 種類ごとに別コード | 毎回 `false`（同じコード） | する |
 | 10 | `bail` のコードが終了コードにならない | ★`tests/functional/error_handling/bail_exit_code.mtn`<br>`tests/redundancy/stdout_before_bail.mtn`（#13 と複合） | 終了コード 7 / 3 | 毎回 1 | する |
 | 11 | 実行時エラーに行番号が出ない | ★`tests/functional/error_handling/runtime_error_line_number.mtn`<br>`tests/concept/failfast_undefined_function_message.mtn`（#22 と複合） | stderr に `5:` / `2:` | `RuntimeError: division by zero` のみ | する（ParseError には行・列が出る） |
@@ -105,7 +105,6 @@
 | # | 障害 | 根拠 |
 | :-- | :-- | :-- |
 | 23, 24 | バウンダリーの配置、func 自由変数の解決 | v0.2.0「セルの入力と変更の反映を定める」。名前の解決先が呼び出し側で変わると、同じスクリプトで結果が一致しない |
-| 8 | try 内の `fs:write` が残る | v0.2.0「未確定のエンジン内変更と、取り消せない外部 I/O を区別する」。今は区別も記述も無い |
 | 13 | stdout がブロック終了まで出ず、bail で消える | v0.2.0「出力を観測できる時点、未回復エラーで停止した時点に残る状態を定める」 |
 | 9 | `err.code` が `runtime.error` に潰れる | v0.2.0「一時障害と再試行の安全性を定める」。種類を区別できないと再試行の可否を判断できない |
 | 12 | 深い再帰でプロセスが abort | v0.2.0「未回復エラーで停止した時点に残る状態」を定められない。v0.4.0 の常駐前提も崩す。まず捕捉可能なエラーにする（1 万段の達成は負荷目標として後でよい） |
@@ -130,6 +129,7 @@
 | 20 | 2,000 ブロックで遅い | v0.4.0＋v0.6.0 | 原因のうち ObjectGraph の全量クローンは v0.4.0「部分ビューや CoW・構造共有を導入し、コピー量を測る」、1 ブロック 1 OS スレッドは v0.6.0「実行資源に上限のあるワーカープール」で解消する |
 | 15（暴走対策） | 上限撤廃後の無限ループの扱い | v0.6.0 | v0.6.0「協調的な実行切り替えとキャンセル」「意図的な無限ループと独立セルを同時に動かして独立セルが進む」。v0.2.0 では上限を外し、暴走検出・中断は v0.6.0 で入れる |
 | 18 | `import ... as`、`import "path"`、`use ... as` | 拡張トラック「ロードと通信」 | roadmap の独立トラックに明記。#23 の曖昧参照は完全修飾名で解決できるので v0.2.0 の前提にならない |
+| 8 | try 内の `fs:write` がロールバック後も残る | 仕様どおり（うぇね判断 2026-12-19、ADR-019） | ロールバックが戻すのはエンジン内の未確定変更だけで、ファイル出力・ネットワーク・stdout などの外部 I/O は取り消さない。ファイル出力はどこで止まったかが情報になり、エンジンが保証できない取り消しは背負わない。取り消し可能なファイル操作が必要なら拡張機能（recoverable file stream など）で提供する。再現スクリプトは期待値を「ファイルが残る」に変えて PASS |
 | 19 | トップレベル変数を書くブロックが逐次になる | 仕様どおり（うぇね判断 2026-12-18） | トップレベル変数はファイルバウンダリー（既定 warding）のメンバーなので逐次が正しい。実測でも warding の名前付きバウンダリーと同じ 0.15 秒、`unwarded` と別バウンダリーは 0.085 秒。並列にしたい場合は新設の `//! muton:unwarded`（未実装、#25）を使う |
 | 25 | ファイルヘッダー `//! muton:warding` / `//! muton:unwarded` が未実装 | v0.2.0（P2） | 仕様に追加（うぇね決定 2026-12-18）。現状は `HeaderError: missing value for header directive 'muton:unwarded'` で停止。v0.2.0「unwarded は変数ごとのロックへ明示的に切り替え」の粒度指定をファイル単位でも使えるようにする |
 

@@ -3,6 +3,14 @@
 > [!WARNING]
 > **ver. 0.x 系は破壊的な変更を含みます。** 安定版（v1.0.0）到達までは仕様・API が変更される可能性があるため、常に最新バージョンをご利用ください。
 
+## 未リリース（v0.2.0 に向けて）
+
+### 仕様の追加・変更（ドキュメント）
+- **ADR-019: ロールバックはエンジン内の未確定変更だけを戻し、外部 I/O は取り消さない**（うぇね決定 2026-12-19）:
+  - `try` / `retry` / `>> recover` / `bail` のロールバックは Object Graph 上の未確定変更だけを戻す。ファイル出力・ネットワーク・`stdout` などの外部 I/O は取り消さない。取り消し可能なファイル操作が必要なら拡張機能で提供する。
+  - `docs/muton-script.md` 5.5 に「ロールバックの範囲」を追加し、`mutonse.md`・`roadmap.md`・`essential_mustonse.md`・`coding-style.md`・`llms.txt`・`llm/good-vs-bad.md` を更新。
+  - 既知障害 #8 は仕様どおりに変更（P1 から外す）。`tests/concept/rollback_external_fs.mtn` の期待値を「ファイルが残る」に変更し、`tests/expected-failures.txt` から削除（114 件中 92 PASS / 22 FAIL）。
+
 ## v0.1.4 — 依存追跡の健全化（ブロック間の RAW / WAR / WAW 依存・ループ / `func` の副作用収集）
 
 v0.1.3 で見つかった「並列化したブロックの結果が逐次実行と一致しない」障害（データ消失・順序の非決定）をコード側で解消したリリースです。既知障害の番号は [tests/KNOWN_ISSUES.md](tests/KNOWN_ISSUES.md) の番号です（`Closes #n` は GitHub の Issue 番号）。
