@@ -7,10 +7,9 @@
 # 障害を直した PR では、同じ PR でこの一覧と KNOWN_ISSUES.md の両方を更新してください。
 #
 # 書式: <テストのパス>  # <障害番号（KNOWN_ISSUES.md）> <メモ>
-# 基準: master 3a6223b（v0.1.4）、114 件中 91 PASS / 23 FAIL
+# 基準: develop babe603 ＋ ADR-019（#8 を仕様どおりに変更）、114 件中 92 PASS / 22 FAIL
 
 # B. トランザクション / エラー処理
-tests/concept/rollback_external_fs.mtn                          # 8
 tests/functional/error_handling/err_codes_distinguish_kinds.mtn # 9
 tests/functional/error_handling/bail_exit_code.mtn              # 10
 tests/functional/error_handling/runtime_error_line_number.mtn   # 11

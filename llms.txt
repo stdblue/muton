@@ -152,6 +152,7 @@ unwarded stats { var hits = 0; var misses = 0; }
 ## エラー処理（try / retry / recover / bail）
 
 - 失敗するとそのブロックの変更をすべて捨てて実行前に戻り、`recover` があればそこへ、無ければ停止する（Fail-Fast）。通常の実行で起きるロールバックはこれだけ。
+- ロールバックで戻るのはエンジン内の変更だけ。ファイル出力・通信・stdout などの外部 I/O は取り消さない（仕様、ADR-019）。失敗時に残ると困る書き込みは try の外で行う。
 - `try { } recover (err) { }`、`retry(N) { } recover (err) { }`、`値 >> ... >> recover (err) { return 代替; }`。`(err)` は省略可。
 - `retry(N)` は `err.retryable == true`（通信の一時断・CAS 競合など）だけ再試行。`bail` や型・算術・契約エラーは 1 回で打ち切る。
 - `bail;` / `bail "理由";` / `bail 1;` / `bail 1, "理由";`。引数は integer と string だけ。
@@ -196,12 +197,11 @@ use very.long.path as short;            // 静的別名
 | バウンダリーの中の配列に `obj.xs:push(v)` できない（`is not an array`） | 配列はトップレベルの `var` に置く |
 | `:freeze` 後の書き込みが通ることがある（実行ごとに変わる） | `const` を使う |
 | システムエラーの `err.code` がすべて `"runtime.error"` | `err.code` は `"user.bailed"` と `"contract.violation"` の判定にだけ使う |
-| stdout がブロック終了まで溜められ、停止すると消える。失敗した try の中の stdout も消える | 確実に残す出力は try の外か recover に書く。進捗は stderr |
+| stdout がブロック終了まで溜められ、停止すると消える。失敗した try の中の stdout も消える（仕様では残る。ADR-019、#13） | 確実に残す出力は try の外か recover に書く。進捗は stderr |
 | bail のコードが終了コードにならない（常に 1） | 終了コードで状態を返さない |
 | 再帰 500 段前後でプロセスが落ちる。ループ上限 100 万回 | 深い再帰を避ける |
 | 整数オーバーフローが停止せずラップする | 大きな値の範囲を自分で確認する |
 | `import ... as`、`import "パス"`、`use ... as` が構文エラー | `import muton.str;` の形だけ使い、完全修飾名で呼ぶ |
-| try の中の `muton.fs:write` は失敗しても取り消されない（扱いは仕様検討中） | 取り消せない I/O は try の外で行う |
 
 ## 関連ファイル
 

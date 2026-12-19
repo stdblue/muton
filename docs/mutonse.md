@@ -22,6 +22,7 @@
 - 前状態を保持・切替できるため **Undo / Redo** を実現する。
 - メモリ肥大化を防ぐため、`commit` によって現在のオブジェクトグラフを確定し、不要な Undo バッファーを削除する。
   - **通常のスクリプト実行（非 REPL）**: 明示的な `commit` / `undo` / `transact` は使用せず、`try` / `retry` / `>> recover` による失敗時ロールバックが**実行状態で発生する唯一の rollback 処理**となる（回復修飾子なしの失敗時はクローンをアタッチせず Fail-Fast 停止）。
+    - ロールバックが戻すのはオブジェクトグラフ上の未確定の変更だけで、ファイル出力・ネットワーク・`stdout` などの外部 I/O は取り消さない（[ADR-019](design-decisions.md#adr-019-ロールバックはエンジン内の未確定変更だけを戻し外部-io-は取り消さない)）。Undo / Redo も同様に外部 I/O を逆転させない。
   - **インタラクティブ実行（対話環境）**: `mutonse` に対するメッセージング（`mutonse:ls` / `mutonse:commit` / `mutonse:undo` / `mutonse:transact` 等、REPL 省略形 `:ls` / `:commit`）として操作機能を提供する。
 
 ---
