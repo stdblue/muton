@@ -378,11 +378,20 @@ impl<'f> FuncRef<'f> {
     }
 }
 
+/// Snapshot copy of a memory boundary passed by value as a function argument (ADR-012, #16).
+/// Preserves the no-reference axiom: mutations inside the callee affect only `__arg.<param>.*`.
+#[derive(Debug, Clone)]
+struct BoundarySnapshot {
+    entries: Vec<(String, Value)>,
+    consts: Vec<String>,
+}
+
 struct CallSpec<'f> {
     func: FuncRef<'f>,
     target_binding: Option<(Option<String>, String)>,
     origin_boundary: Option<String>,
     args: Vec<Value>,
+    arg_boundaries: Vec<Option<BoundarySnapshot>>,
 }
 
 enum DispatchOutcome<'f> {
@@ -1034,6 +1043,7 @@ enum Frame<'a, 'f> {
         args: ExprList<'a>,
         idx: usize,
         values: Vec<Value>,
+        boundaries: Vec<Option<BoundarySnapshot>>,
     },
     MsgArgs {
         target_path: String,
@@ -1042,6 +1052,7 @@ enum Frame<'a, 'f> {
         args: ExprList<'a>,
         idx: usize,
         values: Vec<Value>,
+        boundaries: Vec<Option<BoundarySnapshot>>,
     },
     MsgValueFallback {
         selector: String,
@@ -1589,6 +1600,35 @@ impl<'f> ExecContext<'f> {
         self.eof_hit = snap.eof_hit;
     }
 
+    /// If `expr` refers to a memory boundary (no scalar entry at `path`, but has child keys
+    /// under `{path}.`), capture a value-copied `BoundarySnapshot` (ADR-012, #16).
+    fn try_capture_boundary(&self, expr: &Expr) -> Option<BoundarySnapshot> {
+        if !matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Member { .. }) {
+            return None;
+        }
+        let path = self.resolve_path(expr).ok()?;
+        if self.memory.contains_key(&path) {
+            return None;
+        }
+        let start = format!("{path}.");
+        let end = format!("{path}/");
+        let mut entries = Vec::new();
+        let mut consts = Vec::new();
+        for (k, v) in self.memory.range(start..end) {
+            if let Some(rel) = k.strip_prefix(&format!("{path}.")) {
+                entries.push((rel.to_string(), v.clone()));
+                if crate::object_graph::path_or_ancestor_in(&self.const_paths, k) {
+                    consts.push(rel.to_string());
+                }
+            }
+        }
+        if entries.is_empty() {
+            None
+        } else {
+            Some(BoundarySnapshot { entries, consts })
+        }
+    }
+
     fn push_call_frame<'a>(
         &mut self,
         frames: &mut Vec<Frame<'a, 'f>>,
@@ -1621,11 +1661,35 @@ impl<'f> ExecContext<'f> {
 
         // Validate parameter types before mutating caller state
         let mut child_type_constraints = HashMap::new();
-        for (param, val) in decl.params.iter().zip(spec.args.iter()) {
+        let mut contract_checks: Vec<(String, Vec<String>)> = Vec::new();
+        for (i, (param, val)) in decl.params.iter().zip(spec.args.iter()).enumerate() {
             let local_key = format!("__arg.{}", param.name);
+            let is_boundary = spec
+                .arg_boundaries
+                .get(i)
+                .is_some_and(Option::is_some);
             if let Some(hint) = &param.type_hint {
                 let expected = hint.join(".");
-                if !value_matches_type(val, &expected) {
+                if self.funcs.contracts.contains_key(&expected) {
+                    if !is_boundary {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!(
+                                "ContractViolation: parameter '{}' of func '{}' expects boundary satisfying contract '{}', got {val:?} (ADR-012)",
+                                param.name, decl.name, expected
+                            ),
+                        ));
+                    }
+                    contract_checks.push((local_key, hint.clone()));
+                } else if is_boundary {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "TypeError: parameter '{}' of func '{}' expects type '{}', got boundary object",
+                            param.name, decl.name, expected
+                        ),
+                    ));
+                } else if !value_matches_type(val, &expected) {
                     return Err(RuntimeError::with_code(
                         "type.mismatch",
                         format!(
@@ -1633,8 +1697,9 @@ impl<'f> ExecContext<'f> {
                             param.name, decl.name, expected, val, expected
                         ),
                     ));
+                } else {
+                    child_type_constraints.insert(local_key, expected);
                 }
-                child_type_constraints.insert(local_key, expected);
             }
         }
 
@@ -1667,10 +1732,21 @@ impl<'f> ExecContext<'f> {
         let prev_arg_deleted = drain_arg_set(&mut self.deleted_paths);
 
         let mut new_name_map = child_name_map;
-        for (param, val) in decl.params.iter().zip(spec.args.into_iter()) {
+        let mut arg_boundaries = spec.arg_boundaries;
+        for (i, (param, val)) in decl.params.iter().zip(spec.args.into_iter()).enumerate() {
             let local_key = format!("__arg.{}", param.name);
             new_name_map.insert(param.name.clone(), local_key.clone());
-            self.memory.insert(local_key, val);
+            let b_snap = arg_boundaries.get_mut(i).and_then(Option::take);
+            if let Some(snap) = b_snap {
+                for (rel, v) in snap.entries {
+                    self.memory.insert(format!("{local_key}.{rel}"), v);
+                }
+                for rel in snap.consts {
+                    self.const_paths.insert(format!("{local_key}.{rel}"));
+                }
+            } else {
+                self.memory.insert(local_key, val);
+            }
         }
 
         let (target_alias, module_scope) = match spec.target_binding {
@@ -1710,6 +1786,21 @@ impl<'f> ExecContext<'f> {
         self.in_nested_block = false;
         self.eof_hit = false;
         self.call_depth += 1;
+
+        // Verify structural contracts on boundary parameters (ADR-012 / ADR-016)
+        for (local_key, contract_path) in &contract_checks {
+            if let Err(err) = verify_contract_against(
+                self.funcs,
+                &self.memory,
+                &self.const_paths,
+                local_key,
+                contract_path,
+                true,
+            ) {
+                self.pop_call_frame(*saved);
+                return Err(err);
+            }
+        }
 
         let (func_name, ret_type, body_list) = match spec.func {
             FuncRef::Borrowed(f) => (
@@ -2415,6 +2506,7 @@ impl<'f> ExecContext<'f> {
                                             target_binding: None,
                                             origin_boundary: origin,
                                             args: Vec::new(),
+                                            arg_boundaries: Vec::new(),
                                         },
                                     )?;
                                 } else {
@@ -2425,8 +2517,23 @@ impl<'f> ExecContext<'f> {
                                         args: mk_exprs(args),
                                         idx: 1,
                                         values: Vec::with_capacity(args.len()),
+                                        boundaries: Vec::with_capacity(args.len()),
                                     });
-                                    frames.push(Frame::EvalExpr(first));
+                                    if let Some(snap) = self.try_capture_boundary(first.as_expr()) {
+                                        val_stack.push(Value::Void);
+                                        if let Some(Frame::CallArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(Some(snap));
+                                        }
+                                    } else {
+                                        if let Some(Frame::CallArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(None);
+                                        }
+                                        frames.push(Frame::EvalExpr(first));
+                                    }
                                 }
                             } else {
                                 return Err(RuntimeError::with_code(
@@ -2465,8 +2572,23 @@ impl<'f> ExecContext<'f> {
                                         args: mk_exprs(args),
                                         idx: 1,
                                         values: Vec::with_capacity(args.len()),
+                                        boundaries: Vec::with_capacity(args.len()),
                                     });
-                                    frames.push(Frame::EvalExpr(first));
+                                    if let Some(snap) = self.try_capture_boundary(first.as_expr()) {
+                                        val_stack.push(Value::Void);
+                                        if let Some(Frame::MsgArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(Some(snap));
+                                        }
+                                    } else {
+                                        if let Some(Frame::MsgArgs { boundaries, .. }) =
+                                            frames.last_mut()
+                                        {
+                                            boundaries.push(None);
+                                        }
+                                        frames.push(Frame::EvalExpr(first));
+                                    }
                                 }
                             } else {
                                 frames.push(Frame::MsgValueFallback {
@@ -3475,6 +3597,7 @@ impl<'f> ExecContext<'f> {
                                 args,
                                 idx: 1,
                                 values,
+                                boundaries: vec![None],
                             });
                             frames.push(Frame::EvalExpr(first));
                         } else {
@@ -3507,6 +3630,7 @@ impl<'f> ExecContext<'f> {
                                 args,
                                 idx: 1,
                                 values,
+                                boundaries: vec![None],
                             });
                             frames.push(Frame::EvalExpr(first));
                         } else {
@@ -3517,6 +3641,7 @@ impl<'f> ExecContext<'f> {
                                     target_binding: None,
                                     origin_boundary: origin,
                                     args: values,
+                                    arg_boundaries: Vec::new(),
                                 },
                             )?;
                         }
@@ -3546,6 +3671,7 @@ impl<'f> ExecContext<'f> {
                                 target_binding: None,
                                 origin_boundary: origin,
                                 args: vec![piped],
+                                arg_boundaries: Vec::new(),
                             },
                         )?;
                     }
@@ -3688,17 +3814,33 @@ impl<'f> ExecContext<'f> {
                     args,
                     idx,
                     mut values,
+                    mut boundaries,
                 } => {
                     values.push(val_stack.pop().unwrap_or(Value::Void));
                     if let Some(next) = args.get(idx) {
-                        frames.push(Frame::CallArgs {
-                            func,
-                            origin,
-                            args,
-                            idx: idx + 1,
-                            values,
-                        });
-                        frames.push(Frame::EvalExpr(next));
+                        if let Some(snap) = self.try_capture_boundary(next.as_expr()) {
+                            boundaries.push(Some(snap));
+                            val_stack.push(Value::Void);
+                            frames.push(Frame::CallArgs {
+                                func,
+                                origin,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                        } else {
+                            boundaries.push(None);
+                            frames.push(Frame::CallArgs {
+                                func,
+                                origin,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                            frames.push(Frame::EvalExpr(next));
+                        }
                     } else {
                         self.push_call_frame(
                             frames,
@@ -3707,6 +3849,7 @@ impl<'f> ExecContext<'f> {
                                 target_binding: None,
                                 origin_boundary: origin,
                                 args: values,
+                                arg_boundaries: boundaries,
                             },
                         )?;
                     }
@@ -3719,18 +3862,35 @@ impl<'f> ExecContext<'f> {
                     args,
                     idx,
                     mut values,
+                    mut boundaries,
                 } => {
                     values.push(val_stack.pop().unwrap_or(Value::Void));
                     if let Some(next) = args.get(idx) {
-                        frames.push(Frame::MsgArgs {
-                            target_path,
-                            qualifier,
-                            selector,
-                            args,
-                            idx: idx + 1,
-                            values,
-                        });
-                        frames.push(Frame::EvalExpr(next));
+                        if let Some(snap) = self.try_capture_boundary(next.as_expr()) {
+                            boundaries.push(Some(snap));
+                            val_stack.push(Value::Void);
+                            frames.push(Frame::MsgArgs {
+                                target_path,
+                                qualifier,
+                                selector,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                        } else {
+                            boundaries.push(None);
+                            frames.push(Frame::MsgArgs {
+                                target_path,
+                                qualifier,
+                                selector,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                            });
+                            frames.push(Frame::EvalExpr(next));
+                        }
                     } else {
                         match self.dispatch_message(
                             &target_path,
@@ -3739,7 +3899,8 @@ impl<'f> ExecContext<'f> {
                             &values,
                         )? {
                             DispatchOutcome::Value(v) => val_stack.push(v),
-                            DispatchOutcome::Call(spec) => {
+                            DispatchOutcome::Call(mut spec) => {
+                                spec.arg_boundaries = boundaries;
                                 self.push_call_frame(frames, spec)?;
                             }
                         }
@@ -3973,6 +4134,7 @@ impl<'f> ExecContext<'f> {
                     target_binding: Some((alias, prefix)),
                     origin_boundary: origin,
                     args: args.to_vec(),
+                    arg_boundaries: Vec::new(),
                 }));
             }
             if let Some(native_fn) = self.funcs.natives.get(&qual_ns, selector) {
@@ -4013,6 +4175,7 @@ impl<'f> ExecContext<'f> {
                 target_binding: Some((None, prefix)),
                 origin_boundary: origin,
                 args: args.to_vec(),
+                arg_boundaries: Vec::new(),
             }));
         }
         if let Some(func) = self.funcs.module_funcs.get(&l1_key) {
@@ -4026,6 +4189,7 @@ impl<'f> ExecContext<'f> {
                 target_binding: Some((None, prefix)),
                 origin_boundary: origin,
                 args: args.to_vec(),
+                arg_boundaries: Vec::new(),
             }));
         }
         if let Some(native_fn) = self.funcs.natives.get(&prefix, selector) {
@@ -4064,6 +4228,7 @@ impl<'f> ExecContext<'f> {
                 target_binding: Some((alias, prefix)),
                 origin_boundary: origin,
                 args: args.to_vec(),
+                arg_boundaries: Vec::new(),
             }));
         }
 

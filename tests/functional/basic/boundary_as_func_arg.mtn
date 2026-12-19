@@ -1,5 +1,5 @@
 // 目的: バウンダリーを値として関数の引数に渡せること（ADR-012 オプションオブジェクト）
-// 状態: FAIL (v0.1.3: undefined variable 'opt')
+// 状態: PASS (BoundarySnapshot による値コピー渡し、#16)
 func port_of(o) { return o.port; }
 opt { var port = 9000; }
 stdout << port_of(opt) << endl;

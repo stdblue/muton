@@ -55,7 +55,7 @@
 
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 16 | バウンダリーを値として関数の引数に渡せない（ADR-012） | ★`tests/functional/basic/boundary_as_func_arg.mtn`<br>`examples/llm/pending/option_boundary_argument.mtn`（契約付き） | 9000 | 毎回 `undefined variable 'opt'` | する |
+| 16 | バウンダリーを値として関数の引数に渡せない（ADR-012） | ★`tests/functional/basic/boundary_as_func_arg.mtn`<br>`examples/llm/pending/option_boundary_argument.mtn`（契約付き） | 9000 | 値コピー渡し（`BoundarySnapshot`）＋仮引数 `contract` 検証で PASS | 解消（`executor.rs` ADR-012） |
 | 17 | `obj.xs:push(v)` でバウンダリー内の配列に追加できない | ★`tests/functional/basic/boundary_array_push.mtn` | 2 | 毎回 `':push' target 'o.xs' is not an array` | する |
 | 18 | `import ... as`、`use ... as` が構文エラー（`import "path"` は ADR-015 改訂で廃止。#27 を参照）。バウンダリー宣言の中の `import` が受理される（ADR-003 改訂でファイル直下だけ） | ★`tests/syntax/import_alias_ok.mtn`<br>★`tests/syntax/use_alias_ok.mtn`<br>`tests/syntax/use_in_block_ok.mtn`<br>`tests/syntax/import_in_boundary_rejected.mtn`<br>`examples/llm/pending/import_alias.mtn`<br>（`tests/syntax/import_in_block_rejected.mtn` は現状でも PASS） | parse 成功 / 拒否 | 静的エイリアス展開・配置/順序チェックで PASS | 解消（107aee0） |
 | 27 | スクリプトの取り込み構文 `warding` / `unwarded <name> "<path>";`（ADR-015 5 章、2026-12-19）が未実装 | `tests/syntax/include_warding_ok.mtn`、`tests/syntax/include_unwarded_ok.mtn`、`tests/syntax/include_in_block_ok.mtn`（受理）<br>`tests/syntax/import_path_rejected.mtn`、`include_requires_granularity.mtn`、`include_no_contract.mtn`（拒否） | 受理 / 拒否 | 全件期待通り PASS | 解消（5151f2e） |

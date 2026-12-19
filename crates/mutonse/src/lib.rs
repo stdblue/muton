@@ -5809,4 +5809,67 @@ stdout << c << "|" << d << "|" << e << endl;
         handle_b.join().unwrap();
         assert!(entered_b.load(std::sync::atomic::Ordering::Acquire));
     }
+
+    #[test]
+    fn issue_16_boundary_as_func_arg_and_contract_adr012() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                contract ServerOption {
+                    var host : string;
+                    var port : integer;
+                }
+
+                func describe(opt : ServerOption) : string {
+                    return opt.host + ":" + opt.port:string;
+                }
+
+                func port_of(o) {
+                    return o.port;
+                }
+
+                func wrap_port(o) {
+                    return port_of(o);
+                }
+
+                func mutate_copy(o) {
+                    o.port = 1234;
+                    return o.port;
+                }
+
+                server_opt {
+                    var host = "127.0.0.1";
+                    var port = 9000;
+                }
+                bad_opt {
+                    var host = "127.0.0.1";
+                }
+
+                stdout << describe(server_opt) << "|";
+                stdout << wrap_port(server_opt) << "|";
+                // Passing a boundary copies by value: caller boundary is unchanged
+                stdout << mutate_copy(server_opt) << "|" << server_opt.port << "|";
+
+                // Missing required contract field fails fast with contract.violation
+                try {
+                    var s = describe(bad_opt);
+                } recover (err) {
+                    stdout << err.code << "|";
+                }
+
+                // Scalar passed where contract boundary is expected fails fast
+                try {
+                    var s = describe(42);
+                } recover (err) {
+                    stdout << err.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "127.0.0.1:9000|9000|1234|9000|contract.violation|contract.violation"
+        );
+    }
 }
