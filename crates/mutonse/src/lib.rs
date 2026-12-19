@@ -5488,4 +5488,29 @@ stdout << c << "|" << d << "|" << e << endl;
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn issue_14_integer_overflow_fails_fast() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                var max_i = 9223372036854775807;
+                var min_i = -max_i - 1;
+                try { var x = max_i + 1; } recover (err) { stdout << err.code << "|" << err.retryable << "|"; }
+                try { var x = min_i - 1; } recover (err) { stdout << err.code << "|"; }
+                try { var x = max_i * 2; } recover (err) { stdout << err.code << "|"; }
+                try { var x = min_i / -1; } recover (err) { stdout << err.code << "|"; }
+                try { var x = min_i % -1; } recover (err) { stdout << err.code << "|"; }
+                try { var x = -min_i; } recover (err) { stdout << err.code << "|"; }
+                try { var x = 1 <<< 64; } recover (err) { stdout << err.code << "|"; }
+                try { var x = 1 >>> -1; } recover (err) { stdout << err.code; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "math.overflow|false|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow"
+        );
+    }
 }

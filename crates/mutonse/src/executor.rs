@@ -1926,7 +1926,12 @@ impl<'f> ExecContext<'f> {
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Plus => self.eval_expr(inner),
                 UnaryOp::Minus => match self.eval_expr(inner)? {
-                    Value::Int(n) => Ok(Value::Int(-n)),
+                    Value::Int(n) => n.checked_neg().map(Value::Int).ok_or_else(|| {
+                        RuntimeError::with_code(
+                            "math.overflow",
+                            format!("integer overflow in -{n}"),
+                        )
+                    }),
                     Value::Float(f) => Ok(Value::Float(-f)),
                     other => Err(RuntimeError::new(format!("cannot negate {other:?}"))),
                 },
@@ -2988,7 +2993,12 @@ fn extract_member_chain(expr: &Expr) -> Option<Vec<String>> {
 fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, RuntimeError> {
     match op {
         BinaryOp::Add => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_add(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} + {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + b as f64)),
@@ -2996,14 +3006,24 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             (l, r) => Err(RuntimeError::new(format!("cannot add {l:?} and {r:?}"))),
         },
         BinaryOp::Sub => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_sub(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} - {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 - b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - b as f64)),
             (l, r) => Err(RuntimeError::new(format!("cannot subtract {l:?} and {r:?}"))),
         },
         BinaryOp::Mul => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_mul(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} * {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 * b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * b as f64)),
@@ -3011,7 +3031,12 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
         },
         BinaryOp::Div => match (left, right) {
             (Value::Int(_), Value::Int(0)) => Err(RuntimeError::new("division by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a / b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_div(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} / {b}"),
+                )
+            }),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 / b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a / b as f64)),
@@ -3019,15 +3044,38 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
         },
         BinaryOp::Mod => match (left, right) {
             (Value::Int(_), Value::Int(0)) => Err(RuntimeError::new("modulo by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a % b)),
+            (Value::Int(a), Value::Int(b)) => a.checked_rem(b).map(Value::Int).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "math.overflow",
+                    format!("integer overflow in {a} % {b}"),
+                )
+            }),
             (l, r) => Err(RuntimeError::new(format!("cannot mod {l:?} and {r:?}"))),
         },
         BinaryOp::Shl => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a << b)),
+            (Value::Int(a), Value::Int(b)) => {
+                if !(0..64).contains(&b) {
+                    Err(RuntimeError::with_code(
+                        "math.overflow",
+                        format!("integer shift overflow in {a} <<< {b} (shift count must be in 0..64)"),
+                    ))
+                } else {
+                    Ok(Value::Int(a << (b as u32)))
+                }
+            }
             (l, r) => Err(RuntimeError::new(format!("cannot shift-left {l:?} and {r:?}"))),
         },
         BinaryOp::Shr => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a >> b)),
+            (Value::Int(a), Value::Int(b)) => {
+                if !(0..64).contains(&b) {
+                    Err(RuntimeError::with_code(
+                        "math.overflow",
+                        format!("integer shift overflow in {a} >>> {b} (shift count must be in 0..64)"),
+                    ))
+                } else {
+                    Ok(Value::Int(a >> (b as u32)))
+                }
+            }
             (l, r) => Err(RuntimeError::new(format!("cannot shift-right {l:?} and {r:?}"))),
         },
         BinaryOp::Eq => Ok(Value::Bool(values_equal(&left, &right))),
