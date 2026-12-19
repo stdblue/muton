@@ -1,0 +1,9 @@
+// 目的: func 内の自動変数の取り込みで、取り込み先の func による更新も try のロールバック対象になること（ADR-015 5.6-4、ADR-019）
+// 状態: PASS
+func g() {
+  unwarded t "fixtures/counter.mtn";
+  t:inc();
+  try { t:inc(); bail "stop"; } recover (e) { }
+  return t.n;
+}
+stdout << g() << endl;

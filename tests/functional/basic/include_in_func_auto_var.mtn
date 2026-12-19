@@ -1,0 +1,19 @@
+// 目的: func 内で短い名前で取り込んだスクリプトは呼び出しごとの自動変数で、その func を呼ぶと取り込み先の変数が更新されること（ADR-015 5.6-4）
+// 状態: PASS
+func ext() { return 100; }
+func g() {
+  unwarded t "fixtures/counter.mtn";
+  t:inc();
+  var e = ext();
+  t:inc();
+  return t:get() + t.n * 10 + e;
+}
+stdout << g() << " " << g() << endl;
+func r(k) {
+  unwarded t "fixtures/counter.mtn";
+  t:inc();
+  if (k > 0) { var z = r(k - 1); }
+  t:inc();
+  return t.n;
+}
+stdout << r(3) << endl;

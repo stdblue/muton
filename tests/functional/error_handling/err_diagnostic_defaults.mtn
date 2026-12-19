@@ -1,3 +1,3 @@
-// 目的: 診断層（span・boundary・hint・facts）が未付与時に空であること
+// 目的: 診断層のうち未付与の項目（boundary・hint・facts）が空であり、span には発生位置が入ること（#11）
 // 状態: PASS
-try { bail "x"; } recover (e) { stdout << e.span:count << "|" << e.boundary << "|" << e.hint << "|" << e.facts:count << endl; }
+try { bail "x"; } recover (e) { stdout << e.span.line << "|" << e.boundary << "|" << e.hint << "|" << e.facts:count << endl; }

@@ -7,7 +7,7 @@
 # 障害を直した PR では、同じ PR でこの一覧と KNOWN_ISSUES.md の両方を更新してください。
 #
 # 書式: <テストのパス>  # <障害番号（KNOWN_ISSUES.md）> <メモ>
-# 基準: develop 17a3dc2（P1 全件解消済み、既知 FAIL 9 件）
+# 基準: develop 426b682 ＋ #28 修正（P1・P2 全件解消済み、既知 FAIL 1 件）
 
 # 性能（将来版）
 tests/load/many_blocks_2000.mtn                                 # 20 v0.4.0 CoW + v0.6.0 プール
