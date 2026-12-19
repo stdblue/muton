@@ -3,29 +3,57 @@
 > [!WARNING]
 > **ver. 0.x 系は破壊的な変更を含みます。** 安定版（v1.0.0）到達までは仕様・API が変更される可能性があるため、常に最新バージョンをご利用ください。
 
-## 未リリース（v0.2.0 に向けて）
+## v0.2.0 — 境界・名前解決・`strict var`・ヒープスタック VM・診断強化
 
-### 対話環境（REPL・`muton_cli attach`）
-- **`mutonse:ls` に引数を追加し、`mutonse:count` を新設**（うぇね決定 2026-12-19）。オブジェクト数が膨大になると全件表示の一覧が読めなくなるため。
-  - `:ls [path]`: パスで絞り込む。範囲はスクリプト側の `path:ls` と同じ（`path` 自身と `path.*`）。
-  - **破壊的変更**: `:ls` の既定を「全パスを値付きで全件表示」から「1 階層だけ表示」に変更。さらに子を持つバウンダリーは `bank.vault/ (2)`（直下の子の数）に畳む。従来と同じ全展開は `:ls -R`、`--depth N` で N 階層まで。
-  - 値は既定で 60 文字に切り詰め、改行をエスケープして 1 行に収める。`-l` で全体を表示。
-  - `:count [path]`: 配下の値の数を返す（スクリプト側の `path:count` と同じ数え方）。
-  - 件数の上限（`--limit` / `--offset`）は入れない。
-  - 仕様は `docs/mutonse.md` 2 章。REPL の `:help`、`README.md`、`docs/getting-started.md` を更新。
+v0.1.4 で残っていた v0.2.0 の **P1 / P2 課題をすべて解消** し、コードに書いた境界・エラー規約・並列意味論どおりに動作するリリースです。既知障害の番号は [tests/KNOWN_ISSUES.md](tests/KNOWN_ISSUES.md) の番号です（PR #39 / #40 で `master` にマージ済み）。
+
+### 破壊的変更（Breaking Changes）
+- **ブロック／`func` 修飾子 `strict` を廃止し、`strict var` へ移行（ADR-018 / #26、02d0f61）**:
+  - `strict { }`・`strict loop { }`・`strict warding { }`・`strict func`・`strict const`・`define strict var` を `ParseError` で拒否。
+  - `strict var x = ...;` / `public strict var x = ...;` を実装。`ObjectGraph.strict_paths` と `scheduler.rs` の `build_effective_locks` により、読み書きとも変数単位の排他ロック（親バウンダリーに意図ロック）を保持して別スクリプト間の write skew を防止。
+  - 動的アクセス（`obj[key]`）はベースパス配下の既知 `strict` 変数を保守的にロック。`public` / `protected` 短縮名参照は `engine_roots` 経由で所有エンジン変数に正規化。
+- **ファイルパス指定 `import "<path>"` を廃止し、スクリプト取り込み構文へ分離（ADR-015 5 章 / #27、5151f2e）**:
+  - `warding` / `unwarded <name> "<path>";` を実装（粒度指定必須・契約／公開修飾子不可・ネスト解決は定義ファイル基準）。
+  - 再帰的事前検証（`io.not_found`, `include.circular`, `name.collision`, `name.undefined`）と、ヘッダー粒度食い違い警告の `RunOutput.warnings` / `stderr` 出力に対応。
+  - `import` はファイル直下のみに制限し、`import` 前の使用を `import.order` で Fail-Fast 化（ADR-003 / #18、107aee0）。
+- **REPL `:ls` の既定出力を変更（f05caec, e4f3787）**:
+  - `:ls [path]` の既定を「1 階層のみ・子を持つバウンダリーを畳む・値 60 文字切り詰め」に変更（全展開は `-R`、`--depth N`、全文表示は `-l`）。`:count [path]` を新設。
+
+### 新機能・言語コア／ランタイム強化
+- **バウンダリー配置・`func` 自由変数の静的解決・名前衝突検出（#23, #24、dfcc63b）**:
+  - `public` / `protected` は `mutonse.<engine_id>.<name>`、`public shared` はクラスタ直下 `<name>`、`private` は `mutonse.<engine_id>.<script_id>.<name>` に配置。
+  - 定義元の `origin_boundary` に基づく静的自由変数解決と、同一 `//! muton:boundary` 内の衝突検出（`name.collision`）を実装。保証テスト 20 件すべて PASS。
+- **ファイルヘッダー `//! muton:warding` / `//! muton:unwarded`（#25、5151f2e）**: 値なしのファイル単位ロック粒度フラグに対応。
+- **`import ... as` / `use ... as` 静的エイリアス展開（#18、107aee0）**: ブロック内シャドーイング・エイリアス連鎖・同名衝突チェックを実装。
+- **明示的ヒープコールスタック VM への移行（#12、b966a21）**:
+  - `executor.rs` の評価器を非再帰ループ `drive` へ置換し、非末尾再帰や動的 `include` 関数を含め OS スタック消費を定数化（`d(1000)` / `d(10000)` が完走）。
+  - 安全上限 `MAX_CALL_DEPTH = 16_384` を超過した場合は捕捉可能な `runtime.stack_overflow`（`retryable = false`）を返却。
+  - 関数フレームのローカル状態退避を `"__arg.".."__arg/"` の prefix range ベースに軽量化し、毎呼び出しの `memory` / `const_paths` / `frozen_paths` 全量クローンを廃止。
+- **バウンダリーの関数引数値渡しと仮引数 `contract` 検証（#16 / ADR-012、ae29f07）**:
+  - `BoundarySnapshot` による値コピー渡し（エイリアスなし・リレー渡し可）を実装。仮引数の型注釈が契約名なら入口で `verify_contract_against` を実行し、違反時は `contract.violation` で Fail-Fast。
+- **ループの固定反復上限撤廃と定期 `yield_now` 統一（#15、17a3dc2）**:
+  - トップレベル（100 万回）およびネストループ（10 万回）の固定上限を撤廃し、`LOOP_YIELD_INTERVAL = 1_024` の協調的 `yield_now` に統一（1,000 万回ループが完走）。暴走検出・中断は v0.6.0 対応。
+
+### エラー処理・診断・I/O
+- **構造化 `err.code` の付与（#9、f7c4378）**: `executor.rs` / `native.rs` の主要エラーを `math.division_by_zero`, `math.invalid_comparison`, `type.mismatch`, `name.undefined`, `message.ambiguous`, `message.unknown`, `call.arity_mismatch`, `access.readonly`, `io.not_found`, `io.error`, `env.not_found` へ分類。
+- **整数オーバーフロー・シフト範囲外の Fail-Fast（#14、82785bf）**: `checked_*` とシフト幅検証により `math.overflow`（`retryable = false`）で即時停止。
+- **`stdout` / `stderr` の即時出力とロールバック時保持（#13 / ADR-019、a9a5f24）**: 書き込みごとに即時出力・フラッシュし、ロールバック時も外部出力を戻さないよう統一。
+- **実行時エラーの行・列番号表示と `err.span.line` / `err.span.col` 公開（#11, #22、426b682）**:
+  - `RuntimeError` を `RuntimeError at {line}:{col}: {message}` 形式で出力し、`recover (err)` 内で `err.span.line` / `err.span.col` を参照可能化。
+  - 未定義関数エラーから AST の `Debug` 表現（`Expr { ... }`）を除去。
+- **未捕捉 `bail` の終了コード明確化（#10、e1d3e88）**: 常に終了コード `1`（`err.user_code` とは分離、`:exit(code)` は Issue #38）。
+
+### 不具合修正
+- **バウンダリー内の配列初期値保持と `:push` 対応（#17、b3d05ad）**: `IrVarDecl.init_expr` と `eval_const_init_expr` を追加し、`o { var xs = []; }` 等の初期化・型チェックを修正。
+- **`func` 内取り込み名前空間の可視性維持と `err_diagnostic_defaults` 更新（#28、f7fa1c4 / PR #39）**: 自動変数 `include` の名前空間が内部 `func` 呼び出し先でも参照・書き戻しされるよう修正し、`tests/run.sh` が `*/fixtures/*` をスキップするよう調整。
 
 ### 仕様の追加・変更（ドキュメント）
-- **ADR-019: ロールバックはエンジン内の未確定変更だけを戻し、外部 I/O は取り消さない**（うぇね決定 2026-12-19）:
-  - `try` / `retry` / `>> recover` / `bail` のロールバックは Object Graph 上の未確定変更だけを戻す。ファイル出力・ネットワーク・`stdout` などの外部 I/O は取り消さない。取り消し可能なファイル操作が必要なら拡張機能で提供する。
-  - `docs/muton-script.md` 5.5 に「ロールバックの範囲」を追加し、`mutonse.md`・`roadmap.md`・`essential_mustonse.md`・`coding-style.md`・`llms.txt`・`llm/good-vs-bad.md` を更新。
-  - 既知障害 #8 は仕様どおりに変更（P1 から外す）。`tests/concept/rollback_external_fs.mtn` の期待値を「ファイルが残る」に変更し、`tests/expected-failures.txt` から削除（114 件中 92 PASS / 22 FAIL）。
-- **ADR-015: ファイルパス指定 `import "<path>"` を廃止し、スクリプトの取り込みを `warding` / `unwarded <name> "<path>";` に確定**（うぇね決定 2026-12-19）:
-  - 2.1〜2.3 のファイルパス指定部分は取り消し線で残し、方針を変えた理由を 5.5 に記載。
-  - 同じファイルを同じ `<name>` で取り込んだら 2 回目は何もしない。別の `<name>` なら別の名前空間でもう一度実行する（pragma once 相当は設けない）。
-  - 取り込みは書いた位置の 1 文（ブロック）として実行し、後続のブロックは依存の辺で待つ。構文と名前の検証は ADR-004 どおり実行前にまとめて行い、Fail-Fast。
-  - **取り込み構文と `import ... as` / `use ... as`（ADR-003）を v0.2.0 の対象に変更**（破壊的な構文変更は初期の版で済ませる）。roadmap の拡張トラックから移動。`docs/grammar.ebnf` に `include_stmt` を追加し（文を書けるところならどこでも書ける。`func` や `if` の中も可。パスは文字列リテラルのみ、全分岐を実行前に検証、未実行の `<name>` への接触は実行時エラー、同名別パスは Fail-Fast。`func` 内の短い名前は自動変数（呼び出し終了で解放）、親バウンダリーを含む明示名だけ結合して残る。ADR-015 5.6）、`muton-script.md` 1 章に取り込み構文を記載。
-  - **ADR-003 改訂**（うぇね決定 2026-12-19）: `import` はファイル直下にだけ書ける（ブロック内は構文エラー）。対象は静的に決まり（動的サーチは禁止）、書いた位置はロードのタイミングだけを決める（ADR-004 2 のロードノードも書いた位置に置く）。`use ... as` はどこでも書ける。`import` より前の行での使用は実行前エラー。試験 3 件を追加。
-  - 既知障害: #18 から `import "path"` を外して P2 に、取り込み構文の未実装を #27（P1）として登録（優先度はうぇね了承）。`tests/syntax/import_path_ok` は `import_path_rejected`（拒否を期待）に変更し、取り込み構文の試験 5 件を追加（122 件中 96 PASS / 26 FAIL）。
+- **ADR-019: ロールバックはエンジン内の未確定変更だけを戻し、外部 I/O は取り消さない**（def3d31、#8 を仕様どおりに変更）。
+- **ADR-015 5 章 / ADR-003 改訂**: 取り込み構文・`import` 位置制限・`use ... as` の細部を確定（882d4c3〜db4a42d）。
+- **CI 自動実行**（a0f4702, f7c5570）: GitHub Actions で `cargo test` とゴールデンテストを自動実行。
+
+### 既知の問題
+v0.2.0 の P1・P2 課題はすべて解消済みです。[tests/expected-failures.txt](tests/expected-failures.txt) に残るのは将来版の **#20**（2,000 ブロック性能、v0.4.0 CoW + v0.6.0 ワーカープール）のみです。詳細は [tests/KNOWN_ISSUES.md](tests/KNOWN_ISSUES.md) を参照してください。
 
 ## v0.1.4 — 依存追跡の健全化（ブロック間の RAW / WAR / WAW 依存・ループ / `func` の副作用収集）
 

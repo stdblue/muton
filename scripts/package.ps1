@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build release binaries and assemble the muton distribution package under dist/.
 .EXAMPLE
@@ -21,7 +21,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "0.1.4"
+        $Version = "0.2.0"
     }
 }
 

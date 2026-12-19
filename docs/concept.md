@@ -1,6 +1,6 @@
 # muton : The Multi-Threaded Object Notation
 
-**バージョン**: `0.1.4`（基本機能セット）
+**バージョン**: `0.2.0`（基本機能セット）
 
 ## マニフェスト
 
