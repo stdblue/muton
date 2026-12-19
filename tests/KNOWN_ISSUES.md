@@ -95,7 +95,7 @@
 
 | # | 障害 | 再現スクリプト | 期待（ADR-018） | `47421a2` での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 26 | `strict` が変数宣言の修飾子として未実装。ブロック修飾子の `strict` が受理される | `tests/syntax/strict_var_ok.mtn`、`tests/syntax/strict_block_removed.mtn`、`tests/syntax/strict_const_rejected.mtn`、`tests/functional/concurrency/strict_var.mtn` | `strict var` を受理し、strict 変数に触るブロックは読み書きとも排他ロックを確定まで保持。`strict { }` と `strict const` は構文エラー | `strict var` は `ParseError: block modifier must be followed by a block or control statement, found 'var'`。`strict { }` は受理される | する（4 件とも FAIL） |
+| 26 | `strict` が変数宣言の修飾子として未実装。ブロック修飾子の `strict` が受理される | `tests/syntax/strict_var_ok.mtn`、`tests/syntax/strict_block_removed.mtn`、`tests/syntax/strict_const_rejected.mtn`、`tests/functional/concurrency/strict_var.mtn` | `strict var` を受理し、strict 変数に触るブロックは読み書きとも排他ロックを確定まで保持。`strict { }` と `strict const` は構文エラー | 全 4 件期待通り PASS＋write skew 防止単体テスト追加 | 解消（ADR-018） |
 
 #26 の補足: write skew の防止（別スクリプトが strict 変数を読んで別バウンダリーへ書く処理の逐次化）は `tests/run.sh` では再現できないため、実装時に Rust（`Engine` を 2 スレッドから呼ぶ）で試験を追加する。ロックは `lock.rs` の既存の排他・意図ロックで表現できる（strict 変数に排他、親バウンダリーに意図）。
 

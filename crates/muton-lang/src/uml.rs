@@ -350,9 +350,6 @@ fn render_dag_mermaid(ir: &IrProgram) -> String {
     for b in &ir.blocks {
         let node = format!("B{}", b.id);
         let mut tags = Vec::new();
-        if b.modifiers.strict {
-            tags.push("strict");
-        }
         match b.modifiers.warding {
             Some(crate::ast::SpaceKind::Warding) => tags.push("warding"),
             Some(crate::ast::SpaceKind::Unwarded) => tags.push("unwarded"),

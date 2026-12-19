@@ -2408,7 +2408,7 @@ mod tests {
                 r#"
                 warding space.a { var x = 0; }
                 unwarded space.b { var y = 0; }
-                strict {
+                warding {
                     space.a.x = 42;
                 }
                 unwarded {
@@ -5721,5 +5721,92 @@ stdout << c << "|" << d << "|" << e << endl;
             )
             .unwrap();
         assert_eq!(out.stdout, "1200000|200000|150000");
+    }
+
+    #[test]
+    fn issue_26_strict_var_prevents_write_skew_across_scripts_adr018() {
+        let engine = Engine::new("local");
+
+        // 1. Basic `strict var` declaration, update, read, and `ObjectGraph.strict_paths` tracking
+        let out = engine
+            .run_source(
+                r#"
+                public inventory {
+                    strict var stock = 10;
+                    var note = "ok";
+                }
+                { inventory.stock -= 1; }
+                { stdout << inventory.stock; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "9");
+
+        // 2. Verify cross-script read of `inventory.stock` acquires a variable-level `Strict` lock
+        //    (preventing write skew even when writing to disjoint boundaries `order_1` / `order_2`)
+        let strict_paths = engine.graph.read().unwrap().strict_paths();
+        let engine_roots = engine.funcs.read().unwrap().engine_roots.clone();
+        let stock_path = "mutonse.local.inventory.stock".to_string();
+        assert!(strict_paths.contains(&stock_path), "strict_paths={strict_paths:?}");
+
+        let prog_a = muton_lang::parse(
+            "public order_1 { var qty = 0; } { order_1.qty = inventory.stock; }",
+        )
+        .unwrap();
+        let ir_a = muton_lang::ir::lower_to_ir(&prog_a, "local", "s_reader_a");
+        let (locks_a, wait_a) = crate::scheduler::build_effective_locks(
+            &ir_a.blocks[0],
+            &strict_paths,
+            "local",
+            &engine_roots,
+        );
+        assert!(
+            locks_a.iter().any(|t| t.target_path == stock_path
+                && !t.warding
+                && t.mode == muton_lang::ir::LockMode::Strict),
+            "locks_a={locks_a:?}"
+        );
+        assert!(
+            !wait_a.contains(&stock_path),
+            "block must not wait on its own strict lock: {wait_a:?}"
+        );
+
+        let prog_b = muton_lang::parse(
+            "public order_2 { var qty = 0; } { order_2.qty = inventory.stock; }",
+        )
+        .unwrap();
+        let ir_b = muton_lang::ir::lower_to_ir(&prog_b, "local", "s_reader_b");
+        let (locks_b, _) = crate::scheduler::build_effective_locks(
+            &ir_b.blocks[0],
+            &strict_paths,
+            "local",
+            &engine_roots,
+        );
+
+        // 3. Deterministic serialization check via LockManager:
+        //    While script A holds `Strict(inventory.stock)`, script B cannot enter even though
+        //    it writes to a different boundary (`order_2`), whereas reading non-strict `note` proceeds.
+        let lock_mgr = crate::lock::LockManager::new();
+        let guard_a = lock_mgr.acquire(&locks_a);
+
+        let entered_b = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_b_c = std::sync::Arc::clone(&entered_b);
+        let lock_mgr_b = std::sync::Arc::clone(&lock_mgr);
+        let handle_b = std::thread::spawn(move || {
+            let _gb = lock_mgr_b.acquire(&locks_b);
+            entered_b_c.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        // Non-strict read of sibling `inventory.note` is NOT blocked by `Strict(inventory.stock)`
+        lock_mgr.wait_if_strict_locked(&["mutonse.local.inventory.note".to_string()]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !entered_b.load(std::sync::atomic::Ordering::Acquire),
+            "write-skew reader B must wait until A releases strict lock on inventory.stock"
+        );
+
+        drop(guard_a);
+        handle_b.join().unwrap();
+        assert!(entered_b.load(std::sync::atomic::Ordering::Acquire));
     }
 }

@@ -24,6 +24,8 @@ pub struct ObjectGraph {
     extensible_namespaces: BTreeSet<String>,
     shared_namespaces: BTreeSet<String>,
     const_paths: BTreeSet<String>,
+    /// Variables declared with `strict var` (ADR-018: exclusive lock on both reads and writes).
+    strict_paths: BTreeSet<String>,
     /// Per-path latest `(hlc, origin_engine_id)` for deterministic LWW conflict resolution.
     path_hlc: BTreeMap<String, (u64, String)>,
 }
@@ -51,6 +53,7 @@ impl ObjectGraph {
             extensible_namespaces: BTreeSet::new(),
             shared_namespaces: BTreeSet::new(),
             const_paths: BTreeSet::new(),
+            strict_paths: BTreeSet::new(),
             path_hlc: BTreeMap::new(),
         }
     }
@@ -108,6 +111,18 @@ impl ObjectGraph {
 
     pub fn const_paths(&self) -> BTreeSet<String> {
         self.const_paths.clone()
+    }
+
+    pub fn mark_strict(&mut self, path: impl Into<String>) {
+        self.strict_paths.insert(path.into());
+    }
+
+    pub fn is_strict(&self, path: &str) -> bool {
+        self.strict_paths.contains(path)
+    }
+
+    pub fn strict_paths(&self) -> BTreeSet<String> {
+        self.strict_paths.clone()
     }
 
     pub fn frozen_paths(&self) -> BTreeSet<String> {

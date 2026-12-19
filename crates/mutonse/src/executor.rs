@@ -275,6 +275,7 @@ pub struct BlockExecResult {
     pub frozen_paths: BTreeSet<String>,
     pub frozen_changed: bool,
     pub new_consts: BTreeSet<String>,
+    pub new_stricts: BTreeSet<String>,
     pub new_module_funcs: HashMap<(String, String), FuncDecl>,
     pub new_module_func_origins: HashMap<(String, String), String>,
     pub new_loaded_includes: HashMap<String, String>,
@@ -583,6 +584,7 @@ pub fn execute_direct_message(
         mutated_paths: BTreeSet::new(),
         deleted_paths: BTreeSet::new(),
         const_paths: BTreeSet::new(),
+        strict_paths: BTreeSet::new(),
         pending_consts: BTreeSet::new(),
         type_constraints: HashMap::new(),
         frozen_paths: BTreeSet::new(),
@@ -730,6 +732,7 @@ pub fn execute_block(
         mutated_paths: BTreeSet::new(),
         deleted_paths: BTreeSet::new(),
         const_paths,
+        strict_paths: BTreeSet::new(),
         pending_consts,
         type_constraints,
         frozen_paths,
@@ -796,6 +799,7 @@ pub fn execute_block(
         frozen_paths: ctx.frozen_paths,
         frozen_changed: ctx.frozen_changed,
         new_consts,
+        new_stricts: ctx.strict_paths,
         new_module_funcs: ctx.local_module_funcs,
         new_module_func_origins: ctx.local_module_func_origins,
         new_loaded_includes: ctx.local_loaded_includes,
@@ -1085,6 +1089,7 @@ struct ExecContext<'f> {
     mutated_paths: BTreeSet<String>,
     deleted_paths: BTreeSet<String>,
     const_paths: BTreeSet<String>,
+    strict_paths: BTreeSet<String>,
     pending_consts: BTreeSet<String>,
     type_constraints: HashMap<String, String>,
     frozen_paths: BTreeSet<String>,
@@ -1422,6 +1427,7 @@ impl<'f> ExecContext<'f> {
             mutated_paths: BTreeSet::new(),
             deleted_paths: BTreeSet::new(),
             const_paths: child_const_paths,
+            strict_paths: BTreeSet::new(),
             pending_consts: BTreeSet::new(),
             type_constraints: HashMap::new(),
             frozen_paths: self.frozen_paths.clone(),
@@ -1503,6 +1509,11 @@ impl<'f> ExecContext<'f> {
             for (k, v) in child.local_loaded_includes {
                 if !k.starts_with("__arg.") {
                     self.local_loaded_includes.insert(k, v);
+                }
+            }
+            for sp in child.strict_paths {
+                if !sp.starts_with(ARG_RANGE_START) {
+                    self.strict_paths.insert(sp);
                 }
             }
             self.ext_map_valid = false;
@@ -2758,10 +2769,10 @@ impl<'f> ExecContext<'f> {
                 }
                 Frame::VarDeclStore { decl, idx } => {
                     let val = val_stack.pop().unwrap_or(Value::Void);
-                    let (b_name, b_hint, is_const) = {
+                    let (b_name, b_hint, is_const, is_strict) = {
                         let d = decl.as_decl();
                         let b = &d.bindings[idx];
-                        (b.name.clone(), b.type_hint.clone(), d.is_const)
+                        (b.name.clone(), b.type_hint.clone(), d.is_const, d.is_strict)
                     };
                     if matches!(val, Value::Void) {
                         return Err(RuntimeError::with_code(
@@ -2804,7 +2815,10 @@ impl<'f> ExecContext<'f> {
                     }
                     self.memory.insert(path.clone(), val);
                     if is_const {
-                        self.const_paths.insert(path);
+                        self.const_paths.insert(path.clone());
+                    }
+                    if is_strict && !path.starts_with(ARG_RANGE_START) {
+                        self.strict_paths.insert(path);
                     }
                     frames.push(Frame::VarDeclNext {
                         decl,

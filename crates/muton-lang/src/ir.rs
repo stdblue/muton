@@ -35,6 +35,7 @@ pub struct IrVarDecl {
     pub name: String,
     pub visibility: Visibility,
     pub is_const: bool,
+    pub is_strict: bool,
     pub explicit_type: Option<String>,
     pub inferred_type: InferredType,
     pub init_literal: Option<Literal>,
@@ -94,6 +95,8 @@ pub struct IrBlock {
     pub define_stmts: Vec<Stmt>,
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    /// Base object paths accessed dynamically (e.g. `obj[key]`) for conservative `strict` locking (ADR-018).
+    pub dynamic_bases: Vec<String>,
     pub lock_targets: Vec<LockTarget>,
     pub body: Vec<Stmt>,
     pub depends_on: Vec<usize>,
@@ -152,9 +155,6 @@ impl fmt::Display for IrProgram {
                 writeln!(f, "// depends_on: [{}]", deps.join(", "))?;
             }
             let mut prefix = String::new();
-            if b.modifiers.strict {
-                prefix.push_str("strict ");
-            }
             match b.modifiers.warding {
                 Some(SpaceKind::Warding) => prefix.push_str("warding "),
                 Some(SpaceKind::Unwarded) => prefix.push_str("unwarded "),
@@ -236,6 +236,8 @@ struct IrBuilder {
     last_reader: BTreeMap<String, BTreeSet<usize>>,
     /// Last block ID that strict-locked a given target path
     last_strict: BTreeMap<String, usize>,
+    /// Full paths declared with `strict var` in this script (ADR-018)
+    strict_vars: BTreeSet<String>,
 }
 
 impl IrBuilder {
@@ -263,6 +265,7 @@ impl IrBuilder {
             last_writer: BTreeMap::new(),
             last_reader: BTreeMap::new(),
             last_strict: BTreeMap::new(),
+            strict_vars: BTreeSet::new(),
         }
     }
 
@@ -524,11 +527,16 @@ impl IrBuilder {
                             ExprKind::Literal(lit) => Some(lit.clone()),
                             _ => None,
                         });
+                        let full_var_path = format!("{full_prefix}.{}", b.name);
+                        if decl.is_strict {
+                            self.strict_vars.insert(full_var_path.clone());
+                        }
                         vars.push(IrVarDecl {
-                            path: format!("{full_prefix}.{}", b.name),
+                            path: full_var_path,
                             name: b.name.clone(),
                             visibility: effective_vis,
                             is_const: is_const || decl.is_const,
+                            is_strict: decl.is_strict,
                             explicit_type: b.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(b),
                             init_literal,
@@ -592,11 +600,15 @@ impl IrBuilder {
                             self.script_vars.insert(binding.name.clone(), full.clone());
                             local_names.insert(binding.name.clone());
                         }
+                        if decl.is_strict {
+                            self.strict_vars.insert(full.clone());
+                        }
                         init_vars.push(IrVarDecl {
                             path: full.clone(),
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            is_strict: decl.is_strict,
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: ty,
                             init_literal: None,
@@ -794,7 +806,6 @@ impl IrBuilder {
                 writes.insert(full_target);
                 let _ = span;
                 let mods = BlockModifiers {
-                    strict: false,
                     warding: Some(*kind),
                 };
                 self.push_block(
@@ -1066,6 +1077,7 @@ impl IrBuilder {
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            is_strict: false,
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
@@ -1092,11 +1104,16 @@ impl IrBuilder {
                 Stmt::VarDecl(decl) => {
                     for binding in &decl.bindings {
                         local_names.insert(binding.name.clone());
+                        let var_path = format!("{block_prefix}.{}", binding.name);
+                        if decl.is_strict {
+                            self.strict_vars.insert(var_path.clone());
+                        }
                         init_vars.push(IrVarDecl {
-                            path: format!("{block_prefix}.{}", binding.name),
+                            path: var_path,
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            is_strict: decl.is_strict,
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
@@ -1155,7 +1172,7 @@ impl IrBuilder {
     }
 
     fn collect_block_stmts(
-        &self,
+        &mut self,
         stmts: &[Stmt],
         block_prefix: &str,
         local_names: &mut BTreeSet<String>,
@@ -1169,11 +1186,16 @@ impl IrBuilder {
                 Stmt::VarDecl(decl) | Stmt::Define(decl) => {
                     for binding in &decl.bindings {
                         local_names.insert(binding.name.clone());
+                        let var_path = format!("{block_prefix}.{}", binding.name);
+                        if decl.is_strict {
+                            self.strict_vars.insert(var_path.clone());
+                        }
                         init_vars.push(IrVarDecl {
-                            path: format!("{block_prefix}.{}", binding.name),
+                            path: var_path,
                             name: binding.name.clone(),
                             visibility: decl.visibility,
                             is_const: decl.is_const,
+                            is_strict: decl.is_strict,
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
@@ -2328,15 +2350,23 @@ impl IrBuilder {
             }
         };
 
-        if modifiers.strict {
-            for p in reads.iter().chain(writes.iter()) {
-                let (target, warding) = resolve_target(p, modifiers.warding);
-                lock_map.insert(target, (warding, LockMode::Strict));
+        let mut warded_write_parents = BTreeSet::new();
+        for p in &writes {
+            let (target, warding) = resolve_target(p, modifiers.warding);
+            if warding {
+                warded_write_parents.insert(target.clone());
             }
-        } else {
-            for p in &writes {
-                let (target, warding) = resolve_target(p, modifiers.warding);
-                lock_map.insert(target, (warding, LockMode::Write));
+            lock_map.insert(target, (warding, LockMode::Write));
+        }
+        // ADR-018: Any read or write to a known `strict var` requires an exclusive lock on that
+        // variable (with parent intention lock), unless its parent boundary is already exclusively
+        // write-locked by this same block (avoids self-deadlock between intention and exclusive write).
+        for p in reads.iter().chain(writes.iter()) {
+            if self.strict_vars.contains(p) {
+                let parent = parent_boundary(p);
+                if !warded_write_parents.contains(&parent) {
+                    lock_map.insert(p.clone(), (false, LockMode::Strict));
+                }
             }
         }
 
@@ -2348,6 +2378,9 @@ impl IrBuilder {
                 mode,
             })
             .collect();
+
+        let mut dynamic_bases = BTreeSet::new();
+        self.collect_dynamic_bases_stmts(&body, &mut dynamic_bases);
 
         // Build Promise DAG dependencies from prior writers (RAW/WAW), prior readers (WAR),
         // and strict locks, accounting for parent/child boundary containment (`paths_overlap`).
@@ -2398,8 +2431,8 @@ impl IrBuilder {
                 self.last_reader.entry(p.clone()).or_default().insert(id);
             }
         }
-        if modifiers.strict {
-            for lock in &lock_targets {
+        for lock in &lock_targets {
+            if lock.mode == LockMode::Strict {
                 self.last_strict.insert(lock.target_path.clone(), id);
             }
         }
@@ -2413,10 +2446,217 @@ impl IrBuilder {
             define_stmts: Vec::new(),
             inputs: reads.into_iter().collect(),
             outputs: writes.into_iter().collect(),
+            dynamic_bases: dynamic_bases.into_iter().collect(),
             lock_targets,
             body,
             depends_on: deps.into_iter().collect(),
         });
+    }
+
+    fn collect_dynamic_bases_stmts(&self, stmts: &[Stmt], out: &mut BTreeSet<String>) {
+        let local_names = BTreeSet::new();
+        for s in stmts {
+            self.collect_dynamic_bases_stmt(s, &local_names, out);
+        }
+    }
+
+    fn collect_dynamic_bases_stmt(
+        &self,
+        stmt: &Stmt,
+        local_names: &BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        match stmt {
+            Stmt::VarDecl(d) | Stmt::Define(d) => {
+                for b in &d.bindings {
+                    if let Some(e) = &b.init {
+                        self.collect_dynamic_bases_expr(e, local_names, out);
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } | Stmt::Condition { expr, .. } => {
+                self.collect_dynamic_bases_expr(expr, local_names, out);
+            }
+            Stmt::Block { stmts, .. } | Stmt::Loop { body: stmts, .. } => {
+                for s in stmts {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+            }
+            Stmt::While { condition, body, .. } | Stmt::DoWhile { body, condition, .. } => {
+                self.collect_dynamic_bases_expr(condition, local_names, out);
+                for s in body {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+            }
+            Stmt::For {
+                init,
+                condition,
+                post,
+                body,
+                ..
+            } => {
+                match init {
+                    ForInit::VarDecl(d) => {
+                        for b in &d.bindings {
+                            if let Some(e) = &b.init {
+                                self.collect_dynamic_bases_expr(e, local_names, out);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => self.collect_dynamic_bases_expr(e, local_names, out),
+                    ForInit::Empty => {}
+                }
+                if let Some(c) = condition {
+                    self.collect_dynamic_bases_expr(c, local_names, out);
+                }
+                if let Some(p) = post {
+                    self.collect_dynamic_bases_expr(p, local_names, out);
+                }
+                for s in body {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+            }
+            Stmt::ForEach { iterable, body, .. } => {
+                self.collect_dynamic_bases_expr(iterable, local_names, out);
+                for s in body {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                self.collect_dynamic_bases_expr(condition, local_names, out);
+                for s in then_body {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+                for (c, b) in else_ifs {
+                    self.collect_dynamic_bases_expr(c, local_names, out);
+                    for s in b {
+                        self.collect_dynamic_bases_stmt(s, local_names, out);
+                    }
+                }
+                if let Some(eb) = else_body {
+                    for s in eb {
+                        self.collect_dynamic_bases_stmt(s, local_names, out);
+                    }
+                }
+            }
+            Stmt::Switch {
+                expr,
+                cases,
+                default,
+                ..
+            } => {
+                self.collect_dynamic_bases_expr(expr, local_names, out);
+                for c in cases {
+                    for s in &c.body {
+                        self.collect_dynamic_bases_stmt(s, local_names, out);
+                    }
+                }
+                if let Some(d) = default {
+                    for s in d {
+                        self.collect_dynamic_bases_stmt(s, local_names, out);
+                    }
+                }
+            }
+            Stmt::Return { value: Some(e), .. } => {
+                self.collect_dynamic_bases_expr(e, local_names, out);
+            }
+            Stmt::Bail { args, .. } => {
+                for a in args {
+                    self.collect_dynamic_bases_expr(a, local_names, out);
+                }
+            }
+            Stmt::TryRecover {
+                retries,
+                body,
+                recover_body,
+                ..
+            } => {
+                if let Some(r) = retries {
+                    self.collect_dynamic_bases_expr(r, local_names, out);
+                }
+                for s in body {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+                if let Some(rb) = recover_body {
+                    for s in rb {
+                        self.collect_dynamic_bases_stmt(s, local_names, out);
+                    }
+                }
+            }
+            Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Return { value: None, .. }
+            | Stmt::Use { .. }
+            | Stmt::Include { .. }
+            | Stmt::Empty(_) => {}
+        }
+    }
+
+    fn collect_dynamic_bases_expr(
+        &self,
+        expr: &Expr,
+        local_names: &BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        match &expr.kind {
+            ExprKind::Index { target, index } => {
+                if !matches!(index.kind, ExprKind::Literal(Literal::Int(_))) {
+                    if let Some(base) = self.resolve_lvalue(target, local_names) {
+                        out.insert(base);
+                    }
+                }
+                self.collect_dynamic_bases_expr(target, local_names, out);
+                self.collect_dynamic_bases_expr(index, local_names, out);
+            }
+            ExprKind::Array(elems) => {
+                for e in elems {
+                    self.collect_dynamic_bases_expr(e, local_names, out);
+                }
+            }
+            ExprKind::Unary { expr: inner, .. } => {
+                self.collect_dynamic_bases_expr(inner, local_names, out);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.collect_dynamic_bases_expr(left, local_names, out);
+                self.collect_dynamic_bases_expr(right, local_names, out);
+            }
+            ExprKind::Assign { target, value, .. } => {
+                self.collect_dynamic_bases_expr(target, local_names, out);
+                self.collect_dynamic_bases_expr(value, local_names, out);
+            }
+            ExprKind::Call { callee, args } => {
+                self.collect_dynamic_bases_expr(callee, local_names, out);
+                for a in args {
+                    self.collect_dynamic_bases_expr(a, local_names, out);
+                }
+            }
+            ExprKind::Member { target, .. } => {
+                self.collect_dynamic_bases_expr(target, local_names, out);
+            }
+            ExprKind::Message { target, args, .. } => {
+                self.collect_dynamic_bases_expr(target, local_names, out);
+                for a in args {
+                    self.collect_dynamic_bases_expr(a, local_names, out);
+                }
+            }
+            ExprKind::PipeRecover {
+                expr: inner,
+                recover_body,
+                ..
+            } => {
+                self.collect_dynamic_bases_expr(inner, local_names, out);
+                for s in recover_body {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+            }
+            ExprKind::Literal(_) | ExprKind::Ident(_) => {}
+        }
     }
 
     fn finish(self) -> IrProgram {

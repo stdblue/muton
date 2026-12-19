@@ -153,7 +153,7 @@ public warding my.programs.memory.space
     #[test]
     fn parse_loop_and_modifiers() {
         let src = r#"
-strict loop {
+warding loop {
     define var i = 0;
     condition i < 10;
     i += 1;
@@ -161,7 +161,7 @@ strict loop {
 unwarded while (i < 10) {
     i = i:integer + 1;
 }
-strict warding {
+warding {
     i += 1;
 }
 "#;
@@ -171,8 +171,7 @@ strict warding {
             &prog.items[0],
             Item::Stmt(Stmt::Loop {
                 modifiers: BlockModifiers {
-                    strict: true,
-                    warding: None
+                    warding: Some(SpaceKind::Warding)
                 },
                 ..
             })
@@ -181,7 +180,6 @@ strict warding {
             &prog.items[1],
             Item::Stmt(Stmt::While {
                 modifiers: BlockModifiers {
-                    strict: false,
                     warding: Some(SpaceKind::Unwarded)
                 },
                 ..
@@ -191,12 +189,54 @@ strict warding {
             &prog.items[2],
             Item::Stmt(Stmt::Block {
                 modifiers: BlockModifiers {
-                    strict: true,
                     warding: Some(SpaceKind::Warding)
                 },
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn strict_var_accepted_and_block_or_const_strict_rejected_adr018() {
+        let src = r#"
+strict var locked = false;
+public strict var count = 0;
+inventory { strict var stock = 10; var note = ""; }
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 3);
+        assert!(matches!(
+            &prog.items[0],
+            Item::Stmt(Stmt::VarDecl(VarDecl {
+                visibility: Visibility::Private,
+                is_const: false,
+                is_strict: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            &prog.items[1],
+            Item::Stmt(Stmt::VarDecl(VarDecl {
+                visibility: Visibility::Public,
+                is_const: false,
+                is_strict: true,
+                ..
+            }))
+        ));
+        let ir = ir::lower_to_ir(&prog, "eng0", "s_strict");
+        assert!(ir.modules[0].vars[0].is_strict);
+        assert!(!ir.modules[0].vars[1].is_strict);
+
+        // ADR-018 rejections
+        assert!(parse("strict { var c = 0; }").is_err());
+        assert!(parse("strict loop { condition false; }").is_err());
+        assert!(parse("strict warding { var c = 0; }").is_err());
+        assert!(parse("strict func f() { return 1; }").is_err());
+        assert!(parse("public strict func f() { return 1; }").is_err());
+        assert!(parse("strict const LIMIT = 10;").is_err());
+        assert!(parse("public strict const LIMIT = 10;").is_err());
+        assert!(parse("loop { define strict var i = 0; condition false; }").is_err());
+        assert!(parse("strict strict var x = 0;").is_err());
     }
 
     #[test]
@@ -254,7 +294,7 @@ while (i < 10) {
     #[test]
     fn ir_parallel_independent_blocks_and_warding() {
         let src = r#"
-strict {
+warding {
     my.space.a = 1;
 }
 unwarded {
@@ -267,10 +307,10 @@ unwarded {
         // Independent blocks have no Promise dependency -> run in parallel!
         assert!(ir.blocks[0].depends_on.is_empty());
         assert!(ir.blocks[1].depends_on.is_empty());
-        // Block 0 uses warding (parent boundary `my.space`) with strict lock
+        // Block 0 uses warding (parent boundary `my.space`) with write lock
         assert_eq!(ir.blocks[0].lock_targets[0].target_path, "my.space");
         assert!(ir.blocks[0].lock_targets[0].warding);
-        assert_eq!(ir.blocks[0].lock_targets[0].mode, ir::LockMode::Strict);
+        assert_eq!(ir.blocks[0].lock_targets[0].mode, ir::LockMode::Write);
         // Block 1 is unwarded -> individual variable lock `other.space.b`
         assert_eq!(ir.blocks[1].lock_targets[0].target_path, "other.space.b");
         assert!(!ir.blocks[1].lock_targets[0].warding);

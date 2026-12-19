@@ -92,7 +92,6 @@ pub enum Visibility {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlockModifiers {
-    pub strict: bool,
     /// Explicit lock granularity modifier (`warding` / `unwarded`), or `None` to inherit from the target boundary.
     pub warding: Option<SpaceKind>,
 }
@@ -109,6 +108,8 @@ pub struct VarBinding {
 pub struct VarDecl {
     pub visibility: Visibility,
     pub is_const: bool,
+    /// True for `strict var` declarations (ADR-018: exclusive lock on both reads and writes).
+    pub is_strict: bool,
     pub bindings: Vec<VarBinding>,
     pub span: Span,
 }
