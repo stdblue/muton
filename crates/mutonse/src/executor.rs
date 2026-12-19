@@ -3,6 +3,7 @@ use std::fmt;
 
 use muton_lang::ast::*;
 use muton_lang::ir::{IrBlock, IrProgram};
+use muton_lang::token::Span;
 use muton_lang::uml::{generate_uml, UmlFormat, UmlKind};
 
 use crate::native::NativeRegistry;
@@ -207,11 +208,17 @@ pub struct RuntimeError {
     pub retryable: bool,
     pub boundary: String,
     pub hint: String,
+    pub span: Option<Span>,
 }
 
 impl RuntimeError {
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = hint.into();
+        self
+    }
+
+    pub fn with_span(mut self, span: Span) -> Self {
+        self.span = Some(span);
         self
     }
 
@@ -223,6 +230,7 @@ impl RuntimeError {
             retryable: false,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 
@@ -234,6 +242,7 @@ impl RuntimeError {
             retryable: false,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 
@@ -245,6 +254,7 @@ impl RuntimeError {
             retryable: false,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 
@@ -256,12 +266,22 @@ impl RuntimeError {
             retryable: true,
             boundary: String::new(),
             hint: String::new(),
+            span: None,
         }
     }
 }
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(span) = &self.span {
+            if span.line > 0 {
+                return write!(
+                    f,
+                    "RuntimeError at {}:{}: {}",
+                    span.line, span.column, self.message
+                );
+            }
+        }
         write!(f, "RuntimeError: {}", self.message)
     }
 }
@@ -417,6 +437,7 @@ struct SavedCallState {
     prev_module_scope: Option<String>,
     prev_last_expr_value: Option<Value>,
     prev_eof_hit: bool,
+    prev_span: Option<Span>,
 }
 
 #[derive(Clone)]
@@ -442,6 +463,7 @@ struct RollbackSnapshot {
     local_loaded_includes: HashMap<String, String>,
     has_arg_local_funcs: bool,
     eof_hit: bool,
+    current_span: Option<Span>,
 }
 
 #[derive(Clone)]
@@ -599,6 +621,7 @@ pub fn execute_direct_message(
         frozen_paths: BTreeSet::new(),
         frozen_changed: false,
         eof_hit: false,
+        current_span: None,
     };
     let val = match ctx.dispatch_message(target_path, None, selector, args)? {
         DispatchOutcome::Value(v) => v,
@@ -747,6 +770,7 @@ pub fn execute_block(
         frozen_paths,
         frozen_changed: false,
         eof_hit: false,
+        current_span: None,
     };
 
     if block.is_loop {
@@ -1106,6 +1130,8 @@ struct ExecContext<'f> {
     frozen_paths: BTreeSet<String>,
     frozen_changed: bool,
     eof_hit: bool,
+    /// Last entered statement/expression source span for runtime diagnostics (#11).
+    current_span: Option<Span>,
 }
 
 impl<'f> ExecContext<'f> {
@@ -1444,6 +1470,7 @@ impl<'f> ExecContext<'f> {
             frozen_paths: self.frozen_paths.clone(),
             frozen_changed: false,
             eof_hit: false,
+            current_span: None,
         };
 
         for b in &sub_ir.blocks {
@@ -1572,6 +1599,7 @@ impl<'f> ExecContext<'f> {
             local_loaded_includes: self.local_loaded_includes.clone(),
             has_arg_local_funcs: self.has_arg_local_funcs,
             eof_hit: self.eof_hit,
+            current_span: self.current_span,
         })
     }
 
@@ -1598,6 +1626,7 @@ impl<'f> ExecContext<'f> {
         self.local_loaded_includes = snap.local_loaded_includes;
         self.has_arg_local_funcs = snap.has_arg_local_funcs;
         self.eof_hit = snap.eof_hit;
+        self.current_span = snap.current_span;
     }
 
     /// If `expr` refers to a memory boundary (no scalar entry at `path`, but has child keys
@@ -1780,6 +1809,7 @@ impl<'f> ExecContext<'f> {
             prev_module_scope: std::mem::replace(&mut self.module_scope, module_scope),
             prev_last_expr_value: self.last_expr_value.take(),
             prev_eof_hit: self.eof_hit,
+            prev_span: self.current_span,
         });
 
         self.in_func = true;
@@ -1878,6 +1908,7 @@ impl<'f> ExecContext<'f> {
         self.module_scope = saved.prev_module_scope;
         self.last_expr_value = saved.prev_last_expr_value;
         self.eof_hit = saved.prev_eof_hit;
+        self.current_span = saved.prev_span;
         self.call_depth = self.call_depth.saturating_sub(1);
     }
 
@@ -1911,6 +1942,14 @@ impl<'f> ExecContext<'f> {
                 .insert(format!("{base}.boundary"), Value::String(err.boundary.clone()));
             self.memory
                 .insert(format!("{base}.hint"), Value::String(err.hint.clone()));
+            let (line, col) = err
+                .span
+                .map(|s| (s.line as i64, s.column as i64))
+                .unwrap_or((0, 0));
+            self.memory
+                .insert(format!("{base}.span.line"), Value::Int(line));
+            self.memory
+                .insert(format!("{base}.span.col"), Value::Int(col));
             // ADR-010: err is an immutable read-only boundary (cannot be modified or unfrozen)
             let was_const = self.const_paths.contains(&base);
             self.const_paths.insert(base.clone());
@@ -1962,6 +2001,7 @@ impl<'f> ExecContext<'f> {
     where
         'f: 'a,
     {
+        self.current_span = Some(stmt_span(stmt));
         let mut pending_cf: Option<ControlFlow> = None;
         match stmt {
                         Stmt::VarDecl(decl) | Stmt::Define(decl) => {
@@ -2227,6 +2267,7 @@ impl<'f> ExecContext<'f> {
     where
         'f: 'a,
     {
+        self.current_span = Some(expr.span);
         match &expr.kind {
                         ExprKind::Literal(lit) => {
                             val_stack.push(literal_to_value(lit));
@@ -2538,7 +2579,7 @@ impl<'f> ExecContext<'f> {
                             } else {
                                 return Err(RuntimeError::with_code(
                                     "name.undefined",
-                                    format!("undefined function '{callee:?}'"),
+                                    format!("undefined function '{}'", format_callee_name(callee)),
                                 ));
                             }
                         }
@@ -3945,7 +3986,10 @@ impl<'f> ExecContext<'f> {
                 }
             })();
 
-            if let Err(err) = step_res {
+            if let Err(mut err) = step_res {
+                if err.span.is_none() {
+                    err.span = self.current_span;
+                }
                 pending_err = Some(err);
             }
         }
@@ -4662,6 +4706,38 @@ fn is_stream_chain(expr: &Expr, stream_name: &str) -> bool {
             ..
         } => is_stream_chain(left, stream_name),
         _ => false,
+    }
+}
+
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::VarDecl(d) | Stmt::Define(d) => d.span,
+        Stmt::Condition { span, .. }
+        | Stmt::Loop { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::DoWhile { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
+        | Stmt::Use { span, .. }
+        | Stmt::Include { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::Switch { span, .. }
+        | Stmt::Break(span)
+        | Stmt::Continue(span)
+        | Stmt::Return { span, .. }
+        | Stmt::Bail { span, .. }
+        | Stmt::TryRecover { span, .. }
+        | Stmt::Block { span, .. }
+        | Stmt::Expr { span, .. }
+        | Stmt::Empty(span) => *span,
+    }
+}
+
+fn format_callee_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Member { target, field } => format!("{}.{field}", format_callee_name(target)),
+        _ => "<expr>".to_string(),
     }
 }
 

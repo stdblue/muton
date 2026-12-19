@@ -5902,4 +5902,43 @@ stdout << c << "|" << d << "|" << e << endl;
             "expected type.mismatch, got {err:?}"
         );
     }
+
+    #[test]
+    fn issue_11_and_22_runtime_error_line_and_clean_undefined_func() {
+        let engine = Engine::new("local");
+
+        // 1. Runtime error Display includes `line:col`, and `recover` exposes `err.span.line` / `err.span.col`
+        let err = engine
+            .run_source("var a = 1;\nvar b = 0;\nvar c = a / b;\n")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("3:") && msg.contains("division by zero"),
+            "unexpected error display: {msg}"
+        );
+
+        let out = engine
+            .run_source(
+                r#"var a = 1;
+var b = 0;
+try {
+    var c = a / b;
+} recover (e) {
+    stdout << e.span.line << "|" << (e.span.col > 0);
+}
+"#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "4|true");
+
+        // 2. Undefined function error prints clean function name + line without AST Debug (`Expr {`)
+        let err2 = engine
+            .run_source("stdout << \"a\" << endl;\nvar q = nosuch(1);\n")
+            .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("2:") && msg2.contains("nosuch") && !msg2.contains("Expr {"),
+            "unexpected undefined func error display: {msg2}"
+        );
+    }
 }
