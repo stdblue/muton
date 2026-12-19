@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    # master は main への改名が済んだら削除する（AGENTS.md 6 章）
+    branches: [main, develop, master]
   pull_request:
   workflow_dispatch:
 

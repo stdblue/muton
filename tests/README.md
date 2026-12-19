@@ -40,7 +40,7 @@ N 回のうち 1 回でも期待と違えば FAIL です。たとえば `concept
 
 ## CI（GitHub Actions）
 
-`.github/workflows/ci.yml` が push（master）と PR のたびに次を実行します。
+`.github/workflows/ci.yml` が push（main・develop。改名前は master）と PR のたびに次を実行します。
 
 | ジョブ | 内容 | 失敗時 |
 | :--- | :--- | :--- |
