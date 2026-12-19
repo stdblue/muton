@@ -492,7 +492,9 @@ impl Engine {
         source_file: Option<&str>,
         default_sid: Option<String>,
     ) -> Result<RunOutput, EngineError> {
-        let program = muton_lang::parse(source)?;
+        let mut program = muton_lang::parse(source)?;
+        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+            .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
         let sid = header
             .boundary
             .or(default_sid)
@@ -560,7 +562,9 @@ impl Engine {
             muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
                 .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
         }
-        let program = muton_lang::parse(source)?;
+        let mut program = muton_lang::parse(source)?;
+        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+            .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
         let boundary = header.boundary.as_deref().unwrap_or("repl");
         let ir =
             muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, boundary, header.warding);
@@ -749,7 +753,10 @@ impl Engine {
                                 )))
                             })?;
                     }
-                    let parsed = muton_lang::parse(&src)?;
+                    let mut parsed = muton_lang::parse(&src)?;
+                    muton_lang::alias::resolve_aliases_and_check_imports(&mut parsed).map_err(
+                        |e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())),
+                    )?;
                     let child_base = canonical.parent().map(Path::to_path_buf);
                     cache.insert(
                         canonical_str.clone(),
@@ -908,7 +915,10 @@ impl Engine {
                                 )))
                             })?;
                     }
-                    let prog = muton_lang::parse(&src)?;
+                    let mut prog = muton_lang::parse(&src)?;
+                    muton_lang::alias::resolve_aliases_and_check_imports(&mut prog).map_err(
+                        |e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())),
+                    )?;
                     let boundary = header.boundary.as_deref().unwrap_or(&mod_name);
                     let ir = muton_lang::ir::lower_to_ir(&prog, &self.id, boundary);
                     let child_base = file_path.parent();
@@ -5519,5 +5529,53 @@ stdout << c << "|" << d << "|" << e << endl;
             out.stdout,
             "math.overflow|false|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow|math.overflow"
         );
+    }
+
+    #[test]
+    fn issue_18_import_alias_use_alias_shadowing_and_chaining() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                import muton.str as s;
+                import muton.str as s_dup;
+                import muton.math as m;
+                use m as m2;
+
+                deep {
+                    inner {
+                        var v = 42;
+                    }
+                }
+                use deep.inner as d;
+
+                // Original name `muton.str` and alias `s` / `s_dup` both work, plus pipeline & chained alias
+                var up = "muton" >> s:upper;
+                stdout << up << "|" << s_dup:lower("OK") << "|" << muton.str:upper("hi") << "|" << m2:abs(-7) << "|" << d.v << "|";
+
+                // Block-scoped shadowing does not leak out
+                {
+                    use muton.math as d;
+                    stdout << d:abs(-9) << "|";
+                }
+                stdout << d.v;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "MUTON|ok|HI|7|42|9|42");
+
+        // Using a library before its `import` fails fast with `import.order`
+        let err = engine
+            .run_source(
+                r#"
+                stdout << s:upper("x");
+                import muton.str as s;
+                "#,
+            )
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("import.order"), "got: {err:?}");
+
+        // `import` inside a boundary declaration is rejected at parse time
+        assert!(engine.run_source("tools { import muton.str; }").is_err());
     }
 }

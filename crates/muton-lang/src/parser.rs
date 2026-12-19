@@ -25,6 +25,7 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     in_returnable_depth: usize,
+    in_module_depth: usize,
 }
 
 impl Parser {
@@ -33,6 +34,7 @@ impl Parser {
             tokens,
             pos: 0,
             in_returnable_depth: 0,
+            in_module_depth: 0,
         }
     }
 
@@ -172,7 +174,17 @@ impl Parser {
 
     fn parse_item(&mut self) -> Result<Item, ParseError> {
         match &self.peek().kind {
-            TokenKind::KwImport => self.parse_import(),
+            TokenKind::KwImport => {
+                if self.in_module_depth > 0 {
+                    let tok = self.peek().clone();
+                    return Err(ParseError {
+                        message: "import is only allowed at file top level (ADR-003)".to_string(),
+                        span: tok.span,
+                    });
+                }
+                self.parse_import()
+            }
+            TokenKind::KwUse => Ok(Item::Stmt(self.parse_use()?)),
             TokenKind::KwConst => {
                 let mut look = 1;
                 while matches!(
@@ -464,9 +476,29 @@ impl Parser {
     fn parse_import(&mut self) -> Result<Item, ParseError> {
         let kw = self.expect(&TokenKind::KwImport)?;
         let (path, _) = self.parse_qualified_ident()?;
+        let alias = if self.eat(&TokenKind::KwAs).is_some() {
+            let (a, _) = self.expect_ident()?;
+            Some(a)
+        } else {
+            None
+        };
         let semi = self.expect(&TokenKind::Semi)?;
         Ok(Item::Import {
             path,
+            alias,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_use(&mut self) -> Result<Stmt, ParseError> {
+        let kw = self.expect(&TokenKind::KwUse)?;
+        let (path, _) = self.parse_qualified_ident()?;
+        self.expect(&TokenKind::KwAs)?;
+        let (alias, _) = self.expect_ident()?;
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::Use {
+            path,
+            alias,
             span: kw.span.merge(semi.span),
         })
     }
@@ -519,10 +551,18 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::LBrace)?;
+        self.in_module_depth += 1;
         let mut items = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
-            items.push(self.parse_item()?);
+            match self.parse_item() {
+                Ok(it) => items.push(it),
+                Err(e) => {
+                    self.in_module_depth -= 1;
+                    return Err(e);
+                }
+            }
         }
+        self.in_module_depth -= 1;
         let end = self.expect(&TokenKind::RBrace)?;
         Ok(Item::Module {
             visibility,
@@ -699,6 +739,14 @@ impl Parser {
         }
 
         match &self.peek().kind {
+            TokenKind::KwUse => self.parse_use(),
+            TokenKind::KwImport => {
+                let tok = self.peek().clone();
+                Err(ParseError {
+                    message: "import is only allowed at file top level (ADR-003)".to_string(),
+                    span: tok.span,
+                })
+            }
             TokenKind::KwPublic
             | TokenKind::KwProtected
             | TokenKind::KwPrivate

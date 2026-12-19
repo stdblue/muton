@@ -1,3 +1,4 @@
+pub mod alias;
 pub mod ast;
 pub mod header;
 pub mod ir;
@@ -798,5 +799,77 @@ q:restore("target/test.bin");
         assert!(parse(r#"warding util : Serializable "./libs/my_util.mtn";"#).is_err()); // contract forbidden
         assert!(parse(r#"public warding util "./libs/my_util.mtn";"#).is_err()); // visibility forbidden
         assert!(parse(r#"import "./std/muton/str.mtn";"#).is_err()); // file-path import removed
+    }
+
+    #[test]
+    fn import_alias_use_alias_and_placement_issue18() {
+        // Accepted forms
+        let mut prog = parse(
+            r#"
+            import muton.str as s;
+            use muton.str as s2;
+            tools {
+                use muton.str as s3;
+            }
+            func f() {
+                use muton.str as s4;
+                return s4:upper("a");
+            }
+            if (true) {
+                use muton.str as s5;
+            }
+            "#,
+        )
+        .unwrap();
+        alias::resolve_aliases_and_check_imports(&mut prog).unwrap();
+
+        // Rejected: import inside boundary or func/control block
+        assert!(parse("tools { import muton.str; }").is_err());
+        assert!(parse("func f() { import muton.str; }").is_err());
+        assert!(parse("if (true) { import muton.str; }").is_err());
+
+        // Rejected: use before import (by module path or alias)
+        let mut bad_order_path = parse(
+            r#"
+            stdout << muton.str:upper("hi");
+            import muton.str;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            alias::resolve_aliases_and_check_imports(&mut bad_order_path)
+                .unwrap_err()
+                .code,
+            "import.order"
+        );
+
+        let mut bad_order_alias = parse(
+            r#"
+            stdout << s:upper("hi");
+            import muton.str as s;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            alias::resolve_aliases_and_check_imports(&mut bad_order_alias)
+                .unwrap_err()
+                .code,
+            "import.order"
+        );
+
+        // Rejected: same-scope alias collision
+        let mut collision = parse(
+            r#"
+            use a.b as x;
+            use c.d as x;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            alias::resolve_aliases_and_check_imports(&mut collision)
+                .unwrap_err()
+                .code,
+            "name.collision"
+        );
     }
 }

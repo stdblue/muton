@@ -1379,7 +1379,7 @@ impl IrBuilder {
                     self.collect_stmt_list_io(eb, local_names, reads, writes);
                 }
             }
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Empty(_) => {}
+            Stmt::Use { .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Empty(_) => {}
         }
     }
 

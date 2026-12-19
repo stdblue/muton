@@ -64,6 +64,7 @@ pub enum SpaceKind {
 pub enum Item {
     Import {
         path: Vec<String>,
+        alias: Option<String>,
         span: Span,
     },
     Module {
@@ -172,6 +173,12 @@ pub enum Stmt {
         ident: String,
         iterable: Expr,
         body: Vec<Stmt>,
+        span: Span,
+    },
+    /// Static path alias (`use <qualified_path> as <alias>;`, ADR-003, #18).
+    Use {
+        path: Vec<String>,
+        alias: String,
         span: Span,
     },
     /// Script include statement (ADR-015 section 5, #27):

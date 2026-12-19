@@ -766,7 +766,13 @@ fn main() {
         "ir" => {
             let source = read_source(&args[1..]);
             match muton_lang::parse(&source) {
-                Ok(program) => {
+                Ok(mut program) => {
+                    if let Err(err) =
+                        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+                    {
+                        eprintln!("{err}");
+                        process::exit(1);
+                    }
                     let ir = muton_lang::ir::lower_to_ir(&program, "local", "script");
                     print!("{ir}");
                 }
@@ -815,7 +821,13 @@ fn main() {
             }
             let source = read_source(&rest);
             match muton_lang::parse(&source) {
-                Ok(program) => {
+                Ok(mut program) => {
+                    if let Err(err) =
+                        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+                    {
+                        eprintln!("{err}");
+                        process::exit(1);
+                    }
                     let ir = muton_lang::ir::lower_to_ir(&program, "local", "script");
                     let diagram = muton_lang::uml::generate_uml(&ir, kind, format);
                     print!("{diagram}");

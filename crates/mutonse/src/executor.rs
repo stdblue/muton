@@ -1478,6 +1478,7 @@ impl<'f> ExecContext<'f> {
                 }
                 Ok(ControlFlow::Normal)
             }
+            Stmt::Use { .. } => Ok(ControlFlow::Normal),
             Stmt::Include {
                 kind, name, path, ..
             } => {
