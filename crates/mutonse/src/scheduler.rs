@@ -323,8 +323,6 @@ pub fn run_program_with_origin(
     let block_freezes: Arc<Mutex<Vec<Vec<(String, bool)>>>> =
         Arc::new(Mutex::new(vec![Vec::new(); n]));
 
-    let funcs_snapshot = Arc::new(funcs.read().expect("func registry poisoned").clone());
-
     thread::scope(|scope| {
         for block in &ir.blocks {
             let completed = Arc::clone(&completed);
@@ -338,7 +336,7 @@ pub fn run_program_with_origin(
             let block_freezes = Arc::clone(&block_freezes);
             let graph = Arc::clone(graph);
             let locks = Arc::clone(locks);
-            let funcs_snapshot = Arc::clone(&funcs_snapshot);
+            let funcs = Arc::clone(funcs);
             let stdio = Arc::clone(stdio);
             let anon_counter = Arc::clone(anon_counter);
 
@@ -364,11 +362,12 @@ pub fn run_program_with_origin(
                     locks.wait_if_strict_locked(&block.inputs);
                 }
 
-                // 3. Clone working copy & protection metadata from Object Graph (Step 4)
+                // 3. Clone working copy, protection metadata, and latest FuncRegistry (Step 4)
                 let (working_copy, const_paths, frozen_paths) = {
                     let g = graph.read().expect("object graph poisoned");
                     (g.clone_working_copy(), g.const_paths(), g.frozen_paths())
                 };
+                let funcs_snapshot = funcs.read().expect("func registry poisoned").clone();
 
                 // 4. Execute block (Step 5) via selected backend (Interpreter or LLVM JIT)
                 match execute_block_with_mode(
@@ -442,6 +441,15 @@ pub fn run_program_with_origin(
                             dl[block.id] = deleted_list;
                             let mut fr = block_freezes.lock().expect("freezes mutex poisoned");
                             fr[block.id] = freeze_diffs;
+                        }
+                        if !res.new_module_funcs.is_empty()
+                            || !res.new_module_func_origins.is_empty()
+                            || !res.new_loaded_includes.is_empty()
+                        {
+                            let mut reg = funcs.write().expect("func registry poisoned");
+                            reg.module_funcs.extend(res.new_module_funcs);
+                            reg.module_func_origins.extend(res.new_module_func_origins);
+                            reg.loaded_includes.extend(res.new_loaded_includes);
                         }
                         if !res.stdout.is_empty() {
                             let mut outs = block_stdouts.lock().expect("stdout mutex poisoned");

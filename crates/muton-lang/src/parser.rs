@@ -262,6 +262,13 @@ impl Parser {
                         let (mods, _) = self.parse_block_modifiers()?;
                         Ok(Item::Func(self.parse_func(vis, mods, Some(vis_tok.span))?))
                     }
+                    k if Self::is_ident_like(k) && self.is_script_include_at(look) => {
+                        let vis_tok = self.peek().clone();
+                        Err(ParseError {
+                            message: "cannot attach visibility modifier ('public'/'protected'/'private') to script include".to_string(),
+                            span: vis_tok.span,
+                        })
+                    }
                     _ => Ok(Item::Stmt(self.parse_stmt()?)),
                 }
             }
@@ -577,6 +584,43 @@ impl Parser {
         Ok((stmts, open.span.merge(close.span)))
     }
 
+    /// Returns true if tokens starting at `offset` match `<qualified_ident> (':' <contracts>)? <string_literal>`.
+    fn is_script_include_at(&self, mut offset: usize) -> bool {
+        if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+            return false;
+        }
+        offset += 1;
+        while matches!(self.peek_nth(offset).kind, TokenKind::Dot) {
+            offset += 1;
+            if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                return false;
+            }
+            offset += 1;
+        }
+        if matches!(self.peek_nth(offset).kind, TokenKind::Colon) {
+            offset += 1;
+            loop {
+                if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                    return false;
+                }
+                offset += 1;
+                while matches!(self.peek_nth(offset).kind, TokenKind::Dot) {
+                    offset += 1;
+                    if !Self::is_ident_like(&self.peek_nth(offset).kind) {
+                        return false;
+                    }
+                    offset += 1;
+                }
+                if matches!(self.peek_nth(offset).kind, TokenKind::Comma) {
+                    offset += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        matches!(self.peek_nth(offset).kind, TokenKind::String(_))
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         if matches!(
             self.peek().kind,
@@ -584,6 +628,45 @@ impl Parser {
         ) {
             let (modifiers, mod_span) = self.parse_block_modifiers()?;
             let start = mod_span.unwrap();
+            if Self::is_ident_like(&self.peek().kind) && self.is_script_include_at(0) {
+                if modifiers.strict {
+                    return Err(ParseError {
+                        message: "cannot combine 'strict' with script include".to_string(),
+                        span: start,
+                    });
+                }
+                let kind = modifiers.warding.ok_or_else(|| ParseError {
+                    message: "script include requires 'warding' or 'unwarded'".to_string(),
+                    span: start,
+                })?;
+                let (name, name_span) = self.parse_qualified_ident()?;
+                if self.check(&TokenKind::Colon) {
+                    return Err(ParseError {
+                        message: "cannot attach contract to script include (ADR-015)".to_string(),
+                        span: self.peek().span,
+                    });
+                }
+                let path_tok = self.bump();
+                let path = match path_tok.kind {
+                    TokenKind::String(s) => s,
+                    other => {
+                        return Err(ParseError {
+                            message: format!(
+                                "expected string literal path in script include, found '{other}'"
+                            ),
+                            span: path_tok.span,
+                        });
+                    }
+                };
+                let semi = self.expect(&TokenKind::Semi)?;
+                let _ = name_span;
+                return Ok(Stmt::Include {
+                    kind,
+                    name,
+                    path,
+                    span: start.merge(semi.span),
+                });
+            }
             return match self.peek().kind {
                 TokenKind::KwLoop => self.parse_loop(modifiers, Some(start)),
                 TokenKind::KwWhile => self.parse_while(modifiers, Some(start)),

@@ -756,4 +756,47 @@ q:restore("target/test.bin");
         assert!(!ir.blocks[3].outputs.contains(&"muton.fs".to_string()));
         assert!(ir.blocks[3].depends_on.is_empty());
     }
+
+    #[test]
+    fn header_warding_and_unwarded_flags_issue25() {
+        let h_w = header::parse_header_str("//! muton:warding\nvar x = 1;").unwrap();
+        assert_eq!(h_w.warding, Some(ast::SpaceKind::Warding));
+
+        let h_u = header::parse_header_str("//! muton:unwarded\nvar x = 1;").unwrap();
+        assert_eq!(h_u.warding, Some(ast::SpaceKind::Unwarded));
+
+        // Value-less flags reject values, duplicates, and conflicts
+        assert!(header::parse_header_str("//! muton:warding true\n").is_err());
+        assert!(header::parse_header_str("//! muton:unwarded false\n").is_err());
+        assert!(header::parse_header_str("//! muton:warding\n//! muton:warding\n").is_err());
+        assert!(header::parse_header_str("//! muton:warding\n//! muton:unwarded\n").is_err());
+    }
+
+    #[test]
+    fn parse_script_include_syntax_issue27() {
+        // Accepted forms
+        let p = parse(
+            r#"
+            warding util "./libs/my_util.mtn";
+            unwarded counters "./libs/counters.mtn";
+            warding my.tools "../shared/my tools.mtn";
+            func load_plugin() {
+                unwarded plugin "./libs/plugin.mtn";
+            }
+            if (true) {
+                warding impl "./fast.mtn";
+            } else {
+                warding impl "./safe.mtn";
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(p.items.len(), 5);
+
+        // Rejected forms
+        assert!(parse(r#"util "./libs/my_util.mtn";"#).is_err()); // missing warding/unwarded
+        assert!(parse(r#"warding util : Serializable "./libs/my_util.mtn";"#).is_err()); // contract forbidden
+        assert!(parse(r#"public warding util "./libs/my_util.mtn";"#).is_err()); // visibility forbidden
+        assert!(parse(r#"import "./std/muton/str.mtn";"#).is_err()); // file-path import removed
+    }
 }

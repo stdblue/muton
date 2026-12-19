@@ -84,6 +84,7 @@ impl From<RuntimeError> for EngineError {
 pub struct RunOutput {
     pub stdout: String,
     pub stderr: String,
+    pub warnings: Vec<String>,
     pub executed_blocks: usize,
     pub ir: IrProgram,
     pub anonymous_result: Option<(String, Value)>,
@@ -491,7 +492,25 @@ impl Engine {
             .boundary
             .or(default_sid)
             .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)));
-        let ir = muton_lang::ir::lower_to_ir(&program, &self.id, &sid);
+        let ir = muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, &sid, header.warding);
+        let mut warnings = ir.warnings.clone();
+        let mut include_stack = Vec::new();
+        if let Some(sf) = source_file {
+            include_stack.push(sf.to_string());
+        }
+        let mut prevalidated = std::collections::HashMap::new();
+        self.prevalidate_includes_program(
+            &program,
+            base_dir,
+            &mut include_stack,
+            &mut prevalidated,
+            &mut warnings,
+        )?;
+        {
+            let mut reg = self.funcs.write().expect("func registry poisoned");
+            reg.prevalidated_includes.extend(prevalidated);
+            reg.active_base_dir = base_dir.map(Path::to_path_buf);
+        }
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, base_dir, &mut loading)?;
         let res = scheduler::run_program_with_origin(
@@ -509,9 +528,18 @@ impl Engine {
             &res.attached_deletes,
             &res.attached_freezes,
         );
+        let mut stderr = res.stderr;
+        for w in &warnings {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(w);
+            stderr.push('\n');
+        }
         Ok(RunOutput {
             stdout: res.stdout,
-            stderr: res.stderr,
+            stderr,
+            warnings,
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
@@ -529,7 +557,23 @@ impl Engine {
         }
         let program = muton_lang::parse(source)?;
         let boundary = header.boundary.as_deref().unwrap_or("repl");
-        let ir = muton_lang::ir::lower_to_ir(&program, &self.id, boundary);
+        let ir =
+            muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, boundary, header.warding);
+        let mut warnings = ir.warnings.clone();
+        let mut include_stack = Vec::new();
+        let mut prevalidated = std::collections::HashMap::new();
+        self.prevalidate_includes_program(
+            &program,
+            None,
+            &mut include_stack,
+            &mut prevalidated,
+            &mut warnings,
+        )?;
+        {
+            let mut reg = self.funcs.write().expect("func registry poisoned");
+            reg.prevalidated_includes.extend(prevalidated);
+            reg.active_base_dir = None;
+        }
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, None, &mut loading)?;
         let res = scheduler::run_program(
@@ -546,13 +590,271 @@ impl Engine {
             &res.attached_deletes,
             &res.attached_freezes,
         );
+        let mut stderr = res.stderr;
+        for w in &warnings {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(w);
+            stderr.push('\n');
+        }
         Ok(RunOutput {
             stdout: res.stdout,
-            stderr: res.stderr,
+            stderr,
+            warnings,
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
         })
+    }
+
+    /// Pre-validate all `warding` / `unwarded <name> "<path>";` includes recursively before
+    /// executing a single statement (ADR-004 / ADR-015 5.4, 5.6).
+    fn prevalidate_includes_program(
+        &self,
+        program: &muton_lang::ast::Program,
+        base_dir: Option<&Path>,
+        stack: &mut Vec<String>,
+        cache: &mut std::collections::HashMap<String, executor::PrevalidatedInclude>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), EngineError> {
+        let mut seen = std::collections::HashMap::new();
+        for item in &program.items {
+            self.prevalidate_includes_item(item, base_dir, stack, cache, warnings, &mut seen)?;
+        }
+        Ok(())
+    }
+
+    fn prevalidate_includes_item(
+        &self,
+        item: &muton_lang::ast::Item,
+        base_dir: Option<&Path>,
+        stack: &mut Vec<String>,
+        cache: &mut std::collections::HashMap<String, executor::PrevalidatedInclude>,
+        warnings: &mut Vec<String>,
+        block_seen: &mut std::collections::HashMap<String, String>,
+    ) -> Result<(), EngineError> {
+        use muton_lang::ast::Item;
+        match item {
+            Item::Module { items, .. } => {
+                let mut m_seen = std::collections::HashMap::new();
+                for sub in items {
+                    self.prevalidate_includes_item(sub, base_dir, stack, cache, warnings, &mut m_seen)?;
+                }
+            }
+            Item::Func(f) => {
+                let mut f_seen = std::collections::HashMap::new();
+                for s in &f.body {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut f_seen)?;
+                }
+            }
+            Item::Stmt(s) => {
+                self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, block_seen)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn prevalidate_includes_stmt(
+        &self,
+        stmt: &muton_lang::ast::Stmt,
+        base_dir: Option<&Path>,
+        stack: &mut Vec<String>,
+        cache: &mut std::collections::HashMap<String, executor::PrevalidatedInclude>,
+        warnings: &mut Vec<String>,
+        block_seen: &mut std::collections::HashMap<String, String>,
+    ) -> Result<(), EngineError> {
+        use muton_lang::ast::{SpaceKind, Stmt};
+        match stmt {
+            Stmt::Include {
+                kind, name, path, ..
+            } => {
+                let resolved = match base_dir {
+                    Some(dir) => dir.join(path),
+                    None => PathBuf::from(path),
+                };
+                let canonical = fs::canonicalize(&resolved).map_err(|e| {
+                    EngineError::Runtime(RuntimeError::with_code(
+                        "io.not_found",
+                        format!(
+                            "script include file '{path}' not found ({}): {e}",
+                            resolved.display()
+                        ),
+                    ))
+                })?;
+                let canonical_str = canonical.to_string_lossy().to_string();
+
+                let name_key = name.join(".");
+                if let Some(prev_path) = block_seen.get(&name_key) {
+                    if prev_path != &canonical_str {
+                        return Err(EngineError::Runtime(RuntimeError::with_code(
+                            "name.collision",
+                            format!(
+                                "name collision: '{name_key}' included with conflicting paths '{prev_path}' and '{canonical_str}'"
+                            ),
+                        )));
+                    }
+                } else {
+                    block_seen.insert(name_key.clone(), canonical_str.clone());
+                }
+
+                if stack.contains(&canonical_str) {
+                    return Err(EngineError::Runtime(RuntimeError::with_code(
+                        "include.circular",
+                        format!(
+                            "circular script include detected: {} -> {}",
+                            stack.join(" -> "),
+                            canonical.display()
+                        ),
+                    )));
+                }
+
+                let (sub_prog, sub_warding, sub_base) = if let Some(existing) =
+                    cache.get(&canonical_str)
+                {
+                    (
+                        existing.program.clone(),
+                        existing.warding,
+                        existing.base_dir.clone(),
+                    )
+                } else {
+                    let bytes = fs::read(&canonical).map_err(|e| {
+                        EngineError::Runtime(RuntimeError::with_code(
+                            "io.not_found",
+                            format!(
+                                "failed to read script include '{}': {e}",
+                                canonical.display()
+                            ),
+                        ))
+                    })?;
+                    let (hdr, src) =
+                        muton_lang::header::parse_header_bytes(&bytes).map_err(|e| {
+                            EngineError::Runtime(RuntimeError::new(format!(
+                                "{}: {e}",
+                                canonical.display()
+                            )))
+                        })?;
+                    if let Some(ref req_ver) = hdr.version {
+                        muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
+                            .map_err(|e| {
+                                EngineError::Runtime(RuntimeError::new(format!(
+                                    "{}: {e}",
+                                    canonical.display()
+                                )))
+                            })?;
+                    }
+                    let parsed = muton_lang::parse(&src)?;
+                    let child_base = canonical.parent().map(Path::to_path_buf);
+                    cache.insert(
+                        canonical_str.clone(),
+                        executor::PrevalidatedInclude {
+                            canonical_path: canonical_str.clone(),
+                            base_dir: child_base.clone(),
+                            program: parsed.clone(),
+                            warding: hdr.warding,
+                        },
+                    );
+                    (parsed, hdr.warding, child_base)
+                };
+
+                // Emit warning when caller's include granularity disagrees with target file header (#25 / #27)
+                if let Some(hdr_kind) = sub_warding {
+                    if hdr_kind != *kind {
+                        let caller_s = if *kind == SpaceKind::Warding {
+                            "warding"
+                        } else {
+                            "unwarded"
+                        };
+                        let hdr_s = if hdr_kind == SpaceKind::Warding {
+                            "warding"
+                        } else {
+                            "unwarded"
+                        };
+                        warnings.push(format!(
+                            "warning: include '{name_key}' specifies '{caller_s}', overriding header '//! muton:{hdr_s}' in '{path}'"
+                        ));
+                    }
+                }
+
+                stack.push(canonical_str);
+                self.prevalidate_includes_program(
+                    &sub_prog,
+                    sub_base.as_deref(),
+                    stack,
+                    cache,
+                    warnings,
+                )?;
+                stack.pop();
+            }
+            Stmt::If {
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                // Exclusive branches may bind the same `<name>` to different paths (ADR-015 5.6)
+                let mut then_seen = block_seen.clone();
+                for s in then_body {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut then_seen)?;
+                }
+                for (_, body) in else_ifs {
+                    let mut ei_seen = block_seen.clone();
+                    for s in body {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut ei_seen)?;
+                    }
+                }
+                if let Some(eb) = else_body {
+                    let mut el_seen = block_seen.clone();
+                    for s in eb {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut el_seen)?;
+                    }
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    let mut c_seen = block_seen.clone();
+                    for s in &c.body {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut c_seen)?;
+                    }
+                }
+                if let Some(db) = default {
+                    let mut d_seen = block_seen.clone();
+                    for s in db {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut d_seen)?;
+                    }
+                }
+            }
+            Stmt::Block { stmts, .. }
+            | Stmt::Loop { body: stmts, .. }
+            | Stmt::While { body: stmts, .. }
+            | Stmt::DoWhile { body: stmts, .. }
+            | Stmt::For { body: stmts, .. }
+            | Stmt::ForEach { body: stmts, .. } => {
+                let mut inner_seen = block_seen.clone();
+                for s in stmts {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut inner_seen)?;
+                }
+            }
+            Stmt::TryRecover {
+                body,
+                recover_body,
+                ..
+            } => {
+                let mut b_seen = block_seen.clone();
+                for s in body {
+                    self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut b_seen)?;
+                }
+                if let Some(rb) = recover_body {
+                    let mut r_seen = block_seen.clone();
+                    for s in rb {
+                        self.prevalidate_includes_stmt(s, base_dir, stack, cache, warnings, &mut r_seen)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn resolve_imports(
@@ -5067,5 +5369,123 @@ stdout << c << "|" << d << "|" << e << endl;
             assert_eq!(out.stdout, "5a");
         }
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn issue_27_and_25_script_include_prevalidation_warning_nesting_and_lifetime() {
+        let dir = std::env::temp_dir().join(format!("muton_inc_{}", Engine::generate_id()));
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        // Nested include: `sub/nested.mtn` included by `sub/entry.mtn` relative to `sub/`
+        fs::write(
+            sub.join("nested.mtn"),
+            "var base = 40;\nfunc get_base() { return base; }\n",
+        )
+        .unwrap();
+        fs::write(
+            sub.join("entry.mtn"),
+            "//! muton:unwarded\nwarding inner \"./nested.mtn\";\nvar offset = 2;\nfunc total() { return inner.base + offset; }\n",
+        )
+        .unwrap();
+
+        // Main file overrides `//! muton:unwarded` with `warding` -> warning in both `warnings` and `stderr`
+        let main_path = dir.join("main.mtn");
+        fs::write(
+            &main_path,
+            "warding util \"./sub/entry.mtn\";\nstdout << util.offset << \",\" << util:total();\n",
+        )
+        .unwrap();
+
+        let engine = Engine::new("local");
+        let out = engine.run_file(&main_path).unwrap();
+        assert_eq!(out.stdout, "2,42");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("overriding header")),
+            "expected warning in RunOutput.warnings, got: {:?}",
+            out.warnings
+        );
+        assert!(
+            out.stderr.contains("overriding header"),
+            "expected warning in stderr, got: {}",
+            out.stderr
+        );
+
+        // Missing file fails fast before execution (`io.not_found`)
+        let missing_res = engine.run_source("warding missing \"./does_not_exist.mtn\";");
+        assert!(missing_res.is_err());
+
+        // Circular include fails fast before execution (`include.circular`)
+        fs::write(dir.join("cyc_a.mtn"), "warding b \"./cyc_b.mtn\";\n").unwrap();
+        fs::write(dir.join("cyc_b.mtn"), "warding a \"./cyc_a.mtn\";\n").unwrap();
+        let cyc_res = engine.run_file(dir.join("cyc_a.mtn"));
+        assert!(
+            cyc_res.is_err(),
+            "circular include must fail fast"
+        );
+        let cyc_err = format!("{:?}", cyc_res.unwrap_err());
+        assert!(
+            cyc_err.contains("include.circular"),
+            "expected include.circular, got: {cyc_err}"
+        );
+
+        // Duplicate same-name conflicting paths in same block fails fast (`name.collision`)
+        fs::write(dir.join("alt.mtn"), "var x = 1;\n").unwrap();
+        let dup_path = dir.join("dup.mtn");
+        fs::write(
+            &dup_path,
+            "warding same \"./sub/nested.mtn\";\nwarding same \"./alt.mtn\";\n",
+        )
+        .unwrap();
+        let dup_res = engine.run_file(&dup_path);
+        assert!(dup_res.is_err());
+        let dup_err = format!("{:?}", dup_res.unwrap_err());
+        assert!(
+            dup_err.contains("name.collision"),
+            "expected name.collision, got: {dup_err}"
+        );
+
+        // Exclusive if/else branches with same `<name>` and different paths are allowed
+        let branch_path = dir.join("branch.mtn");
+        fs::write(
+            &branch_path,
+            r#"
+            var use_fast = true;
+            if (use_fast) {
+                warding impl "./sub/nested.mtn";
+            } else {
+                warding impl "./alt.mtn";
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(engine.run_file(&branch_path).is_ok());
+
+        // Explicit parent boundary must exist (`name.undefined`)
+        let bad_parent = dir.join("bad_parent.mtn");
+        fs::write(&bad_parent, "warding nope.child \"./alt.mtn\";\n").unwrap();
+        let bp_res = engine.run_file(&bad_parent);
+        assert!(bp_res.is_err());
+        assert!(format!("{:?}", bp_res.unwrap_err()).contains("name.undefined"));
+
+        // Func with explicit parent boundary persists across calls; short name is auto-var
+        let func_inc = dir.join("func_inc.mtn");
+        fs::write(
+            &func_inc,
+            r#"
+            app { var ready = true; }
+            func run_it() {
+                warding app.cache "./alt.mtn";
+                warding tmp "./sub/nested.mtn";
+                stdout << app.cache.x << "," << tmp.base;
+            }
+            run_it();
+            "#,
+        )
+        .unwrap();
+        let fi_out = engine.run_file(&func_inc).unwrap();
+        assert_eq!(fi_out.stdout, "1,40");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

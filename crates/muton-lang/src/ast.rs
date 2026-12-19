@@ -174,6 +174,14 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: Span,
     },
+    /// Script include statement (ADR-015 section 5, #27):
+    /// `warding <name> "<path>";` or `unwarded <name> "<path>";`
+    Include {
+        kind: SpaceKind,
+        name: Vec<String>,
+        path: String,
+        span: Span,
+    },
     If {
         modifiers: BlockModifiers,
         condition: Expr,

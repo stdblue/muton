@@ -103,12 +103,14 @@ pub struct IrBlock {
 pub struct IrProgram {
     pub engine_id: String,
     pub script_id: String,
+    /// File-level lock granularity from `//! muton:warding` / `//! muton:unwarded` (#25).
+    pub warding: Option<SpaceKind>,
     pub imports: Vec<Vec<String>>,
     pub modules: Vec<IrModule>,
     pub contracts: Vec<ContractDecl>,
     pub funcs: Vec<FuncDecl>,
     pub blocks: Vec<IrBlock>,
-    /// Compile-time diagnostic warnings (e.g., `continue` inside `do-while`, ADR-014).
+    /// Compile-time diagnostic warnings (e.g., `continue` inside `do-while`, ADR-014; include granularity mismatch, #27).
     pub warnings: Vec<String>,
 }
 
@@ -188,7 +190,16 @@ impl fmt::Display for IrProgram {
 }
 
 pub fn lower_to_ir(program: &Program, engine_id: &str, script_id: &str) -> IrProgram {
-    let mut builder = IrBuilder::new(engine_id.to_string(), script_id.to_string());
+    lower_to_ir_with_warding(program, engine_id, script_id, None)
+}
+
+pub fn lower_to_ir_with_warding(
+    program: &Program,
+    engine_id: &str,
+    script_id: &str,
+    file_warding: Option<SpaceKind>,
+) -> IrProgram {
+    let mut builder = IrBuilder::new(engine_id.to_string(), script_id.to_string(), file_warding);
     builder.lower_program(program);
     builder.finish()
 }
@@ -196,6 +207,7 @@ pub fn lower_to_ir(program: &Program, engine_id: &str, script_id: &str) -> IrPro
 struct IrBuilder {
     engine_id: String,
     script_id: String,
+    file_warding: Option<SpaceKind>,
     imports: Vec<Vec<String>>,
     modules: Vec<IrModule>,
     contracts: Vec<ContractDecl>,
@@ -227,10 +239,15 @@ struct IrBuilder {
 }
 
 impl IrBuilder {
-    fn new(engine_id: String, script_id: String) -> Self {
+    fn new(engine_id: String, script_id: String, file_warding: Option<SpaceKind>) -> Self {
+        let mut per_var_spaces = BTreeSet::new();
+        if file_warding == Some(SpaceKind::Unwarded) {
+            per_var_spaces.insert(format!("mutonse.{engine_id}.{script_id}"));
+        }
         Self {
             engine_id,
             script_id,
+            file_warding,
             imports: Vec::new(),
             modules: Vec::new(),
             contracts: Vec::new(),
@@ -238,7 +255,7 @@ impl IrBuilder {
             blocks: Vec::new(),
             warnings: Vec::new(),
             script_vars: BTreeMap::new(),
-            per_var_spaces: BTreeSet::new(),
+            per_var_spaces,
             declared_boundaries: BTreeMap::new(),
             module_members: BTreeSet::new(),
             module_funcs: BTreeMap::new(),
@@ -424,6 +441,16 @@ impl IrBuilder {
                 }
                 Item::Func(f) if parent_path.is_empty() => {
                     self.script_funcs.insert(f.name.clone(), f.clone());
+                }
+                Item::Stmt(Stmt::Include { kind, name, .. }) if parent_path.is_empty() => {
+                    let full_name = self.resolve_include_target_path(name);
+                    if *kind == SpaceKind::Unwarded {
+                        self.per_var_spaces.insert(full_name.clone());
+                    }
+                    self.declared_boundaries
+                        .insert(full_name.clone(), full_name.clone());
+                    self.declared_boundaries
+                        .insert(name.join("."), full_name);
                 }
                 _ => {}
             }
@@ -620,6 +647,21 @@ impl IrBuilder {
         );
     }
 
+    fn resolve_include_target_path(&self, name: &[String]) -> String {
+        if name.first().is_some_and(|s| s == "mutonse") {
+            return name.join(".");
+        }
+        if name.len() == 1 {
+            return format!("{}.{}", self.script_prefix(), name[0]);
+        }
+        if let Some(first) = name.first() {
+            if let Some(base) = self.declared_boundaries.get(first) {
+                return format!("{base}.{}", name[1..].join("."));
+            }
+        }
+        format!("{}.{}", self.script_prefix(), name.join("."))
+    }
+
     fn lower_standalone_stmt(&mut self, stmt: &Stmt) {
         let id = self.blocks.len();
         let block_prefix = format!("{}.block_{id}", self.script_prefix());
@@ -729,6 +771,41 @@ impl IrBuilder {
                     &block_prefix,
                     &combined_body,
                     extra_define_stmts,
+                );
+            }
+            Stmt::Include {
+                kind, name, span, ..
+            } => {
+                let mut reads = BTreeSet::new();
+                let mut writes = BTreeSet::new();
+                let full_target = self.resolve_include_target_path(name);
+                if name.len() > 1 {
+                    let parent = name[..name.len() - 1].join(".");
+                    let parent_full = self
+                        .declared_boundaries
+                        .get(&parent)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            self.resolve_include_target_path(&name[..name.len() - 1])
+                        });
+                    reads.insert(parent_full.clone());
+                    writes.insert(parent_full);
+                }
+                writes.insert(full_target);
+                let _ = span;
+                let mods = BlockModifiers {
+                    strict: false,
+                    warding: Some(*kind),
+                };
+                self.push_block(
+                    id,
+                    format!("include_{id}"),
+                    mods,
+                    false,
+                    Vec::new(),
+                    reads,
+                    writes,
+                    vec![stmt.clone()],
                 );
             }
             Stmt::ForEach {
@@ -1257,6 +1334,22 @@ impl IrBuilder {
                     self.collect_expr_io(p, &for_locals, reads, writes);
                 }
                 self.collect_stmt_list_io(body, &for_locals, reads, writes);
+            }
+            Stmt::Include { name, .. } => {
+                let full_target = self.resolve_include_target_path(name);
+                if name.len() > 1 {
+                    let parent = name[..name.len() - 1].join(".");
+                    let parent_full = self
+                        .declared_boundaries
+                        .get(&parent)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            self.resolve_include_target_path(&name[..name.len() - 1])
+                        });
+                    reads.insert(parent_full.clone());
+                    writes.insert(parent_full);
+                }
+                writes.insert(full_target);
             }
             Stmt::ForEach {
                 ident,
@@ -2330,6 +2423,7 @@ impl IrBuilder {
         IrProgram {
             engine_id: self.engine_id,
             script_id: self.script_id,
+            warding: self.file_warding,
             imports: self.imports,
             modules: self.modules,
             contracts: self.contracts,
@@ -2500,6 +2594,7 @@ fn is_standalone_block_stmt(stmt: &Stmt) -> bool {
             | Stmt::DoWhile { .. }
             | Stmt::For { .. }
             | Stmt::ForEach { .. }
+            | Stmt::Include { .. }
             | Stmt::If { .. }
             | Stmt::Switch { .. }
             | Stmt::TryRecover { .. }

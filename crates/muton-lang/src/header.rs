@@ -14,6 +14,8 @@
 
 use std::fmt;
 
+use crate::ast::SpaceKind;
+
 /// Parsed file-level header directives from the top of a muton script.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileHeader {
@@ -23,6 +25,8 @@ pub struct FileHeader {
     pub encoding: Option<String>,
     /// Explicit file memory boundary name (e.g. `"my.app.name"`).
     pub boundary: Option<String>,
+    /// File-level lock granularity flag (`//! muton:warding` or `//! muton:unwarded`, #25).
+    pub warding: Option<SpaceKind>,
 }
 
 /// Error returned when parsing or validating file header directives.
@@ -94,6 +98,37 @@ pub fn parse_header_str(source: &str) -> Result<FileHeader, HeaderError> {
                 "missing directive name after 'muton:'",
             ));
         }
+
+        // Value-less lock-granularity flags (#25): `//! muton:warding` / `//! muton:unwarded`
+        if key == "warding" || key == "unwarded" {
+            if !value.is_empty() {
+                return Err(HeaderError::new(
+                    line_no,
+                    format!("header directive 'muton:{key}' does not take a value (got '{value}')"),
+                ));
+            }
+            let flag = if key == "warding" {
+                SpaceKind::Warding
+            } else {
+                SpaceKind::Unwarded
+            };
+            if let Some(prev) = header.warding {
+                if prev == flag {
+                    return Err(HeaderError::new(
+                        line_no,
+                        format!("duplicate header directive 'muton:{key}'"),
+                    ));
+                } else {
+                    return Err(HeaderError::new(
+                        line_no,
+                        "cannot specify both 'muton:warding' and 'muton:unwarded'",
+                    ));
+                }
+            }
+            header.warding = Some(flag);
+            continue;
+        }
+
         if value.is_empty() {
             return Err(HeaderError::new(
                 line_no,
@@ -157,7 +192,7 @@ pub fn parse_header_str(source: &str) -> Result<FileHeader, HeaderError> {
                 return Err(HeaderError::new(
                     line_no,
                     format!(
-                        "unknown header directive 'muton:{other}' (supported: version, encoding, boundary)"
+                        "unknown header directive 'muton:{other}' (supported: version, encoding, boundary, warding, unwarded)"
                     ),
                 ));
             }

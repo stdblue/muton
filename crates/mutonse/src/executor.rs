@@ -10,6 +10,15 @@ use crate::stdio::StdioContext;
 use crate::value::Value;
 use crate::wasm_plugin::WasmPlugin;
 
+/// Prevalidated script include entry prepared before execution (ADR-015 section 5, #27).
+#[derive(Debug, Clone)]
+pub struct PrevalidatedInclude {
+    pub canonical_path: String,
+    pub base_dir: Option<std::path::PathBuf>,
+    pub program: Program,
+    pub warding: Option<SpaceKind>,
+}
+
 /// Registry of defined `func` functors, `contract` constraints, Rust natives, Wasm & gRPC plugins.
 #[derive(Debug, Clone, Default)]
 pub struct FuncRegistry {
@@ -26,6 +35,12 @@ pub struct FuncRegistry {
     /// Declared symbols per file boundary for shared-boundary collision detection (Issue #23):
     /// `boundary_ns -> (symbol_name -> Option<canonical_file_path>)`
     pub script_symbols: HashMap<String, HashMap<String, Option<String>>>,
+    /// Persistent script includes already expanded: `target_full_ns -> canonical_file_path` (ADR-015 5.4, #27)
+    pub loaded_includes: HashMap<String, String>,
+    /// Prevalidated script include ASTs keyed by canonical path (#27)
+    pub prevalidated_includes: HashMap<String, PrevalidatedInclude>,
+    /// Base directory of the currently executing script (for resolving relative include paths)
+    pub active_base_dir: Option<std::path::PathBuf>,
     /// `public` / `protected` boundary roots directly under `mutonse.<engine_id>.`
     pub engine_roots: BTreeSet<String>,
     /// `public shared` boundary roots directly under the cluster root
@@ -248,6 +263,9 @@ pub struct BlockExecResult {
     pub frozen_paths: BTreeSet<String>,
     pub frozen_changed: bool,
     pub new_consts: BTreeSet<String>,
+    pub new_module_funcs: HashMap<(String, String), FuncDecl>,
+    pub new_module_func_origins: HashMap<(String, String), String>,
+    pub new_loaded_includes: HashMap<String, String>,
     pub stdout: String,
     pub stderr: String,
     pub last_expr_value: Option<Value>,
@@ -332,6 +350,12 @@ pub fn execute_direct_message(
         name_map: HashMap::new(),
         external_name_map,
         in_func: false,
+        in_nested_block: false,
+        origin_boundary: Some(origin_ns),
+        include_base_dir: funcs.active_base_dir.clone(),
+        local_module_funcs: HashMap::new(),
+        local_module_func_origins: HashMap::new(),
+        local_loaded_includes: HashMap::new(),
         target_alias: None,
         module_scope: None,
         funcs,
@@ -467,6 +491,12 @@ pub fn execute_block(
         name_map,
         external_name_map,
         in_func: false,
+        in_nested_block: false,
+        origin_boundary: origin_ns,
+        include_base_dir: funcs.active_base_dir.clone(),
+        local_module_funcs: HashMap::new(),
+        local_module_func_origins: HashMap::new(),
+        local_loaded_includes: HashMap::new(),
         target_alias: None,
         module_scope: None,
         funcs,
@@ -556,6 +586,9 @@ pub fn execute_block(
         frozen_paths: ctx.frozen_paths,
         frozen_changed: ctx.frozen_changed,
         new_consts,
+        new_module_funcs: ctx.local_module_funcs,
+        new_module_func_origins: ctx.local_module_func_origins,
+        new_loaded_includes: ctx.local_loaded_includes,
         stdout: ctx.stdout,
         stderr: ctx.stderr,
         last_expr_value: ctx.last_expr_value,
@@ -569,6 +602,18 @@ struct ExecContext<'f> {
     external_name_map: HashMap<String, String>,
     /// True while executing inside a `func` frame so `var` declarations always bind function-locally
     in_func: bool,
+    /// True while executing inside a nested control block (`if`/`loop`/`switch`/`block`) for include lifetime (#27)
+    in_nested_block: bool,
+    /// Defining file boundary path (`mutonse.<eng>.<sid>`) for resolving top-level includes (#27)
+    origin_boundary: Option<String>,
+    /// Current file base directory for resolving relative include paths (#27)
+    include_base_dir: Option<std::path::PathBuf>,
+    /// Dynamically registered L1 module funcs produced by `Stmt::Include` in this block (rolled back on error)
+    local_module_funcs: HashMap<(String, String), FuncDecl>,
+    /// Defining boundary origins for `local_module_funcs`
+    local_module_func_origins: HashMap<(String, String), String>,
+    /// Persistent includes loaded inside this block (rolled back on error)
+    local_loaded_includes: HashMap<String, String>,
     /// Generic `<T>` target binding inside a standalone `func Name<T>` (e.g. `("T", "SampleB")`)
     target_alias: Option<(String, String)>,
     /// Module scope inside a module-scoped `func` (e.g. `Some("SampleA")`)
@@ -688,6 +733,308 @@ impl<'f> ExecContext<'f> {
             }
             _ => Err(RuntimeError::new("expression is not assignable")),
         }
+    }
+
+    /// Execute `warding` / `unwarded <name> "<path>";` (ADR-015 section 5, #27).
+    fn exec_include(
+        &mut self,
+        kind: SpaceKind,
+        name: &[String],
+        raw_path: &str,
+    ) -> Result<(), RuntimeError> {
+        let base = self.include_base_dir.clone();
+        let resolved_path = match &base {
+            Some(dir) => dir.join(raw_path),
+            None => std::path::PathBuf::from(raw_path),
+        };
+        let canonical = std::fs::canonicalize(&resolved_path).map_err(|e| {
+            RuntimeError::with_code(
+                "io.not_found",
+                format!(
+                    "script include file '{}' not found ({}): {e}",
+                    raw_path,
+                    resolved_path.display()
+                ),
+            )
+        })?;
+        let canonical_str = canonical.to_string_lossy().to_string();
+
+        let is_short = name.len() == 1;
+        let is_auto_var = is_short && (self.in_func || self.in_nested_block);
+
+        let target_full_ns = if is_auto_var {
+            format!("__arg.{}", name[0])
+        } else if is_short {
+            let origin = self
+                .origin_boundary
+                .clone()
+                .unwrap_or_else(|| format!("mutonse.{}.repl", self.engine_id));
+            format!("{origin}.{}", name[0])
+        } else {
+            // Explicit parent boundary must already exist (ADR-015 5.6-7)
+            let parent_parts = &name[..name.len() - 1];
+            let child = name.last().unwrap();
+            let parent_raw = parent_parts.join(".");
+            let parent_full = if let Some(first) = parent_parts.first() {
+                if let Some(mapped) = self.name_map.get(first) {
+                    if parent_parts.len() == 1 {
+                        mapped.clone()
+                    } else {
+                        format!("{mapped}.{}", parent_parts[1..].join("."))
+                    }
+                } else if parent_parts.first().is_some_and(|s| s == "mutonse") {
+                    parent_raw.clone()
+                } else {
+                    parent_raw.clone()
+                }
+            } else {
+                parent_raw.clone()
+            };
+            let parent_dot = format!("{parent_full}.");
+            let parent_exists = self
+                .memory
+                .keys()
+                .any(|k| k == &parent_full || k.starts_with(&parent_dot))
+                || self
+                    .funcs
+                    .module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &parent_full)
+                || self
+                    .local_module_funcs
+                    .keys()
+                    .any(|(m, _)| m == &parent_full);
+            if !parent_exists {
+                return Err(RuntimeError::with_code(
+                    "name.undefined",
+                    format!(
+                        "parent boundary '{parent_raw}' ({parent_full}) does not exist for script include '{}'",
+                        name.join(".")
+                    ),
+                ));
+            }
+            format!("{parent_full}.{child}")
+        };
+
+        // Persistent includes skip re-execution for identical (target_ns, canonical_path)
+        // and fail fast on different path (ADR-015 5.4 / 5.6-6).
+        if !is_auto_var {
+            let prev = self
+                .local_loaded_includes
+                .get(&target_full_ns)
+                .or_else(|| self.funcs.loaded_includes.get(&target_full_ns));
+            if let Some(prev_path) = prev {
+                if prev_path == &canonical_str {
+                    return Ok(());
+                }
+                return Err(RuntimeError::with_code(
+                    "name.collision",
+                    format!(
+                        "name collision: '{target_full_ns}' is already bound to include '{prev_path}', cannot rebind to '{canonical_str}'"
+                    ),
+                ));
+            }
+        }
+
+        let (prog, child_base_dir) = if let Some(pre) =
+            self.funcs.prevalidated_includes.get(&canonical_str)
+        {
+            (pre.program.clone(), pre.base_dir.clone())
+        } else {
+            let bytes = std::fs::read(&canonical).map_err(|e| {
+                RuntimeError::with_code(
+                    "io.not_found",
+                    format!("failed to read include '{}': {e}", canonical.display()),
+                )
+            })?;
+            let (_, source) = muton_lang::header::parse_header_bytes(&bytes)
+                .map_err(|e| RuntimeError::new(format!("{}: {e}", canonical.display())))?;
+            let parsed = muton_lang::parse(&source)
+                .map_err(|e| RuntimeError::new(format!("{}: {e}", canonical.display())))?;
+            (parsed, canonical.parent().map(std::path::Path::to_path_buf))
+        };
+
+        // Build child script_id relative to `mutonse.<engine_id>.` so private items land under `target_full_ns`
+        let engine_prefix = format!("mutonse.{}.", self.engine_id);
+        let target_sid = if is_auto_var {
+            target_full_ns.clone()
+        } else if let Some(rest) = target_full_ns.strip_prefix(&engine_prefix) {
+            rest.to_string()
+        } else {
+            target_full_ns.clone()
+        };
+        let sub_ir =
+            muton_lang::ir::lower_to_ir_with_warding(&prog, &self.engine_id, &target_sid, Some(kind));
+
+        // Rewrite `mutonse.<eng>.<__arg.foo>` -> `__arg.foo` for auto-var includes
+        let synthetic_prefix = format!("mutonse.{}.{target_sid}", self.engine_id);
+        let rewrite_path = |p: &str| -> String {
+            if is_auto_var {
+                if p == synthetic_prefix {
+                    return target_full_ns.clone();
+                }
+                if let Some(rest) = p.strip_prefix(&format!("{synthetic_prefix}.")) {
+                    return format!("{target_full_ns}.{rest}");
+                }
+            }
+            p.to_string()
+        };
+
+        // Initialize child context inheriting current memory
+        let mut child_memory = self.memory.clone();
+        let mut child_name_map = HashMap::new();
+        let mut child_module_funcs = self.local_module_funcs.clone();
+        let mut child_module_func_origins = self.local_module_func_origins.clone();
+        let mut child_const_paths = self.const_paths.clone();
+
+        for m in &sub_ir.modules {
+            let m_ns = rewrite_path(&m.full_name());
+            if m.is_const {
+                child_const_paths.insert(m_ns.clone());
+            }
+            for f in &m.funcs {
+                child_module_funcs.insert((m_ns.clone(), f.name.clone()), f.clone());
+                child_module_func_origins.insert((m_ns.clone(), f.name.clone()), target_full_ns.clone());
+            }
+            for v in &m.vars {
+                let vp = rewrite_path(&v.path);
+                let init_val = match &v.init_literal {
+                    Some(Literal::Int(i)) => Value::Int(*i),
+                    Some(Literal::Float(f)) => Value::Float(*f),
+                    Some(Literal::String(s)) => Value::String(s.clone()),
+                    Some(Literal::Bool(b)) => Value::Bool(*b),
+                    None => Value::Void,
+                };
+                child_memory.entry(vp.clone()).or_insert(init_val);
+                if v.is_const {
+                    child_const_paths.insert(vp);
+                }
+            }
+            if let Some(last) = m.path.last() {
+                child_name_map.insert(last.clone(), m_ns);
+            }
+        }
+        for f in &sub_ir.funcs {
+            // Top-level funcs inside included script become L1 members of `<name>` (not leaked to caller L3)
+            child_module_funcs.insert((target_full_ns.clone(), f.name.clone()), f.clone());
+            child_module_func_origins
+                .insert((target_full_ns.clone(), f.name.clone()), target_full_ns.clone());
+        }
+
+        let mut child_ext_map = build_static_name_map(
+            &child_memory,
+            &self.engine_id,
+            &target_full_ns,
+            &self.funcs.engine_roots,
+        );
+        for (k, v) in &child_name_map {
+            child_ext_map.insert(k.clone(), v.clone());
+        }
+
+        let mut child = ExecContext {
+            memory: child_memory,
+            name_map: child_ext_map.clone(),
+            external_name_map: child_ext_map,
+            in_func: false,
+            in_nested_block: false,
+            origin_boundary: Some(target_full_ns.clone()),
+            include_base_dir: child_base_dir,
+            local_module_funcs: child_module_funcs,
+            local_module_func_origins: child_module_func_origins,
+            local_loaded_includes: self.local_loaded_includes.clone(),
+            target_alias: None,
+            module_scope: None,
+            funcs: self.funcs,
+            stdio: self.stdio,
+            engine_id: self.engine_id.clone(),
+            engine_prefix: self.engine_prefix.clone(),
+            stdout: String::new(),
+            stderr: String::new(),
+            last_expr_value: None,
+            mutated_paths: BTreeSet::new(),
+            deleted_paths: BTreeSet::new(),
+            const_paths: child_const_paths,
+            pending_consts: BTreeSet::new(),
+            type_constraints: HashMap::new(),
+            frozen_paths: self.frozen_paths.clone(),
+            frozen_changed: false,
+            eof_hit: false,
+        };
+
+        for b in &sub_ir.blocks {
+            for v in &b.init_vars {
+                let vp = rewrite_path(&v.path);
+                child.name_map.insert(v.name.clone(), vp.clone());
+                child.external_name_map.insert(v.name.clone(), vp.clone());
+                child.memory.entry(vp.clone()).or_insert(Value::Void);
+                if v.is_const {
+                    child.pending_consts.insert(vp.clone());
+                }
+                if let Some(ty) = &v.explicit_type {
+                    child.type_constraints.insert(vp, ty.clone());
+                }
+            }
+            for s in &b.body {
+                match child.exec_stmt(s)? {
+                    ControlFlow::Normal => {}
+                    ControlFlow::Return(_) | ControlFlow::Break | ControlFlow::Continue | ControlFlow::Eof => break,
+                }
+            }
+        }
+
+        self.stdout.push_str(&child.stdout);
+        self.stderr.push_str(&child.stderr);
+        if child.frozen_changed {
+            self.frozen_paths = child.frozen_paths;
+            self.frozen_changed = true;
+        }
+        if is_auto_var {
+            // Expose short name within this block/func scope only; cleaned up when frame exits
+            self.name_map.insert(name[0].clone(), target_full_ns.clone());
+            let target_dot = format!("{target_full_ns}.");
+            for (k, v) in child.memory {
+                if k == target_full_ns || k.starts_with(&target_dot) {
+                    self.memory.insert(k, v);
+                }
+            }
+            for (k, f) in child.local_module_funcs {
+                if k.0 == target_full_ns || k.0.starts_with(&target_dot) {
+                    self.local_module_funcs.insert(k, f);
+                }
+            }
+            for (k, orig) in child.local_module_func_origins {
+                if k.0 == target_full_ns || k.0.starts_with(&target_dot) {
+                    self.local_module_func_origins.insert(k, orig);
+                }
+            }
+        } else {
+            self.name_map.insert(name.join("."), target_full_ns.clone());
+            for (k, v) in child.memory {
+                if !k.starts_with("__arg.") && self.memory.get(&k) != Some(&v) {
+                    self.memory.insert(k.clone(), v);
+                    self.deleted_paths.remove(&k);
+                    self.mutated_paths.insert(k);
+                }
+            }
+            for (k, f) in child.local_module_funcs {
+                if !k.0.starts_with("__arg.") {
+                    self.local_module_funcs.insert(k, f);
+                }
+            }
+            for (k, orig) in child.local_module_func_origins {
+                if !k.0.starts_with("__arg.") {
+                    self.local_module_func_origins.insert(k, orig);
+                }
+            }
+            self.local_loaded_includes
+                .insert(target_full_ns, canonical_str);
+            for (k, v) in child.local_loaded_includes {
+                if !k.starts_with("__arg.") {
+                    self.local_loaded_includes.insert(k, v);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<ControlFlow, RuntimeError> {
@@ -1129,6 +1476,12 @@ impl<'f> ExecContext<'f> {
                         self.eval_expr(p)?;
                     }
                 }
+                Ok(ControlFlow::Normal)
+            }
+            Stmt::Include {
+                kind, name, path, ..
+            } => {
+                self.exec_include(*kind, name, path)?;
                 Ok(ControlFlow::Normal)
             }
             Stmt::ForEach {
@@ -1909,6 +2262,10 @@ impl<'f> ExecContext<'f> {
                     .funcs
                     .module_funcs
                     .keys()
+                    .any(|(m, _)| m == &resolved_path)
+                || self
+                    .local_module_funcs
+                    .keys()
                     .any(|(m, _)| m == &resolved_path));
         if resolved_exists
             || (is_file_boundary_target
@@ -1990,19 +2347,20 @@ impl<'f> ExecContext<'f> {
             )));
         }
 
-        // L1: Target-owned members (module-scoped `func`, target-owned Rust native, Wasm, gRPC)
+        // L1: Target-owned members (local dynamic include shadows static registry)
+        let l1_key = (prefix.clone(), selector.to_string());
         if let Some(func) = self
-            .funcs
-            .module_funcs
-            .get(&(prefix.clone(), selector.to_string()))
+            .local_module_funcs
+            .get(&l1_key)
+            .or_else(|| self.funcs.module_funcs.get(&l1_key))
             .cloned()
         {
             let origin = self
-                .funcs
-                .module_func_origins
-                .get(&(prefix.clone(), selector.to_string()))
-                .map(|s| s.as_str());
-            return self.invoke_func(&func, Some((None, prefix)), origin, args);
+                .local_module_func_origins
+                .get(&l1_key)
+                .or_else(|| self.funcs.module_func_origins.get(&l1_key))
+                .cloned();
+            return self.invoke_func(&func, Some((None, prefix)), origin.as_deref(), args);
         }
         if let Some(native_fn) = self.funcs.natives.get(&prefix, selector) {
             return native_fn(args);
@@ -2343,6 +2701,14 @@ impl<'f> ExecContext<'f> {
             name_map: child_name_map,
             external_name_map: child_external_name_map,
             in_func: true,
+            in_nested_block: false,
+            origin_boundary: origin_boundary
+                .map(|s| s.to_string())
+                .or_else(|| self.origin_boundary.clone()),
+            include_base_dir: self.include_base_dir.clone(),
+            local_module_funcs: self.local_module_funcs.clone(),
+            local_module_func_origins: self.local_module_func_origins.clone(),
+            local_loaded_includes: self.local_loaded_includes.clone(),
             target_alias,
             module_scope,
             funcs: self.funcs,
@@ -2395,6 +2761,21 @@ impl<'f> ExecContext<'f> {
                 self.memory.remove(&deleted);
                 self.mutated_paths.remove(&deleted);
                 self.deleted_paths.insert(deleted);
+            }
+        }
+        for (k, f) in child.local_module_funcs {
+            if !k.0.starts_with("__arg.") {
+                self.local_module_funcs.insert(k, f);
+            }
+        }
+        for (k, orig) in child.local_module_func_origins {
+            if !k.0.starts_with("__arg.") {
+                self.local_module_func_origins.insert(k, orig);
+            }
+        }
+        for (k, v) in child.local_loaded_includes {
+            if !k.starts_with("__arg.") {
+                self.local_loaded_includes.insert(k, v);
             }
         }
 
