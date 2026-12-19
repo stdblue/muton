@@ -1,0 +1,12 @@
+// 目的: use ... as（別名）はブロックの中を含めどこでも書けること（ADR-003、2026-12-19 確認）
+// 状態: FAIL（KNOWN_ISSUES #18）
+use muton.str as s;
+tools {
+    use muton.str as s2;
+}
+func f() {
+    use muton.str as s3;
+}
+if (true) {
+    use muton.str as s4;
+}

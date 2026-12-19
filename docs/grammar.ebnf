@@ -3,7 +3,7 @@
  * - muton : The Multi-Threaded Object Notation
  * - 反映済み仕様:
  *   - ADR-002 / 007 / 008: 明示修飾パス、パイプライン >>、:type 明示型変換
- *   - ADR-003 / 004: ブロックスコープ import [as] および use ... as
+ *   - ADR-003 / 004: import [as]（ファイル直下のみ）および use ... as（どこでも可）
  *   - ADR-010: bail 文（コード＋メッセージ指定対応）
  *   - ADR-011: コア null の完全廃止・変数初期化必須化・プリミティブ 5 型純化
  *   - ADR-012: 固定長引数への統一（デフォルト引数・名前付き引数構文なし）
@@ -68,18 +68,25 @@ keyword      := type_keyword | ctrl_keyword | mod_keyword | lit_keyword ;
  * 2. プログラム構造 (Program & Modules)
  * ---------------------------------------------------------------------------- *)
 
-program := item* EOF ;
+program := ( import_stmt | item )* EOF ;   (* ADR-003 改訂 2026-12-19: import はファイル直下だけ *)
 
-item := import_stmt
-      | use_stmt
+item := use_stmt
+      | include_stmt
       | module_decl
       | contract_decl
       | func_decl
       | statement ;
 
-(* ADR-003: プログラム直下・モジュール内・任意ブロック内でスコープ限定利用可能 *)
+(* ADR-003（2026-12-19 改訂）: import はファイル直下だけに書ける（バウンダリー宣言・func・制御文のブロック内は構文エラー）。
+   ファイル直下ならどの位置にも書け、位置はロードのタイミングだけを決める（対象は静的、動的サーチは禁止）。
+   use ... as は別名指定なので、文を書けるところならどこでも書け、記述したバウンダリー内に閉じる *)
 import_stmt := "import" qualified_ident ( "as" identifier )? ';' ;
 use_stmt    := "use" qualified_ident "as" identifier ';' ;
+(* ADR-015 5 章: スクリプトの取り込み。粒度（warding / unwarded）は省略不可、契約・公開修飾子は付けない。
+   名前の次が '{' なら module_decl、文字列リテラルなら include_stmt。ファイルパス指定の import "<path>" は廃止。
+   書ける位置は文を書けるところすべて（プログラム直下、バウンダリー宣言、func 本体、if / loop などのブロック）。
+   条件付き・関数内の取り込みの意味は ADR-015 5.6（短い名前はブロックの自動変数、親を含む明示名は親バウンダリーに結合） *)
+include_stmt := ( "warding" | "unwarded" ) qualified_ident string_literal ';' ;
 
 visibility    := "public" "shared"? | "protected" | "private" ;
 space_keyword := "warding" | "unwarded" ;
@@ -112,8 +119,8 @@ block_modifier := "warding" | "unwarded" ;   (* ADR-018: ブロック修飾子�
 block          := block_modifier* '{' statement* '}' ;
 
 (* ADR-014: define_stmt と condition_stmt は loop_stmt 直下専用のため一般 statement から除外 *)
-statement := import_stmt
-           | use_stmt
+statement := use_stmt
+           | include_stmt
            | var_decl
            | loop_stmt
            | while_stmt

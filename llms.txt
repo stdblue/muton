@@ -165,12 +165,13 @@ unwarded stats { var hits = 0; var misses = 0; }
 ```muton
 import muton.str;                       // 検索パス（リポジトリ直下の std/ など）
 import muton.str as s;                  // 別名
-import "./libs/my_util.mtn" as util;    // ファイルパス（記述元ファイル基準）
 use very.long.path as short;            // 静的別名
 ```
 
 - v0.1.3 のパーサーは `import 名前;` だけを受け付ける（`as`・ファイルパス・`use` は未実装）。
-- import は全体で 1 回だけロードされる静的ロード。`muton_cli run` はリポジトリ直下で実行する（std/ の検索パスが相対）。
+- スクリプトファイルの取り込みは `import "パス"` ではなく `warding 名前 "./libs/my_util.mtn";`（または `unwarded`）。書いた位置で実行される。v0.2.0 で実装予定（ADR-015 5 章、#27）。
+- import はファイル直下にだけ書ける（ブロック内は構文エラー）。`use ... as` はどこでも書ける。
+- import は全体で 1 回だけロードされる静的ロード。対象は静的に決まり、実行前に検証される。書いた位置はロードのタイミングだけを決める（その位置に達したときにロード）。`muton_cli run` はリポジトリ直下で実行する（std/ の検索パスが相対）。
 
 ## 標準ライブラリ早見
 
@@ -201,7 +202,7 @@ use very.long.path as short;            // 静的別名
 | bail のコードが終了コードにならない（常に 1） | 終了コードで状態を返さない |
 | 再帰 500 段前後でプロセスが落ちる。ループ上限 100 万回 | 深い再帰を避ける |
 | 整数オーバーフローが停止せずラップする | 大きな値の範囲を自分で確認する |
-| `import ... as`、`import "パス"`、`use ... as` が構文エラー | `import muton.str;` の形だけ使い、完全修飾名で呼ぶ |
+| `import ... as`、`use ... as` が構文エラー | `import muton.str;` の形だけ使い、完全修飾名で呼ぶ |
 
 ## 関連ファイル
 

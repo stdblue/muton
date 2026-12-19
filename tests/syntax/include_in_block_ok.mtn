@@ -1,0 +1,16 @@
+// 目的: 取り込み構文を func 本体や if などのブロックの中でも書けること（ADR-015 5.4、2026-12-19）
+//       動的なロード（条件によって取り込むかどうかを変える）に使う。意味の細部は 5.6 で検討中
+// 状態: FAIL（KNOWN_ISSUES #27）
+var use_fast = true;
+if (use_fast) {
+    warding impl "./libs/fast_impl.mtn";
+} else {
+    warding impl "./libs/safe_impl.mtn";
+}
+func load_plugin() {
+    unwarded plugin "./libs/plugin.mtn";
+}
+app { var ready = false; }
+func warm_up() {
+    warding app.cache "./libs/cache.mtn";   // 親バウンダリーを含む明示名: app に結合して残る（5.6 の 4）
+}

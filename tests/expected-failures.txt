@@ -7,7 +7,7 @@
 # 障害を直した PR では、同じ PR でこの一覧と KNOWN_ISSUES.md の両方を更新してください。
 #
 # 書式: <テストのパス>  # <障害番号（KNOWN_ISSUES.md）> <メモ>
-# 基準: develop babe603 ＋ ADR-019（#8 を仕様どおりに変更）、114 件中 92 PASS / 22 FAIL
+# 基準: develop 834ba28 ＋ ADR-015 改訂（import "path" 廃止、取り込み構文 #27 を追加）、122 件中 96 PASS / 26 FAIL
 
 # B. トランザクション / エラー処理
 tests/functional/error_handling/err_codes_distinguish_kinds.mtn # 9
@@ -29,8 +29,12 @@ tests/load/long_loop_10m.mtn                                    # 15
 tests/functional/basic/boundary_as_func_arg.mtn                 # 16
 tests/functional/basic/boundary_array_push.mtn                  # 17
 tests/syntax/import_alias_ok.mtn                                # 18
-tests/syntax/import_path_ok.mtn                                 # 18
 tests/syntax/use_alias_ok.mtn                                   # 18
+tests/syntax/use_in_block_ok.mtn                                # 18
+tests/syntax/import_in_boundary_rejected.mtn                    # 18
+tests/syntax/include_warding_ok.mtn                             # 27
+tests/syntax/include_unwarded_ok.mtn                            # 27
+tests/syntax/include_in_block_ok.mtn                            # 27
 tests/syntax/strict_var_ok.mtn                                  # 26
 tests/syntax/strict_block_removed.mtn                           # 26
 tests/syntax/strict_const_rejected.mtn                          # 26

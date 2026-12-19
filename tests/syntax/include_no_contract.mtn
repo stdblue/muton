@@ -1,0 +1,3 @@
+// 目的: 取り込み構文には契約（: Contract）を付けられないこと（ADR-015 5.2）
+// 状態: PASS（取り込み構文自体が未実装のため、現状は別の理由で拒否される）
+warding util : Serializable "./libs/my_util.mtn";
