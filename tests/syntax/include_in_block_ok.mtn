@@ -10,3 +10,7 @@ if (use_fast) {
 func load_plugin() {
     unwarded plugin "./libs/plugin.mtn";
 }
+app { var ready = false; }
+func warm_up() {
+    warding app.cache "./libs/cache.mtn";   // 親バウンダリーを含む明示名: app に結合して残る（5.6 の 4）
+}

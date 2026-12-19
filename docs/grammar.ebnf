@@ -85,7 +85,7 @@ use_stmt    := "use" qualified_ident "as" identifier ';' ;
 (* ADR-015 5 章: スクリプトの取り込み。粒度（warding / unwarded）は省略不可、契約・公開修飾子は付けない。
    名前の次が '{' なら module_decl、文字列リテラルなら include_stmt。ファイルパス指定の import "<path>" は廃止。
    書ける位置は文を書けるところすべて（プログラム直下、バウンダリー宣言、func 本体、if / loop などのブロック）。
-   条件付き・関数内の取り込みの意味は ADR-015 5.6（func 内の寿命と繰り返し実行は検討課題） *)
+   条件付き・関数内の取り込みの意味は ADR-015 5.6（短い名前はブロックの自動変数、親を含む明示名は親バウンダリーに結合） *)
 include_stmt := ( "warding" | "unwarded" ) qualified_ident string_literal ';' ;
 
 visibility    := "public" "shared"? | "protected" | "private" ;
