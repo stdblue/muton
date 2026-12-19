@@ -39,6 +39,8 @@ pub struct IrVarDecl {
     pub explicit_type: Option<String>,
     pub inferred_type: InferredType,
     pub init_literal: Option<Literal>,
+    /// Full initializer expression for boundary-level vars (supports array literals, #17).
+    pub init_expr: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -540,6 +542,7 @@ impl IrBuilder {
                             explicit_type: b.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(b),
                             init_literal,
+                            init_expr: b.init.clone(),
                         });
                     }
                 }
@@ -612,6 +615,7 @@ impl IrBuilder {
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: ty,
                             init_literal: None,
+                            init_expr: None,
                         });
                         if let Some(init_expr) = &binding.init {
                             self.collect_expr_io(init_expr, &local_names, &mut reads, &mut writes);
@@ -1081,6 +1085,7 @@ impl IrBuilder {
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
+                            init_expr: None,
                         });
                         if let Some(init_expr) = &binding.init {
                             self.collect_expr_io(init_expr, &local_names, &mut reads, &mut writes);
@@ -1117,6 +1122,7 @@ impl IrBuilder {
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
+                            init_expr: None,
                         });
                         if let Some(init_expr) = &binding.init {
                             self.collect_expr_io(init_expr, &local_names, &mut reads, &mut writes);
@@ -1199,6 +1205,7 @@ impl IrBuilder {
                             explicit_type: binding.type_hint.as_ref().map(|t| t.join(".")),
                             inferred_type: infer_binding_type(binding),
                             init_literal: None,
+                            init_expr: None,
                         });
                         if let Some(init_expr) = &binding.init {
                             self.collect_expr_io(init_expr, local_names, reads, writes);

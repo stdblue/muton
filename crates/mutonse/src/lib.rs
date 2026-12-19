@@ -5872,4 +5872,34 @@ stdout << c << "|" << d << "|" << e << endl;
             "127.0.0.1:9000|9000|1234|9000|contract.violation|contract.violation"
         );
     }
+
+    #[test]
+    fn issue_17_boundary_array_init_and_push() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                o {
+                    var xs = [];
+                    var ys : array = [1, -2, "a"];
+                    var nested = [[10], [20]];
+                }
+                o.xs:push(1);
+                o.xs:push(2);
+                o.ys:push(true);
+                stdout << o.xs:len << "|" << o.xs[1] << "|" << o.ys:len << "|" << o.ys[1] << "|" << o.nested:len;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "2|2|4|-2|2");
+
+        // Explicit `:array` check rejects non-array initializers inside a boundary
+        let err = engine
+            .run_source("bad { var xs : array = 123; }")
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("type.mismatch"),
+            "expected type.mismatch, got {err:?}"
+        );
+    }
 }

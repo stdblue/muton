@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
-use muton_lang::ast::{Literal, Visibility};
+use muton_lang::ast::{Expr, ExprKind, Literal, UnaryOp, Visibility};
 use muton_lang::ir::{IrBlock, IrProgram, LockMode, LockTarget};
 
 use crate::executor::{FuncRegistry, RuntimeError};
@@ -184,21 +184,31 @@ pub fn run_program_with_origin(
                         vis_to_mark.push((v.path.clone(), effective));
                     }
                     if g.read(&v.path).is_none() {
-                        let init_val = match &v.init_literal {
-                            Some(Literal::Int(n)) => Value::Int(*n),
-                            Some(Literal::Float(f)) => Value::Float(*f),
-                            Some(Literal::String(s)) => Value::String(s.clone()),
-                            Some(Literal::Bool(b)) => Value::Bool(*b),
-                            None => Value::Int(0),
-                        };
+                        let resolved = v
+                            .init_expr
+                            .as_ref()
+                            .and_then(eval_const_init_expr)
+                            .or_else(|| {
+                                v.init_literal.as_ref().map(|lit| match lit {
+                                    Literal::Int(n) => Value::Int(*n),
+                                    Literal::Float(f) => Value::Float(*f),
+                                    Literal::String(s) => Value::String(s.clone()),
+                                    Literal::Bool(b) => Value::Bool(*b),
+                                })
+                            });
+                        let has_static_init = resolved.is_some();
+                        let init_val = resolved.unwrap_or(Value::Int(0));
                         if let Some(expected) = &v.explicit_type {
-                            if v.init_literal.is_some()
+                            if has_static_init
                                 && !crate::executor::value_matches_type(&init_val, expected)
                             {
-                                return Err(RuntimeError::new(format!(
-                                    "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                                    v.path, expected, init_val, expected
-                                )));
+                                return Err(RuntimeError::with_code(
+                                    "type.mismatch",
+                                    format!(
+                                        "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                        v.path, expected, init_val, expected
+                                    ),
+                                ));
                             }
                         }
                         init_changes.insert(v.path.clone(), init_val);
@@ -551,6 +561,35 @@ pub fn run_program_with_origin(
         attached_deletes: all_deleted,
         attached_freezes: all_freezes,
     })
+}
+
+fn eval_const_init_expr(expr: &Expr) -> Option<Value> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(n)) => Some(Value::Int(*n)),
+        ExprKind::Literal(Literal::Float(f)) => Some(Value::Float(*f)),
+        ExprKind::Literal(Literal::String(s)) => Some(Value::String(s.clone())),
+        ExprKind::Literal(Literal::Bool(b)) => Some(Value::Bool(*b)),
+        ExprKind::Unary {
+            op: UnaryOp::Plus,
+            expr: inner,
+        } => eval_const_init_expr(inner),
+        ExprKind::Unary {
+            op: UnaryOp::Minus,
+            expr: inner,
+        } => match eval_const_init_expr(inner)? {
+            Value::Int(n) => n.checked_neg().map(Value::Int),
+            Value::Float(f) => Some(Value::Float(-f)),
+            _ => None,
+        },
+        ExprKind::Array(elems) => {
+            let mut vals = Vec::with_capacity(elems.len());
+            for e in elems {
+                vals.push(eval_const_init_expr(e)?);
+            }
+            Some(Value::Array(vals))
+        }
+        _ => None,
+    }
 }
 
 fn parent_boundary_of(path: &str) -> &str {
