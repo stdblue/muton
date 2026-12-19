@@ -14,9 +14,6 @@ tests/functional/error_handling/runtime_error_line_number.mtn   # 11
 tests/concept/failfast_undefined_function_message.mtn           # 11 22
 
 # C. 実行環境・安定性
-tests/functional/basic/recursion_depth_1000.mtn                 # 12
-tests/redundancy/recursion_overflow_catchable.mtn               # 12
-tests/load/deep_recursion_10000.mtn                             # 12
 tests/functional/basic/int_overflow_fail_fast.mtn               # 14
 tests/functional/basic/loop_no_fixed_limit.mtn                  # 15
 tests/functional/basic/nested_loop_no_fixed_limit.mtn           # 15

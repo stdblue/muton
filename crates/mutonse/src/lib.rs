@@ -5643,4 +5643,56 @@ stdout << c << "|" << d << "|" << e << endl;
             .join("|")
         );
     }
+
+    #[test]
+    fn issue_12_explicit_heap_stack_deep_recursion_and_overflow() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                func d(n) {
+                    if (n == 0) {
+                        return 0;
+                    }
+                    return d(n - 1) + 1;
+                }
+
+                // 1. Deep non-tail recursion completes without OS stack overflow
+                stdout << d(1000) << "|" << d(10000) << "|";
+
+                // 2. Excessively deep recursion raises catchable `runtime.stack_overflow` (non-retryable)
+                try {
+                    var _x = d(100000000);
+                } recover (err) {
+                    stdout << err.code << "|" << err.retryable << "|";
+                }
+
+                retry(3) {
+                    var _y = d(100000000);
+                } recover (err) {
+                    stdout << err.attempts << "|";
+                }
+
+                // 3. Pipeline `>> recover` also catches stack overflow cleanly
+                var fb = d(100000000) >> recover (err) { return -1; };
+                stdout << fb << "|";
+
+                // 4. Local variables remain isolated across deep frames
+                var outer = 7;
+                func iso(n) {
+                    var local = n;
+                    if (n == 0) {
+                        return outer;
+                    }
+                    return iso(n - 1) + local - local;
+                }
+                stdout << iso(500);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "1000|10000|runtime.stack_overflow|false|1|-1|7"
+        );
+    }
 }

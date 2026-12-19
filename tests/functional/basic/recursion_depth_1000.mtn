@@ -1,4 +1,4 @@
 // 目的: 再帰 1,000 段が完了すること
-// 状態: FAIL (v0.1.3: 500 段で stack overflow abort)
+// 状態: PASS (明示的ヒープコールスタック化、#12)
 func d(n) { if (n == 0) { return 0; } return d(n - 1) + 1; }
 stdout << d(1000) << endl;
