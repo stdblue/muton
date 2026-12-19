@@ -397,6 +397,11 @@ impl Engine {
         self.stdio.set_stdin_str(input);
     }
 
+    /// Enable immediate flushing of `stdout` / `stderr` directly to process streams (#13).
+    pub fn enable_live_stdio(&self) {
+        self.stdio.enable_live_stream();
+    }
+
     /// Add a directory to the `.mtn` module import search path.
     pub fn add_search_path(&self, path: impl Into<PathBuf>) {
         self.search_paths
@@ -3393,7 +3398,7 @@ mod tests {
 
                 try {
                     Account.balance = 9999;
-                    stdout << "SHOULD_BE_ROLLED_BACK";
+                    stdout << "BEFORE_ERR|";
                     var boom = 10 / 0;
                 } recover (err) {
                     Account.status = "recovered";
@@ -3402,7 +3407,8 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(out1.stdout, "100|recovered|1");
+        // ADR-019: engine state rolls back, stdout is NOT rolled back
+        assert_eq!(out1.stdout, "BEFORE_ERR|100|recovered|1");
         assert_eq!(
             engine.read("mutonse.local.repl.Account.balance"),
             Some(Value::Int(100))
@@ -3493,7 +3499,7 @@ mod tests {
                 State { var n = 10; }
                 retry(5) {
                     State.n = 999;
-                    stdout << "ROLLED_BACK";
+                    stdout << "BEFORE_BAIL|";
                     bail 7, "give up";
                 } recover (err) {
                     stdout << State.n << "|" << err.attempts << "|" << err.code << "|" << err.user_code << "|" << err.message;
@@ -3501,7 +3507,8 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(out2.stdout, "10|1|user.bailed|7|give up");
+        // ADR-019: engine state rolls back, stdout is NOT rolled back
+        assert_eq!(out2.stdout, "BEFORE_BAIL|10|1|user.bailed|7|give up");
         assert_eq!(
             engine.read("mutonse.local.repl.State.n"),
             Some(Value::Int(10))

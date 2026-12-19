@@ -1593,8 +1593,7 @@ impl<'f> ExecContext<'f> {
                             self.deleted_paths = snap_del;
                             self.frozen_paths = snap_frozen;
                             self.frozen_changed = snap_fchg;
-                            self.stdout = snap_out;
-                            self.stderr = snap_err;
+                            let _ = (snap_out, snap_err); // ADR-019: stdout/stderr are NOT rolled back
                             let should_retry = err.retryable;
                             last_err = Some(err);
                             // ADR-010: Non-retryable errors (including `bail`) stop immediately after 1 attempt
@@ -1765,7 +1764,9 @@ impl<'f> ExecContext<'f> {
                         self.eval_expr(left)?;
                         let val = self.eval_expr(right)?;
                         if !self.eof_hit {
-                            self.stdout.push_str(&val.to_string());
+                            let s = val.to_string();
+                            self.stdio.emit_stdout(&s);
+                            self.stdout.push_str(&s);
                         }
                         return Ok(Value::String("<stdout>".to_string()));
                     }
@@ -1773,7 +1774,9 @@ impl<'f> ExecContext<'f> {
                         self.eval_expr(left)?;
                         let val = self.eval_expr(right)?;
                         if !self.eof_hit {
-                            self.stderr.push_str(&val.to_string());
+                            let s = val.to_string();
+                            self.stdio.emit_stderr(&s);
+                            self.stderr.push_str(&s);
                         }
                         return Ok(Value::String("<stderr>".to_string()));
                     }
@@ -1807,14 +1810,18 @@ impl<'f> ExecContext<'f> {
                         ExprKind::Ident(name) if name == "stdout" => {
                             let val = self.eval_expr(left)?;
                             if !self.eof_hit {
-                                self.stdout.push_str(&val.to_string());
+                                let s = val.to_string();
+                                self.stdio.emit_stdout(&s);
+                                self.stdout.push_str(&s);
                             }
                             return Ok(val);
                         }
                         ExprKind::Ident(name) if name == "stderr" => {
                             let val = self.eval_expr(left)?;
                             if !self.eof_hit {
-                                self.stderr.push_str(&val.to_string());
+                                let s = val.to_string();
+                                self.stdio.emit_stderr(&s);
+                                self.stderr.push_str(&s);
                             }
                             return Ok(val);
                         }
@@ -2050,8 +2057,7 @@ impl<'f> ExecContext<'f> {
                         self.memory = snap_mem;
                         self.mutated_paths = snap_mut;
                         self.deleted_paths = snap_del;
-                        self.stdout = snap_out;
-                        self.stderr = snap_err;
+                        let _ = (snap_out, snap_err); // ADR-019: stdout/stderr are NOT rolled back
 
                         let prev_last = self.last_expr_value.take();
                         let cf = self.run_recover_body(

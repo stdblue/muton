@@ -720,6 +720,8 @@ fn main() {
             for dir in &cfg.search_paths {
                 engine.add_search_path(dir);
             }
+            // ADR-019 / #13: emit stdout/stderr immediately without waiting for block completion
+            engine.enable_live_stdio();
             if let Some(ref sf) = cfg.resolve_state_file(&engine.id) {
                 if let Err(err) = engine.enable_state_file(sf) {
                     eprintln!(
@@ -741,8 +743,9 @@ fn main() {
             };
             match run_result {
                 Ok(out) => {
-                    print!("{}", out.stdout);
-                    eprint!("{}", out.stderr);
+                    for w in &out.warnings {
+                        eprintln!("{w}");
+                    }
                 }
                 Err(err) => {
                     eprintln!("{err}");
