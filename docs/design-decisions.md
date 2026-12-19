@@ -448,8 +448,8 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 ## ADR-012: 関数のデフォルト引数の不採用とオプションオブジェクト（`contract` ＋ `Clonable` / `Dictionary`）への統一
 
-- **ステータス**: 確定（固定長引数原則および `muton.time` 固定長統一を適用／`Clonable`・バウンダリー引数渡しは `v0.2.0` で実装予定）
-- **対象マイルストーン**: `v0.2.0`（言語コア構文・`Clonable` 導入・標準ライブラリ整備）
+- **ステータス**: 確定（固定長引数原則および `muton.time` 固定長統一を適用／バウンダリー引数渡しは `v0.2.0` で適用／`Clonable` は `v0.2.1` で実装予定。2026-12-19 にキャプチャの規約と合わせて `v0.2.1` へ移した）
+- **対象マイルストーン**: `v0.2.0`（言語コア構文・標準ライブラリ整備）、`v0.2.1`（`Clonable` 導入）
 - **関連 Issue**: [#17](https://github.com/stdblue/muton/issues/17)
 - **関連ドキュメント**: [muton-script.md](muton-script.md), [grammar.ebnf](grammar.ebnf), [stdlib.md](stdlib.md), ADR-005, ADR-008, ADR-011
 
