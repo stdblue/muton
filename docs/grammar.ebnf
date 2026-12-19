@@ -72,6 +72,7 @@ program := item* EOF ;
 
 item := import_stmt
       | use_stmt
+      | include_stmt
       | module_decl
       | contract_decl
       | func_decl
@@ -80,6 +81,10 @@ item := import_stmt
 (* ADR-003: プログラム直下・モジュール内・任意ブロック内でスコープ限定利用可能 *)
 import_stmt := "import" qualified_ident ( "as" identifier )? ';' ;
 use_stmt    := "use" qualified_ident "as" identifier ';' ;
+(* ADR-015 5 章: スクリプトの取り込み。粒度（warding / unwarded）は省略不可、契約・公開修飾子は付けない。
+   名前の次が '{' なら module_decl、文字列リテラルなら include_stmt。ファイルパス指定の import "<path>" は廃止。
+   書ける位置はプログラム直下とバウンダリー宣言の中（item）。関数・制御文のブロック内での取り込みは定めていない *)
+include_stmt := ( "warding" | "unwarded" ) qualified_ident string_literal ';' ;
 
 visibility    := "public" "shared"? | "protected" | "private" ;
 space_keyword := "warding" | "unwarded" ;

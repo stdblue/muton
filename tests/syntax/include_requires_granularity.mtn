@@ -1,0 +1,3 @@
+// 目的: 取り込みでは warding / unwarded を省略できず、名前と文字列だけは構文エラーになること（ADR-015 5.2）
+// 状態: PASS
+util "./libs/my_util.mtn";
