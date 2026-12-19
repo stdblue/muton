@@ -38,6 +38,30 @@ tests/run.sh -n 1 performance load           # 時間がかかるため 1 回
 
 N 回のうち 1 回でも期待と違えば FAIL です。たとえば `concept/seq_equiv_war` は 1 回だけだと偶然 PASS することがあります。
 
+## CI（GitHub Actions）
+
+`.github/workflows/ci.yml` が push（master）と PR のたびに次を実行します。
+
+| ジョブ | 内容 | 失敗時 |
+| :--- | :--- | :--- |
+| `cargo test` | `cargo test --workspace --locked`（Windows プラグインも Linux でビルド・テスト可能） | CI 失敗 |
+| ゴールデンテスト | `concept functional syntax redundancy` を各 3 回、`concept functional/concurrency` を各 20 回 | CI 失敗 |
+| 性能・負荷試験 | `performance load` を各 1 回 | 参考扱い（CI は通す） |
+
+ゴールデンテストは既知の FAIL を含むため、`tests/ci-check.sh` が結果を [expected-failures.txt](expected-failures.txt) と照合して判定します。
+
+- 一覧に無いテストが FAIL した → **新しい FAIL**（悪化）
+- 一覧にあるテストが PASS した → **既知 FAIL の解消**。一覧から行を消し、KNOWN_ISSUES.md を更新する
+- 一覧にあるファイルが存在しない → 一覧が古い
+
+いずれも CI 失敗になり、ジョブの Summary に内訳が出ます。手元でも同じ判定ができます。
+
+```sh
+tests/ci-check.sh -n 3 concept functional syntax redundancy
+```
+
+性能・負荷試験は CI ランナーの実行時間のぶれが大きく、`.limit`（性能は手元実測の約 3 倍、負荷は達成目標）で誤判定しうるため、結果は Summary で確認する参考扱いです。
+
 ## ファイル規約
 
 - `<名前>.mtn` — テスト本体（冒頭に目的と状態のコメント）
