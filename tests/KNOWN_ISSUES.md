@@ -47,7 +47,7 @@
 | 12 | 深い再帰で stack overflow、プロセスが abort | `tests/functional/basic/recursion_depth_1000.mtn`<br>`tests/redundancy/recursion_overflow_catchable.mtn`<br>`tests/load/deep_recursion_10000.mtn` | 完走 / recover で捕捉 | `1000` / `recovered` / `10000`（明示的ヒープコールスタック + `MAX_CALL_DEPTH = 16384`） | 解消（`executor.rs` 案 C） |
 | 13 | stdout がブロック終了まで出ず、bail 前の出力が消える | `tests/redundancy/stdout_before_bail.mtn`<br>`examples/llm/pending/stdout_before_bail.mtn` | `a` が出る | 毎回 `a` を即時出力 | 解消（a9a5f24） |
 | 14 | 整数オーバーフローが黙ってラップ | `tests/functional/basic/int_overflow_fail_fast.mtn` | `overflow` | 毎回 `-9223372036854775808` | する |
-| 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 毎回 `exceeded maximum iteration limit (1000000)`<br>同上<br>毎回 `nested for loop exceeded iteration limit` | する（#3 解消で 3 本目も #15 を直接検出するようになった） |
+| 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 固定上限撤廃・定期 `yield_now`（1,024 回ごと）で完走 | 解消（`executor.rs`。暴走検出・中断は v0.6.0） |
 
 ## D. 言語機能の未実装
 

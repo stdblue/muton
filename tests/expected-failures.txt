@@ -15,9 +15,6 @@ tests/concept/failfast_undefined_function_message.mtn           # 11 22
 
 # C. 実行環境・安定性
 tests/functional/basic/int_overflow_fail_fast.mtn               # 14
-tests/functional/basic/loop_no_fixed_limit.mtn                  # 15
-tests/functional/basic/nested_loop_no_fixed_limit.mtn           # 15
-tests/load/long_loop_10m.mtn                                    # 15
 
 # D. 言語機能の未実装
 tests/functional/basic/boundary_as_func_arg.mtn                 # 16

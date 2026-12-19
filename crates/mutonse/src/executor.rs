@@ -341,6 +341,20 @@ fn build_static_name_map(
 }
 
 /// Directly invoke a message (`target_path:selector(args...)`) on this engine (used by gRPC `CallMessage`).
+/// Cooperative yield interval at loop headers (ADR-014, Issue #15).
+/// Yields periodically instead of every iteration so long loops stay fast while
+/// preventing a single tight loop from permanently monopolizing a thread.
+/// Must be a power of two.
+const LOOP_YIELD_INTERVAL: usize = 1_024;
+
+#[inline]
+fn cooperative_loop_yield(iters: &mut usize) {
+    *iters = iters.wrapping_add(1);
+    if (*iters & (LOOP_YIELD_INTERVAL - 1)) == 0 {
+        std::thread::yield_now();
+    }
+}
+
 /// Maximum nested `func` call depth on the explicit heap call stack (Issue #12).
 /// Prevents unbounded memory growth on infinite recursion while allowing deep recursion
 /// (including `d(1000)` and `d(10000)`) without overflowing the OS thread stack.
@@ -730,24 +744,13 @@ pub fn execute_block(
         }
 
         let loop_body = &block.body;
-        const MAX_ITERS: usize = 1_000_000;
-        let mut iters = 0;
+        let mut iters: usize = 0;
 
         loop {
             // ADR-014: Single cooperative safepoint at the loop header (immediately after `define`,
             // before each iteration body). Initial entry, back-edges, and all `continue` paths
-            // pass through this point.
-            std::thread::yield_now();
-            iters += 1;
-            if iters > MAX_ITERS {
-                return Err(RuntimeError::with_code(
-                    "runtime.loop_limit",
-                    format!(
-                        "loop '{}' exceeded maximum iteration limit ({MAX_ITERS})",
-                        block.label
-                    ),
-                ));
-            }
+            // pass through this point. No fixed iteration limit (Issue #15).
+            cooperative_loop_yield(&mut iters);
 
             let mut should_break = false;
             for stmt in loop_body {
@@ -3013,11 +3016,10 @@ impl<'f> ExecContext<'f> {
                     kind,
                     phase,
                 } => {
-                    const MAX_NESTED: usize = 100_000;
                     match phase {
                         LoopPhase::Cond => match &kind {
                             LoopKind::While { cond } => {
-                                std::thread::yield_now();
+                                cooperative_loop_yield(&mut iters);
                                 let c = cond.clone();
                                 frames.push(Frame::LoopStep {
                                     body,
@@ -3028,7 +3030,7 @@ impl<'f> ExecContext<'f> {
                                 frames.push(Frame::EvalExpr(c));
                             }
                             LoopKind::For { cond, .. } => {
-                                std::thread::yield_now();
+                                cooperative_loop_yield(&mut iters);
                                 if let Some(c) = cond.clone() {
                                     frames.push(Frame::LoopStep {
                                         body,
@@ -3073,24 +3075,8 @@ impl<'f> ExecContext<'f> {
                             }
                         }
                         LoopPhase::Body => {
-                            if matches!(kind, LoopKind::DoWhile { .. }) {
-                                std::thread::yield_now();
-                            }
-                            iters += 1;
-                            if iters > MAX_NESTED {
-                                let msg = match &kind {
-                                    LoopKind::Loop => "nested loop exceeded iteration limit",
-                                    LoopKind::While { .. } => {
-                                        "nested while loop exceeded iteration limit"
-                                    }
-                                    LoopKind::DoWhile { .. } => {
-                                        "nested do-while loop exceeded iteration limit"
-                                    }
-                                    LoopKind::For { .. } => {
-                                        "nested for loop exceeded iteration limit"
-                                    }
-                                };
-                                return Err(RuntimeError::with_code("runtime.loop_limit", msg));
+                            if matches!(kind, LoopKind::Loop | LoopKind::DoWhile { .. }) {
+                                cooperative_loop_yield(&mut iters);
                             }
                             let skip_define = matches!(kind, LoopKind::Loop);
                             let next_phase = match &kind {

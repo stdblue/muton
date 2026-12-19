@@ -5695,4 +5695,31 @@ stdout << c << "|" << d << "|" << e << endl;
             "1000|10000|runtime.stack_overflow|false|1|-1|7"
         );
     }
+
+    #[test]
+    fn issue_15_loops_have_no_fixed_iteration_limit() {
+        let engine = Engine::new("local");
+        let out = engine
+            .run_source(
+                r#"
+                var s1 = 0;
+                for (var i = 0; i < 1200000; i += 1) { s1 += 1; }
+
+                var s2 = 0;
+                { for (var j = 0; j < 200000; j += 1) { s2 += 1; } }
+
+                var s3 = 0;
+                {
+                    loop {
+                        condition s3 < 150000;
+                        s3 += 1;
+                    }
+                }
+
+                stdout << s1 << "|" << s2 << "|" << s3;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "1200000|200000|150000");
+    }
 }
