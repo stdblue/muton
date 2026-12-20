@@ -5,6 +5,35 @@
 
 ## 未リリース
 
+### 言語表現力（v0.2.1）— 明示キャプチャ付きラムダ式と `Clonable`
+外側の変数を、参照を作らずに関数へ持ち込めるようにしました（[ADR-020](docs/design-decisions.md)、[#41](https://github.com/stdblue/muton/issues/41)、[#17](https://github.com/stdblue/muton/issues/17)、roadmap Milestone 1.1）。
+
+#### 破壊的変更（Breaking Changes）
+- **バウンダリーの直接代入を禁止**（ADR-012・ADR-020 2.4）: `var copy = opt;` や `copy = opt;` は `contract.violation` になります。複製するときは `var copy = opt:clone;` と書いてください。配列とプリミティブの代入は、これまでどおり値のコピーです。
+- **`func` を式の位置に書けるのは、呼び出しの引数位置だけです**: `var f = func (x) { … };`、`[func (x) { … }]`、`return func (x) { … };` は構文エラーになります。
+
+#### 新機能
+- **ラムダ式 `func [cap, opt.port](params) [: T] { … }`**（6da4104）: 関数呼び出し・メッセージ呼び出しの引数位置だけに書けます。
+  - `[...]` に書いた変数・メンバーパスは、ラムダ生成時の値スナップショットとして取り込まれます。ラムダ内で書き換えても元の変数は変わりません。
+  - キャプチャしていない外側変数を読む・書く・メッセージの対象にすると、`name.undefined` になります。
+  - `return` はラムダ自身から抜けます。
+  - キャプチャしたパスは生成元ブロックの `[in]` に入ります。そのため、依存辺・`warding` / `unwarded`・`strict var` の規則がそのまま適用されます。
+- **名前付き `func` の引数渡しと中継**: `apply(double, 10)` のように渡せます。受け取った仮引数は `f(x)` で呼べ、別の `func` へそのまま渡すこともできます。
+- **`:clone` と `muton.clonable`（`Clonable` 契約、`clone_of`）**: `const` / `frozen` なバウンダリーを複製した結果は可変です。`stdin` / `stdout` / `stderr` / `muton.stdio` / `muton.env` / `muton.fs` と `void` は `contract.violation` になります。
+
+#### 不具合修正
+- **ラムダ内で、キャプチャしていない外側変数への書き込みが黙って消えていた**（PR #46）: `out.n = x`、`top = 9`、`out["n"] = x` がエラーにならず、元の値も変わっていませんでした。また `out.xs:len` は 0 を返していました。いずれも `name.undefined` で止まるようにしました。
+
+#### 試験
+- 完了条件を確かめるゴールデンテストを 12 件追加しました（PR #46）。
+  - `tests/concept/capture_*`: スナップショットの分離、RAW / WAR の順序、独立したキャプチャの並列実行、未キャプチャ変数の Fail-Fast。
+  - `functional/basic/lambda_forms`・`clone_message`、`functional/concurrency/capture_strict_and_unwarded`。
+  - `syntax/lambda_*`: 引数位置の制限。
+
+#### 未決（ADR-020 4 章）
+- 仮引数で受けた callable を `[f]` でキャプチャすること（現在は `name.undefined`）。
+- メッセージセレクタ（例 `:len`）を関数の代わりに渡す方式の採否。
+
 ### 性能（v0.2.3 予定）
 - **配列の添字読みと文字列の連結を、長さに比例しない時間にした**（うぇね決定 2026-12-20）。文字列と配列の中身を `Arc` で共有し、書き込むときだけ複製する（値レベルの書き込み時複製）。文字列の `+=` と、`e` が変数を書き換えない `x = x + e` はその場の追記として実行する。値渡し・ブロックのスナップショット・`try` のロールバックの意味は変えていない（[mutonse.md 2 章](docs/mutonse.md#2-オブジェクトグラフundoredocommit)）。
   - 同じ機械での比較（変更前の develop `4ae58c0` → 変更後）: `array_index_20k` 2.97 秒 → 0.091 秒（対 Perl 297 倍 → 10.8 倍、目標内）、`string_concat_200k` 1.67 秒 → 0.37 秒（対 Perl 113 倍 → 21.8 倍）。`fib30`・`loop_9m` は変わらない。
