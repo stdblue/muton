@@ -94,7 +94,7 @@ stdout << count;
 
 - **`var` 宣言**: 現在のブロック（メモリバウンダリー）上に新しい変数を作成する。
   - ブロック内で `var` 宣言した変数は `...<anonymous_object_id>.<var>` としてそのブロック固有の変数となる。
-  - **非 `null` 保証と初期化必須（[ADR-011](design-decisions.md)）**: 言語コアには `null` リテラル・`null` 型・Nullable 注釈（`T?`）・`?.` 演算子が存在しない。プリミティブ型は `integer`, `float`, `string`, `bool`, `array` の 5 種類に純化され、`var` / `const` / `define` の変数宣言では常に `= <初期値>` の指定が必須となる。また、値を返さない `func` の戻り値を変数代入や式評価に使用すると Fail-Fast となる。
+  - **非 `null` 保証と初期化必須（[ADR-011](design-decisions.md)）**: 言語コアには `null` リテラル・`null` 型・Nullable 注釈（`T?`）・`?.` 演算子が存在しない。プリミティブ型は `integer`, `float`, `string`, `bool`, `array` の 5 種類に純化され、`var` / `const` / `define` の変数宣言では常に `= <初期値>` の指定が必須となる。代入は変数を宣言しないため、宣言されていない名前への `var` なし代入（`y = 3;`）は `name.undefined` で停止する（`v0.2.1`、ADR-020 4-3）。また、値を返さない `func` の戻り値を変数代入や式評価に使用すると Fail-Fast となる。
   - 変数宣言（`var` / `const` / `define`）の初期化演算子は **`=` のみ** とし、ストリーム演算子（`<<` / `>>`）は宣言構文には適用されない（例: `var buff = stdin;` は可、`var buff << stdin;` は構文エラー）。
 - **外部参照の自動収集**: ブロック内で `var` 宣言されていない識別子・`import` 解決済みシンボル・完全修飾パスは、外側スコープや外部名前空間の既存オブジェクトを参照するものとみなし、コンパイラが自動的に `[in]`（書き込みがあれば `[out]` も）として収集する。
 
@@ -308,7 +308,7 @@ var port = muton.env:get("PORT")
   1. **バウンダリー内定義（固有メソッド）**: `SampleA { var num = 0; func Count { return num; } }` — `SampleA` 内の `private` 変数にもアクセス可能。本体の自由変数は定義位置から 3 章「名前の配置と解決順」の順（自身のメンバー → ファイルバウンダリー → ローカルバウンダリー）で解決する。
   2. **独立定義（汎用・ライブラリ拡張の主軸）**: `func Count<T> { return T.count; }` — 元のオブジェクトを拡張せずに適用でき、`protected` なリモートオブジェクト（`mutonse.<id>.SampleB:Count`）にもそのまま使える。
 - **戻り値 `return expr;`**: `func` やパイプライン `recover` ブロックから単一値を返す記法はすべて `return expr;` に統一されています（`stdout << SampleA:Count;` のようにストリーム連携可能）。関数およびパイプライン `recover` ブロックの外で `return` を記述すると構文エラー（Fail-Fast）になります。
-- **固定長引数への統一（[ADR-012](design-decisions.md)）**: `func` の仮引数はすべて固定長であり、デフォルト引数・可変長引数・名前付き引数構文は持ちません（引数個数の不一致は即 Fail-Fast）。多数のオプションを扱う場合は、オプション用メモリバウンダリー（`contract` による必須検証 ＋ `v0.2.0` `Clonable` `:clone` ＋ `muton.collection` の `get_or`）または `snake_case` の別メッセージ名で表現します。
+- **固定長引数への統一（[ADR-012](design-decisions.md)）**: `func` の仮引数はすべて固定長であり、デフォルト引数・可変長引数・名前付き引数構文は持ちません（引数個数の不一致は即 Fail-Fast）。多数のオプションを扱う場合は、オプション用メモリバウンダリー（`contract` による必須検証 ＋ `v0.2.1` `Clonable` `:clone` ＋ `muton.collection` の `get_or`）または `snake_case` の別メッセージ名で表現します。
 - **推奨コーディングスタイル（must ではなく推奨。詳細は [coding-style.md](coding-style.md)）**:
   - **オブジェクト空間・変数・メッセージ / `func` 名**: 小文字スネークケース（`snake_case`、例: `user`, `shared_room`, `to_json`, `is_frozen`）。
   - **`contract` 名**: パスカルケース（`PascalCase`、例: `Serializable`, `Dictionary`, `Freezable`）。
@@ -329,7 +329,9 @@ var port = muton.env:get("PORT")
 - **軽量ラムダ式と明示スナップショットキャプチャ（[ADR-020](design-decisions.md)）**:
   - 構文: `func [cap1, opt.port](params) [: ret] { ... }`（キャプチャなしは `func (x) { ... }` または `func [](x) { ... }`）。`func` を省略したアロー構文（`[]() => {}` / `(x) => expr`）は、返り値の暗黙性・曖昧さを避けて ADR-007 の明示 `return` と構文の一貫性を保つため不採用（[ADR-021](design-decisions.md)）。
   - 配置制約: **関数呼び出し・メッセージ呼び出しの引数位置にのみ**記述可能（変数代入・配列・戻り値・`ObjectGraph`・`public`・`:serialize`・gRPC/Wasm には保持しない）。名前付き `func` 識別子も同様に引数渡し・中継渡しできる。
-  - 分離規則: `[cap]` で明示した値・バウンダリーのみ生成時にスナップショット複製して取り込む（未キャプチャの外側変数は `name.undefined` で Fail-Fast）。ローカル再代入は外側へ伝搬せず、`return` はラムダ自身からのみ抜ける。
+  - 分離規則: `[cap]` で明示した値・バウンダリーのみ生成時にスナップショット複製して取り込む。未キャプチャの外側変数は、読み取り・代入・メッセージの対象のいずれでも `name.undefined` で Fail-Fast する（書き込みが黙って消えることはない）。ローカル再代入は外側へ伝搬せず、`return` はラムダ自身からのみ抜ける。ラムダから呼んだ名前付き `func` は通常どおり外側変数を読み書きできる。
+  - 複製: バウンダリーを別の変数へ入れるときは `var copy = opt:clone;` と明示する（直接代入 `var copy = opt;` は `contract.violation`）。
+  - 仮引数で受けた callable は `func [f](x) { return f(x); }` のようにキャプチャできる（呼び出しの間だけ有効で、持ち出し不可）。メッセージセレクタ渡し（`xs:map(:len)`）は採用しない（ADR-020 4 章）。
 
 ### 5.5 トランザクショナル動的エラー回復（`try` / `retry` / `recover` / `bail`）
 - `muton` は `throw exception` による大域ジャンプや例外型階層（`Throwable`）を持たない。通常スクリプト実行（非 REPL）において**唯一発生する自動ロールバック機構**であり、エラー発生時は必ず**ブロック実行前のクリーンな状態へロールバック**した上で、回復修飾子が付与されている場合のみ `recover` ブロックを実行する（詳細は [ADR-010](design-decisions.md)）：

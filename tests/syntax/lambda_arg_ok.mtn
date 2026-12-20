@@ -1,0 +1,8 @@
+// 目的: ラムダ式が関数呼び出し・メッセージ呼び出しの引数位置で受理されること（ADR-020 2.1）
+// 状態: PASS (v0.2.1)
+var a = 1;
+opt { var port = 8080; }
+var r = apply(func [a, opt.port](x) : integer { return x + a + port; }, 5);
+var r2 = apply(func (x) { return x; }, 1);
+var r3 = apply(func [](x) { return x; }, 1);
+var r4 = obj:map(func [a](x) { return x + a; });

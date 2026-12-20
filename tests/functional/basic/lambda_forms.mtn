@@ -1,0 +1,18 @@
+// 目的: ラムダ式の各形（キャプチャなし・空リスト・型注釈・入れ子）と名前付き func 渡し・中継、return がラムダ自身から抜けること（ADR-020 2.1〜2.3）
+// 状態: PASS (v0.2.1)
+func double(n) { return n * 2; }
+func apply(f, x) { return f(x); }
+func wrap(f, x) { var y = apply(f, x); return y + 1; }
+func twice(f, x) { return f(f(x)); }
+var k = 3;
+stdout << apply(func (x) { return x + 1; }, 1) << " " << apply(func [](x) { return x + 2; }, 1) << endl;
+stdout << apply(func [k](x) : integer { return x * k; }, 4) << endl;
+stdout << apply(double, 10) << " " << wrap(double, 10) << " " << wrap(func (n) { return n + 5; }, 10) << endl;
+stdout << twice(func [k](x) { return x * k; }, 2) << endl;
+stdout << apply(func [](x) { return apply(func [x](y) { return x + y; }, 2); }, 40) << endl;
+func first_positive(a, b) { var r = apply(func (x) { if (x > 0) { return 1; } return 0; }, a); return r * 10 + b; }
+stdout << first_positive(5, 7) << endl;
+func set_counter(v) { counter.n = v; }
+counter { var n = 0; }
+apply(func [](x) { set_counter(x); return 0; }, 8);
+stdout << counter.n << endl;

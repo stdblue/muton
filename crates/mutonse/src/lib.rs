@@ -6124,6 +6124,57 @@ try {
             )
             .unwrap();
         assert_eq!(out.stdout, "contract.violation");
+
+        // 11. Writes / message targets on uncaptured outer variables fail fast instead of
+        //     being silently dropped (ADR-020 2.3)
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var top = 5;
+                box { var n = 0; var xs = [1]; }
+                try { apply(func [](x) { top = 9; return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { box.n = x; return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { box["n"] = x; return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { box.xs:push(x); return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { return box.xs:len; }, 1); } recover (e) { stdout << e.code << ","; }
+                var ok = apply(func [box](x) { var z = x; z = z + 1; box.n = z; box.xs:push(z); return box.n + box.xs:len; }, 1);
+                stdout << top << "|" << box.n << "|" << box.xs:len << "|" << ok;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "name.undefined,name.undefined,name.undefined,name.undefined,name.undefined,5|0|1|4"
+        );
+
+        // 12. A callable parameter can be captured by name (ADR-020 4-1)
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                func outer(f) { return apply(func [f](x) { return f(x) + 1; }, 10); }
+                stdout << outer(func (v) { return v * 2; });
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "21");
+
+        // 13. Assignment never declares a variable (ADR-011, ADR-020 4-3)
+        let out = engine
+            .run_source(
+                r#"
+                var y = 1;
+                func set_y(v) { y = v; }
+                func make_local() { t = 3; return t; }
+                set_y(5);
+                try { make_local(); } recover (e) { stdout << e.code << ","; }
+                try { w = 5; } recover (e) { stdout << e.code << ","; }
+                stdout << y;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "name.undefined,name.undefined,5");
     }
 
     #[test]

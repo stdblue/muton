@@ -413,6 +413,9 @@ struct BoundarySnapshot {
 enum CapturedItem {
     Value(Value),
     Boundary(BoundarySnapshot),
+    /// A callable received as a parameter of the enclosing frame (ADR-020 4-1, 2026-12-20).
+    /// Lives only for the lambda call, like the lambda itself.
+    Callable(CallableSpec),
 }
 
 /// Callable passed in call/message argument position (ADR-020):
@@ -469,6 +472,7 @@ struct SavedCallState {
     prev_ext_map_valid: bool,
     prev_type_constraints: HashMap<String, String>,
     prev_in_func: bool,
+    prev_in_lambda: bool,
     prev_in_nested_block: bool,
     prev_origin_boundary: Option<String>,
     prev_target_alias: Option<(String, String)>,
@@ -491,6 +495,7 @@ struct RollbackSnapshot {
     ext_map_valid: bool,
     type_constraints: HashMap<String, String>,
     in_func: bool,
+    in_lambda: bool,
     in_nested_block: bool,
     origin_boundary: Option<String>,
     target_alias: Option<(String, String)>,
@@ -679,6 +684,7 @@ pub fn execute_direct_message(
         ext_map_valid: true,
         call_depth: 0,
         in_func: false,
+        in_lambda: false,
         in_nested_block: false,
         origin_boundary: Some(origin_ns),
         include_base_dir: funcs.active_base_dir.clone(),
@@ -829,6 +835,7 @@ pub fn execute_block(
         ext_map_valid: false,
         call_depth: 0,
         in_func: false,
+        in_lambda: false,
         in_nested_block: false,
         origin_boundary: origin_ns,
         include_base_dir: funcs.active_base_dir.clone(),
@@ -1185,6 +1192,9 @@ struct ExecContext<'f> {
     call_depth: usize,
     /// True while executing inside a `func` frame so `var` declarations always bind function-locally
     in_func: bool,
+    /// True while executing the body of a lambda expression (ADR-020): assignments may only
+    /// target the lambda's own frame (`__arg.*`); uncaptured outer variables fail fast.
+    in_lambda: bool,
     /// True while executing inside a nested control block (`if`/`loop`/`switch`/`block`) for include lifetime (#27)
     in_nested_block: bool,
     /// Defining file boundary path (`mutonse.<eng>.<sid>`) for resolving top-level includes (#27)
@@ -1258,6 +1268,76 @@ impl<'f> ExecContext<'f> {
         } else {
             err
         }
+    }
+
+    /// ADR-020 2.3: inside a lambda body, only the lambda's own frame (captures, parameters,
+    /// local `var`s, all bound under `__arg.*`) is writable. Writing an uncaptured outer
+    /// variable would otherwise create a stray key and be silently lost.
+    fn check_lambda_assign_target(&self, path: &str, target: &Expr) -> Result<(), RuntimeError> {
+        if !self.in_lambda || path.starts_with(ARG_RANGE_START) {
+            return Ok(());
+        }
+        let name = match &target.kind {
+            ExprKind::Ident(n) => n.clone(),
+            _ => extract_member_chain(target)
+                .map(|p| p.join("."))
+                .unwrap_or_else(|| path.to_string()),
+        };
+        Err(self.lambda_uncaptured_write_error(&name))
+    }
+
+    /// True when `path` is a value or a boundary (has members) in the working memory.
+    fn path_defined(&self, path: &str) -> bool {
+        if self.memory.contains_key(path) {
+            return true;
+        }
+        let dot = format!("{path}.");
+        self.memory
+            .range(dot.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&dot))
+    }
+
+    /// ADR-011 / ADR-020 4-3 (うぇね決定 2026-12-20): assignment never declares a variable.
+    /// `x = v` needs `x` declared with `var` / `const` / `define` (or a parameter / capture);
+    /// `a.b = v` needs the boundary `a` to exist. Otherwise the write fails fast with
+    /// `name.undefined` instead of creating a stray short-name key outside the script namespace.
+    fn check_assign_target_declared(&self, path: &str, target: &Expr) -> Result<(), RuntimeError> {
+        if self.path_defined(path) {
+            return Ok(());
+        }
+        match &target.kind {
+            ExprKind::Ident(name) => Err(RuntimeError::with_code(
+                "name.undefined",
+                format!("cannot assign to undeclared variable '{name}' (declare it with 'var')"),
+            )
+            .with_hint(format!("write 'var {name} = ...;' to declare it (ADR-011)"))),
+            _ => {
+                let parent = match path.rfind('.') {
+                    Some(i) => &path[..i],
+                    None => path,
+                };
+                if parent != path && self.path_defined(parent) {
+                    return Ok(());
+                }
+                let raw = extract_member_chain(target)
+                    .map(|p| p.join("."))
+                    .unwrap_or_else(|| path.to_string());
+                Err(self.undefined_var_error(&raw, path))
+            }
+        }
+    }
+
+    fn lambda_uncaptured_write_error(&self, name: &str) -> RuntimeError {
+        RuntimeError::with_code(
+            "name.undefined",
+            format!(
+                "cannot assign to uncaptured outer variable '{name}' in lambda expression (ADR-020)"
+            ),
+        )
+        .with_hint(
+            "captured values are local snapshots; declare a local with 'var', or write back via a named func or the caller's return value",
+        )
     }
 
     fn check_writable(&self, path: &str) -> Result<(), RuntimeError> {
@@ -1536,6 +1616,7 @@ impl<'f> ExecContext<'f> {
             ext_map_valid: false,
             call_depth: self.call_depth + 1,
             in_func: false,
+            in_lambda: false,
             in_nested_block: false,
             origin_boundary: Some(target_full_ns.clone()),
             include_base_dir: child_base_dir,
@@ -1681,6 +1762,7 @@ impl<'f> ExecContext<'f> {
             ext_map_valid: self.ext_map_valid,
             type_constraints: self.type_constraints.clone(),
             in_func: self.in_func,
+            in_lambda: self.in_lambda,
             in_nested_block: self.in_nested_block,
             origin_boundary: self.origin_boundary.clone(),
             target_alias: self.target_alias.clone(),
@@ -1709,6 +1791,7 @@ impl<'f> ExecContext<'f> {
         self.ext_map_valid = snap.ext_map_valid;
         self.type_constraints = snap.type_constraints;
         self.in_func = snap.in_func;
+        self.in_lambda = snap.in_lambda;
         self.in_nested_block = snap.in_nested_block;
         self.origin_boundary = snap.origin_boundary;
         self.target_alias = snap.target_alias;
@@ -1990,6 +2073,14 @@ impl<'f> ExecContext<'f> {
                                 "lambda parameter '{local_name}' collides with captured name '{local_name}' (ADR-020)"
                             ),
                         ));
+                    }
+                    // ADR-020 4-1 (うぇね決定 2026-12-20): a callable parameter of the enclosing
+                    // frame may be captured by name; it stays a callable (never a `Value`).
+                    if cap_path.len() == 1 {
+                        if let Some(callable) = self.local_callables.get(&cap_path[0]) {
+                            captured_items.push((local_name, CapturedItem::Callable(callable.clone())));
+                            continue;
+                        }
                     }
                     let raw = cap_path.join(".");
                     if is_non_clonable_builtin(&raw) {
@@ -2305,12 +2396,17 @@ impl<'f> ExecContext<'f> {
         let mut new_name_map = child_name_map;
         // ADR-020: Bind explicit lambda snapshot captures into `__arg.<local_name>`
         for (cap_name, item) in spec.captures {
+            if let CapturedItem::Callable(callable) = item {
+                self.local_callables.insert(cap_name, callable);
+                continue;
+            }
             let local_key = format!("__arg.{cap_name}");
             new_name_map.insert(cap_name, local_key.clone());
             match item {
                 CapturedItem::Value(v) => {
                     self.memory.insert(local_key, v);
                 }
+                CapturedItem::Callable(_) => unreachable!("callable captures are bound above"),
                 CapturedItem::Boundary(snap) => {
                     for (rel, v) in snap.entries {
                         self.memory.insert(format!("{local_key}.{rel}"), v);
@@ -2369,6 +2465,7 @@ impl<'f> ExecContext<'f> {
                 child_type_constraints,
             ),
             prev_in_func: self.in_func,
+            prev_in_lambda: self.in_lambda,
             prev_in_nested_block: self.in_nested_block,
             prev_origin_boundary: {
                 let new_origin = if spec.is_lambda {
@@ -2387,6 +2484,7 @@ impl<'f> ExecContext<'f> {
         });
 
         self.in_func = true;
+        self.in_lambda = spec.is_lambda;
         self.in_nested_block = false;
         self.eof_hit = false;
         self.call_depth += 1;
@@ -2500,6 +2598,7 @@ impl<'f> ExecContext<'f> {
         self.ext_map_valid = saved.prev_ext_map_valid;
         self.type_constraints = saved.prev_type_constraints;
         self.in_func = saved.prev_in_func;
+        self.in_lambda = saved.prev_in_lambda;
         self.in_nested_block = saved.prev_in_nested_block;
         self.origin_boundary = saved.prev_origin_boundary;
         self.target_alias = saved.prev_target_alias;
@@ -2949,6 +3048,8 @@ impl<'f> ExecContext<'f> {
                                 frames.push(Frame::EvalExpr(mk_expr(key_expr)));
                             } else {
                                 let path = self.resolve_path(target)?;
+                                self.check_lambda_assign_target(&path, target)?;
+                                self.check_assign_target_declared(&path, target)?;
                                 self.check_writable(&path)?;
                                 if *op == AssignOp::Assign {
                                     if let Some(snap) = self.try_eval_clone_or_reject_boundary(value)? {
@@ -4239,6 +4340,9 @@ impl<'f> ExecContext<'f> {
                         }
                     };
                     let path = format!("{base}.{key}");
+                    if self.in_lambda && !path.starts_with(ARG_RANGE_START) {
+                        return Err(self.lambda_uncaptured_write_error(&base));
+                    }
                     self.check_writable(&path)?;
                     frames.push(Frame::AssignRhs { op, path });
                     frames.push(Frame::EvalExpr(value));
@@ -5150,6 +5254,25 @@ impl<'f> ExecContext<'f> {
             )
             .map(DispatchOutcome::Value)
             .map_err(RuntimeError::new);
+        }
+
+        // ADR-020 2.3: inside a lambda body, a message target that is neither in the lambda's
+        // own frame nor an existing built-in resource is an uncaptured outer variable. Without
+        // this check `:len` would silently answer 0 and `:push` would report a type error.
+        if self.in_lambda
+            && !prefix.starts_with(ARG_RANGE_START)
+            && !matches!(prefix.as_str(), "stdin" | "stdout" | "stderr" | "this")
+            && !prefix.starts_with("muton")
+            && !self.memory.contains_key(&prefix)
+            && !self.memory.keys().any(|k| k.starts_with(&format!("{prefix}.")))
+        {
+            return Err(RuntimeError::with_code(
+                "name.undefined",
+                format!(
+                    "undefined variable '{prefix}': uncaptured outer variable used as message target in lambda expression (ADR-020)"
+                ),
+            )
+            .with_hint(format!("add it to the capture list, e.g. 'func [{prefix}](...)'")));
         }
 
         // L3 (Script-local `func<T>`) > L4 (Imported library `func<T>`, fail-fast on sibling ambiguity)

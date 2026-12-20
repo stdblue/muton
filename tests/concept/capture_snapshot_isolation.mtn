@@ -1,0 +1,14 @@
+// 目的: ラムダのキャプチャは生成時の値スナップショットで、ラムダ内で書き換えても元の変数・バウンダリーは変わらないこと（ADR-020 2.3、リファレンス不在の公理）
+// 状態: PASS (v0.2.1)
+func apply(f, x) { return f(x); }
+var a = 10;
+var xs = [1, 2];
+opt { var port = 8080; var host = "localhost"; }
+var r1 = apply(func [a](x) { a = a + 100; return x + a; }, 5);
+var r2 = apply(func [xs](x) { xs:push(x); return xs:len; }, 9);
+var r3 = apply(func [opt](x) { opt.port = 9999; opt["host"] = "example"; return x + opt.port; }, 1);
+var r4 = apply(func [opt.port](x) { port = port + 1; return port; }, 0);
+stdout << r1 << " " << a << endl;
+stdout << r2 << " " << xs:len << endl;
+stdout << r3 << " " << opt.port << " " << opt.host << endl;
+stdout << r4 << " " << opt.port << endl;

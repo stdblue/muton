@@ -448,7 +448,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 ## ADR-012: 関数のデフォルト引数の不採用とオプションオブジェクト（`contract` ＋ `Clonable` / `Dictionary`）への統一
 
-- **ステータス**: 確定（固定長引数原則および `muton.time` 固定長統一を適用／バウンダリー引数渡しは `v0.2.0` で適用／`Clonable` は `v0.2.1` で実装予定。2026-12-19 にキャプチャの規約と合わせて `v0.2.1` へ移した）
+- **ステータス**: 確定（固定長引数原則および `muton.time` 固定長統一を適用／バウンダリー引数渡しは `v0.2.0` で適用／`Clonable`（`:clone`）は `v0.2.1` で実装済み（[ADR-020](#adr-020-明示キャプチャ付き軽量ラムダ式引数位置限定と-clonableclone-の導入) 2.4、2026-12-20）。2026-12-19 にキャプチャの規約と合わせて `v0.2.1` へ移した）
 - **対象マイルストーン**: `v0.2.0`（言語コア構文・標準ライブラリ整備）、`v0.2.1`（`Clonable` 導入）
 - **関連 Issue**: [#17](https://github.com/stdblue/muton/issues/17)
 - **関連ドキュメント**: [muton-script.md](muton-script.md), [grammar.ebnf](grammar.ebnf), [stdlib.md](stdlib.md), ADR-005, ADR-008, ADR-011
@@ -478,7 +478,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 - **受け取り側での構造検証（`contract` による型安全化）**:
   - 仮引数の型注釈に `contract` 名を指定（`func connect(opt: ConnectOption)`）することで、必須フィールドの有無と型を入り口で厳格に検証する（不一致時は即 Fail-Fast）。
-- **呼び出し側での差分生成（`v0.2.0` `Clonable` によるプロトタイプ複製）**:
+- **呼び出し側での差分生成（`v0.2.1` `Clonable` によるプロトタイプ複製）**:
   - 基準となる設定バウンダリーを `:clone` で複製し、変更したいフィールドだけを上書きして渡すことで、どのオブジェクトがコピー・転送されるかをコード上に 100% 明示する。
   - **`:clone` の可変性規約**: 複製元が `const` または `frozen` であっても、明示的な `const` なしで複製した結果（`var opt = DEFAULT_OPT:clone;`）は**新しい可変バウンダリー**として生成する。不変にしたい場合は `const` 宣言または複製後に `opt:freeze;` を用いる。
 - **任意オプションの補完（`muton.collection` の `Dictionary` 操作）**:
@@ -526,7 +526,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   - コア文法と Block IR・プラグイン ABI が固定長引数のまま保たれ、暗黙のデータ転送や隠れたロック依存が発生しない。
   - 「引数が多いときはオプション用バウンダリー（オブジェクト）にまとめる」という設計パターンが定着し、`contract` による入力検証や UML オブジェクト図での可視化とも自然に連動する。
 - **注意点・今後の設計課題**:
-  - オプションオブジェクトの快適な記述体験（プロトタイプ複製）を支えるため、`v0.2.0` での `contract Clonable`（`:clone`）の実装優先度が高い。
+  - オプションオブジェクトの快適な記述体験（プロトタイプ複製）を支える `contract Clonable`（`:clone`）は `v0.2.1` で実装した（ADR-020 2.4）。バウンダリーの直接代入は禁止し、`:clone` の明示を必須にした。
   - [stdlib.md](stdlib.md) に記載されている一部ネイティブ関数の省略可能引数表記について、`v0.2.0`〜`v1.0.0` の API 整理フェーズで別名メッセージへ統一する方針を反映する必要がある。
 
 ---
@@ -1096,7 +1096,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 #### 2.3. キャプチャ意味論・依存解析・`return`
 - **明示キャプチャによる値スナップショット**: `[a, b]` に指定された外側変数およびメンバーパス（`[opt]`, `[opt.port]`）を、**ラムダ生成時点**に値コピー（バウンダリーは `BoundarySnapshot`）してローカルフレームへ束縛する。メンバーパス `[opt.port]` のローカル名は末尾名 `port`（同名衝突時は `name.collision`）。
-- **暗黙の外側変数アクセス禁止**: キャプチャリストに載っていない外側変数をラムダ式内から直接読み書きした場合は `name.undefined` で Fail-Fast する。
+- **暗黙の外側変数アクセス禁止**: キャプチャリストに載っていない外側変数をラムダ式内から直接読み書きした場合は `name.undefined` で Fail-Fast する。読み取り・代入（`x = …`、`a.b = …`、`a["k"] = …`、複合代入）・メッセージの対象（`a.xs:push(…)`、`a.xs:len` など）のいずれも対象で、書き込みが黙って消えることはない。ラムダ式から呼んだ名前付き `func` は通常どおり外側変数を読み書きできる。
 - **ローカル再代入の許可**: ラムダ式内でキャプチャ変数に再代入できるが、元の外側変数には反映されない（戻したい場合は明示的な書き戻しを用いる）。
 - **`return` の意味（ADR-007）**: ラムダ式内の `return` はラムダ式自身の戻り値として扱う（非ローカル return は行わない）。
 - **Block IR 統合と外部副作用**: キャプチャした全パスをラムダ生成元ブロックの `[in]` 入力に含め、DAG 依存辺・`warding` / `unwarded`・`strict var`（ADR-018）と整合させる。ラムダ式内から呼んだ別 `func` や I/O（`stdout`, `muton.fs` 等）は許可し、呼び出し元ブロックの依存・副作用に合算する。
@@ -1112,6 +1112,15 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 ### 3. スコープ外
 - `muton.time` の省略可能引数 11 関数の固定長統一（ADR-012）および [#15](https://github.com/stdblue/muton/issues/15)（`const` バウンダリー内メンバー規則）は別タスクで扱う。
 - `muton.array` の高階操作（`map` / `filter` / `reduce` / `sort_by`）は `v0.2.2`（[#42](https://github.com/stdblue/muton/issues/42)）で本 ADR の仕組みを利用して実装する。
+
+### 4. 追加決定と未決事項
+1. **仮引数で受けた callable のキャプチャ — 許可（うぇね決定 2026-12-20）**: `func outer(f) { return apply(func [f](x) { return f(x) + 1; }, 0); }` のように、囲む `func`（またはラムダ）の仮引数で受けた callable を `[f]` でキャプチャできる。callable は `Value` にならず（2.2）、キャプチャしたラムダの呼び出しの間だけ有効で、ラムダ内でも変数・戻り値・バウンダリーへは持ち出せない（`var g = f;` は `name.undefined`）。同じ名前の二重キャプチャは `name.collision`。`v0.2.2` で高階操作を `func` で包む用途を想定する。
+2. **メッセージセレクタ渡し — 不採用（うぇね決定 2026-12-20）**: roadmap Milestone 1.1 で候補に挙げた「既存のメッセージセレクタを指定する方式」（例: `xs:map(:len)`）は採らない。ラムダ式 `func (x) { return x:len; }` で同じことが書けるため、構文を増やさない。
+3. **未定義の名前への `var` なし代入 — `name.undefined` にする（うぇね決定 2026-12-20、`v0.2.1`）**: どこにも宣言されていない名前に `var` なしで代入すると、これまではエラーにならず変数が暗黙に作られていた（`func f() { y = 3; }`、`{ z = 5; }`、トップレベルの `w = 5;`）。作られた `y` は Block IR では `mutonse.<engine>.<script>.y` への書き込みとして依存が組まれる一方、実行時は名前空間外の短い名前 `y` に書かれ、トップレベルからは見えず別の `func` からは見えるという食い違いがあった。ADR-011（宣言は `var` で初期化必須）に合わせ、代入は変数を宣言しないものとし、宣言されていない名前への代入は `name.undefined` で止める。`a.b = v` は既存のバウンダリー `a` へのメンバー追加として従来どおり許し、`a` 自体が無ければ `name.undefined`。外側に実在する変数を `func` やブロックから書き換える動作は変わらない。ラムダ内の規則（2.3）はこの規則の上に、キャプチャ外の外側変数も対象にしたもの。破壊的変更。
+
+### 5. 実装・試験
+- 実装: develop `6da4104`（パーサー・Block IR・実行器・`std/muton/clonable.mtn`）。PR #46 で、未キャプチャ変数への書き込み・メッセージ対象を `name.undefined` にする修正を加えた。
+- 試験: `tests/concept/capture_*`（5 件）、`tests/functional/basic/lambda_forms`・`clone_message`、`tests/functional/concurrency/capture_strict_and_unwarded`、`tests/syntax/lambda_*`（4 件）。Rust 単体テストは `muton-lang` の `v021_parse_and_ir_lambda_explicit_capture_adr020` と `mutonse` の `v021_lambda_capture_and_clonable_adr020`。
 
 ---
 

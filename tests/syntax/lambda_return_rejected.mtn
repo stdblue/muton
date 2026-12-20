@@ -1,0 +1,3 @@
+// 目的: ラムダ式を return で返せないこと（引数位置限定、ADR-020 2.2）
+// 状態: PASS (v0.2.1)
+func make() { return func (x) { return x; }; }
