@@ -1576,7 +1576,7 @@ impl Engine {
                     };
                     let out = self.run_interactive(source).map_err(|e| e.to_string())?;
                     if !out.stdout.is_empty() {
-                        return Ok(Value::String(out.stdout));
+                        return Ok(Value::str(out.stdout));
                     }
                     if let Some((_, val)) = out.anonymous_result {
                         return Ok(val);
@@ -1609,7 +1609,7 @@ impl Engine {
                         kind,
                         muton_lang::uml::UmlFormat::Mermaid,
                     );
-                    return Ok(Value::String(diagram));
+                    return Ok(Value::str(diagram));
                 }
                 _ => {}
             }
@@ -2318,7 +2318,7 @@ fn parse_admin_message_call(body: &str) -> (String, Vec<Value>) {
                                 .and_then(|s| s.strip_suffix('"'))
                                 .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
                                 .unwrap_or(t);
-                            Value::String(unquoted.to_string())
+                            Value::str(unquoted.to_string())
                         })
                         .collect()
                 };
@@ -2335,7 +2335,7 @@ fn parse_admin_message_call(body: &str) -> (String, Vec<Value>) {
                 .and_then(|s| s.strip_suffix('"'))
                 .or_else(|| p.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
                 .unwrap_or(p);
-            Value::String(unquoted.to_string())
+            Value::str(unquoted.to_string())
         })
         .collect();
     (selector, args)
@@ -2601,9 +2601,9 @@ mod tests {
         let ls_out = engine.run_interactive("SampleA:ls;").unwrap();
         assert_eq!(
             ls_out.anonymous_result.map(|(_, v)| v),
-            Some(Value::Array(vec![
-                Value::String("mutonse.local.repl.SampleA.x".to_string()),
-                Value::String("mutonse.local.repl.SampleA.y".to_string()),
+            Some(Value::array(vec![
+                Value::str("mutonse.local.repl.SampleA.x".to_string()),
+                Value::str("mutonse.local.repl.SampleA.y".to_string()),
             ]))
         );
     }
@@ -2894,7 +2894,7 @@ mod tests {
         // Pre-encode a real Protobuf CallMessageResponse returning a String value
         let resp = pb::CallMessageResponse {
             ok: true,
-            result: Some(mesh::value_to_proto(&Value::String(
+            result: Some(mesh::value_to_proto(&Value::str(
                 "Hello from Wasm Protobuf!".to_string(),
             ))),
             error: String::new(),
@@ -3110,7 +3110,7 @@ mod tests {
         assert_eq!(engine2.read(&app_count_key), Some(Value::Int(42)));
         assert_eq!(
             engine2.read(&app_title_key),
-            Some(Value::String("hello muton".to_string()))
+            Some(Value::str("hello muton".to_string()))
         );
         assert_eq!(engine2.read(&vault_secret_key), Some(Value::Int(999)));
         assert_eq!(
@@ -3180,11 +3180,11 @@ mod tests {
         assert_eq!(out.stdout, "42,true,3.5,42,42");
         assert_eq!(
             engine.read("mutonse.local.script_1.FromTxt.name"),
-            Some(Value::String("Hello\nmuton".to_string()))
+            Some(Value::str("Hello\nmuton".to_string()))
         );
         assert_eq!(
             engine.read("mutonse.local.script_1.FromBin.name"),
-            Some(Value::String("Hello\nmuton".to_string()))
+            Some(Value::str("Hello\nmuton".to_string()))
         );
 
         // Verify the binary file actually starts with the MTNB\x01 binary magic
@@ -3244,7 +3244,7 @@ mod tests {
         assert!(engine.undo());
         assert_eq!(
             engine.read("mutonse.local.repl.User.role"),
-            Some(Value::String("admin".to_string()))
+            Some(Value::str("admin".to_string()))
         );
 
         // clear removes all keys and is_empty becomes true
@@ -3339,7 +3339,7 @@ mod tests {
         );
         assert_eq!(
             engine.read("mutonse.local.repl.CloneUser.name"),
-            Some(Value::String("Alice".to_string()))
+            Some(Value::str("Alice".to_string()))
         );
         assert_eq!(
             engine.read("mutonse.local.repl.CloneUser.age"),
@@ -3347,7 +3347,7 @@ mod tests {
         );
         assert_eq!(
             engine.read("mutonse.local.repl.CloneUser.profile.email"),
-            Some(Value::String("alice@example.com".to_string()))
+            Some(Value::str("alice@example.com".to_string()))
         );
 
         // External JSON string -> LoadJson -> Collection access
@@ -3425,7 +3425,7 @@ mod tests {
         );
         assert_eq!(
             engine.read("mutonse.local.repl.Account.status"),
-            Some(Value::String("recovered".to_string()))
+            Some(Value::str("recovered".to_string()))
         );
 
         // 2. `retry(3) { ... } recover (err) { ... }` stops after 1 attempt on non-retryable errors (ADR-010)
@@ -4247,7 +4247,7 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(node_b.read("SharedRoom.count"), Some(Value::Int(10)));
         assert_eq!(
             node_b.read("SharedRoom.topic"),
-            Some(Value::String("init".to_string()))
+            Some(Value::str("init".to_string()))
         );
 
         // Node A -> Node B live propagation
@@ -4262,7 +4262,7 @@ stdout << c << "|" << d << "|" << e << endl;
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert_eq!(
             node_a.read("SharedRoom.topic"),
-            Some(Value::String("updated_by_b".to_string()))
+            Some(Value::str("updated_by_b".to_string()))
         );
     }
 
@@ -4289,7 +4289,7 @@ stdout << c << "|" << d << "|" << e << endl;
         node_b.connect_peer(&ep_a).await.unwrap();
         assert_eq!(
             node_b.read("SharedState.temp"),
-            Some(Value::String("ephemeral".to_string()))
+            Some(Value::str("ephemeral".to_string()))
         );
 
         // 1. ETag CAS: stale expected_etag fails fast with CAS conflict
@@ -4298,7 +4298,7 @@ stdout << c << "|" << d << "|" << e << endl;
             ep_a.clone(),
             node_b.id.clone(),
             "SharedState.versioned".to_string(),
-            Some(Value::String("should_fail".to_string())),
+            Some(Value::str("should_fail".to_string())),
             node_b.tick_hlc(),
             current_etag ^ 0xDEAD,
             false,
@@ -4314,7 +4314,7 @@ stdout << c << "|" << d << "|" << e << endl;
             ep_a.clone(),
             node_b.id.clone(),
             "SharedState.versioned".to_string(),
-            Some(Value::String("v2".to_string())),
+            Some(Value::str("v2".to_string())),
             fresh_hlc,
             current_etag,
             false,
@@ -4324,7 +4324,7 @@ stdout << c << "|" << d << "|" << e << endl;
         .unwrap();
         assert_eq!(
             node_a.read("SharedState.versioned"),
-            Some(Value::String("v2".to_string()))
+            Some(Value::str("v2".to_string()))
         );
 
         // 2. HLC LWW: an older HLC update arriving late is safely ignored
@@ -4332,7 +4332,7 @@ stdout << c << "|" << d << "|" << e << endl;
             ep_a.clone(),
             "stale_peer".to_string(),
             "SharedState.versioned".to_string(),
-            Some(Value::String("ancient_value".to_string())),
+            Some(Value::str("ancient_value".to_string())),
             fresh_hlc.saturating_sub(1000),
             0,
             false,
@@ -4342,7 +4342,7 @@ stdout << c << "|" << d << "|" << e << endl;
         .unwrap();
         assert_eq!(
             node_a.read("SharedState.versioned"),
-            Some(Value::String("v2".to_string()))
+            Some(Value::str("v2".to_string()))
         );
 
         // 3. Delete propagation across `public shared`
@@ -4397,7 +4397,7 @@ stdout << c << "|" << d << "|" << e << endl;
             .unwrap();
         assert_eq!(
             node_b.read("SharedCfg.host"),
-            Some(Value::String("unlocked".to_string()))
+            Some(Value::str("unlocked".to_string()))
         );
 
         // 2. Service unregistration gossips to Node B
@@ -4516,7 +4516,7 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(out.stdout, "hello");
         assert_eq!(
             engine.read("mutonse.local.my.app.name.greeting"),
-            Some(Value::String("hello".to_string()))
+            Some(Value::str("hello".to_string()))
         );
 
         // 2. Version mismatch fails fast before execution
@@ -4564,7 +4564,7 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(file_out.stdout, "café");
         assert_eq!(
             engine.read("mutonse.local.cafe.app.label"),
-            Some(Value::String("café".to_string()))
+            Some(Value::str("café".to_string()))
         );
 
         // 5. Unsupported encoding fails fast

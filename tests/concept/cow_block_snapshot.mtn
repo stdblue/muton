@@ -1,0 +1,12 @@
+// 目的: ブロックが共有中の配列・文字列に書き込んでも、前後のブロックの読み取りがコード順の結果になること
+// 状態: PASS (v0.2.3)
+var xs = [1, 2, 3];
+var s = "a";
+var before = 0;
+var after = 0;
+var s1 = "";
+var s2 = "";
+{ before = xs:len; s1 = s; }
+{ xs:push(4); s += "b"; s = s + "c"; }
+{ after = xs:len; s2 = s; }
+stdout << before << " " << after << " " << s1 << " " << s2 << " " << xs[3] << endl;

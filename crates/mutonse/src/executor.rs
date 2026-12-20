@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::fmt;
 
 use muton_lang::ast::*;
@@ -1460,7 +1461,7 @@ impl<'f> ExecContext<'f> {
                 let init_val = match &v.init_literal {
                     Some(Literal::Int(i)) => Value::Int(*i),
                     Some(Literal::Float(f)) => Value::Float(*f),
-                    Some(Literal::String(s)) => Value::String(s.clone()),
+                    Some(Literal::String(s)) => Value::str(s.clone()),
                     Some(Literal::Bool(b)) => Value::Bool(*b),
                     None => Value::Void,
                 };
@@ -2107,21 +2108,21 @@ impl<'f> ExecContext<'f> {
             self.memory
                 .retain(|k, _| k != &base && !k.starts_with(&prefix_dot));
             self.memory
-                .insert(base.clone(), Value::String(err.message.clone()));
+                .insert(base.clone(), Value::str(err.message.clone()));
             self.memory
-                .insert(format!("{base}.code"), Value::String(err.code.clone()));
+                .insert(format!("{base}.code"), Value::str(err.code.clone()));
             self.memory
                 .insert(format!("{base}.user_code"), Value::Int(err.user_code));
             self.memory
-                .insert(format!("{base}.message"), Value::String(err.message.clone()));
+                .insert(format!("{base}.message"), Value::str(err.message.clone()));
             self.memory
                 .insert(format!("{base}.retryable"), Value::Bool(err.retryable));
             self.memory
                 .insert(format!("{base}.attempts"), Value::Int(attempts));
             self.memory
-                .insert(format!("{base}.boundary"), Value::String(err.boundary.clone()));
+                .insert(format!("{base}.boundary"), Value::str(err.boundary.clone()));
             self.memory
-                .insert(format!("{base}.hint"), Value::String(err.hint.clone()));
+                .insert(format!("{base}.hint"), Value::str(err.hint.clone()));
             let (line, col) = err
                 .span
                 .map(|s| (s.line as i64, s.column as i64))
@@ -2454,14 +2455,14 @@ impl<'f> ExecContext<'f> {
                         }
                         ExprKind::Ident(name) => {
                             if name == "endl" {
-                                val_stack.push(Value::String("\n".to_string()));
+                                val_stack.push(Value::str("\n".to_string()));
                             } else if name == "stdout" {
-                                val_stack.push(Value::String("<stdout>".to_string()));
+                                val_stack.push(Value::str("<stdout>".to_string()));
                             } else if name == "stderr" {
-                                val_stack.push(Value::String("<stderr>".to_string()));
+                                val_stack.push(Value::str("<stderr>".to_string()));
                             } else if name == "stdin" {
                                 match self.stdio.read_line()? {
-                                    Some(line) => val_stack.push(Value::String(line)),
+                                    Some(line) => val_stack.push(Value::str(line)),
                                     None => {
                                         self.eof_hit = true;
                                         val_stack.push(Value::Void);
@@ -2480,11 +2481,11 @@ impl<'f> ExecContext<'f> {
                         ExprKind::Member { .. } => {
                             let path = self.resolve_path(expr)?;
                             if path == "mutonse.id" {
-                                val_stack.push(Value::String(self.engine_id.clone()));
+                                val_stack.push(Value::str(self.engine_id.clone()));
                             } else if path == "muton.str.EOF" {
-                                val_stack.push(Value::String(String::new()));
+                                val_stack.push(Value::str(String::new()));
                             } else if path == "muton.json.NULL" {
-                                val_stack.push(Value::String(
+                                val_stack.push(Value::str(
                                     crate::native::JSON_NULL_SENTINEL.to_string(),
                                 ));
                             } else {
@@ -2499,7 +2500,7 @@ impl<'f> ExecContext<'f> {
                         }
                         ExprKind::Array(elems) => {
                             if elems.is_empty() {
-                                val_stack.push(Value::Array(Vec::new()));
+                                val_stack.push(Value::array(Vec::new()));
                             } else {
                                 let first = mk_expr(&elems[0]);
                                 frames.push(Frame::ArrayElem {
@@ -2532,8 +2533,40 @@ impl<'f> ExecContext<'f> {
                             } else {
                                 let path = self.resolve_path(target)?;
                                 self.check_writable(&path)?;
-                                frames.push(Frame::AssignRhs { op: *op, path });
-                                frames.push(Frame::EvalExpr(mk_expr(value)));
+                                // v0.2.3: `x = x + e` runs as `x += e` so that a string held
+                                // only by `x` is appended in place (O(len(e)) instead of
+                                // copying `x`). Only when `e` cannot change `x` (no call,
+                                // message, assignment or pipeline), so the different read
+                                // order of `x` is not observable.
+                                let append_rhs = match (op, &value.kind) {
+                                    (
+                                        AssignOp::Assign,
+                                        ExprKind::Binary {
+                                            op: BinaryOp::Add,
+                                            left,
+                                            right,
+                                        },
+                                    ) if matches!(
+                                        left.kind,
+                                        ExprKind::Ident(_) | ExprKind::Member { .. }
+                                    ) && is_effect_free_operand(right)
+                                        && self.resolve_path(left).ok().as_deref()
+                                            == Some(path.as_str()) =>
+                                    {
+                                        Some(right)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(right) = append_rhs {
+                                    frames.push(Frame::AssignRhs {
+                                        op: AssignOp::AddAssign,
+                                        path,
+                                    });
+                                    frames.push(Frame::EvalExpr(mk_expr(right)));
+                                } else {
+                                    frames.push(Frame::AssignRhs { op: *op, path });
+                                    frames.push(Frame::EvalExpr(mk_expr(value)));
+                                }
                             }
                         }
                         ExprKind::Binary { op, left, right } => {
@@ -3324,7 +3357,7 @@ impl<'f> ExecContext<'f> {
                     match (first_val, second_arg) {
                         (None, None) => match v {
                             Value::Int(code) => return Err(RuntimeError::bailed(code, "")),
-                            Value::String(msg) => return Err(RuntimeError::bailed(-1, msg)),
+                            Value::String(msg) => return Err(RuntimeError::bailed(-1, msg.as_str())),
                             other => {
                                 return Err(RuntimeError::with_code(
                                     "type.mismatch",
@@ -3344,7 +3377,7 @@ impl<'f> ExecContext<'f> {
                         }
                         (Some(first), None) => match (first, v) {
                             (Value::Int(code), Value::String(msg)) => {
-                                return Err(RuntimeError::bailed(code, msg));
+                                return Err(RuntimeError::bailed(code, msg.as_str()));
                             }
                             (a, b) => {
                                 return Err(RuntimeError::with_code(
@@ -3505,7 +3538,7 @@ impl<'f> ExecContext<'f> {
                     let prev_map = self.name_map.insert(ident.clone(), item_key);
                     frames.push(Frame::ForEachStep {
                         ident,
-                        elements,
+                        elements: elements.to_vec(),
                         idx: 0,
                         body,
                         prev_map,
@@ -3647,7 +3680,7 @@ impl<'f> ExecContext<'f> {
                         });
                         frames.push(Frame::EvalExpr(next));
                     } else {
-                        val_stack.push(Value::Array(values));
+                        val_stack.push(Value::array(values));
                     }
                     Ok(())
                 }
@@ -3682,6 +3715,24 @@ impl<'f> ExecContext<'f> {
                     }
                     let new_val = match op {
                         AssignOp::Assign => rhs,
+                        // v0.2.3: append a string in place. `Arc::make_mut` copies the
+                        // current string first only when something else (another
+                        // variable, a block or try snapshot, history) still shares it,
+                        // so value semantics and rollback are unchanged.
+                        AssignOp::AddAssign
+                            if matches!(
+                                (&rhs, self.memory.get(&path)),
+                                (Value::String(_), Some(Value::String(_)))
+                            ) =>
+                        {
+                            let Some(slot) = self.memory.get_mut(&path) else {
+                                unreachable!()
+                            };
+                            if let (Value::String(cur), Value::String(r)) = (&mut *slot, &rhs) {
+                                Arc::make_mut(cur).push_str(r);
+                            }
+                            slot.clone()
+                        }
                         _ => {
                             let cur = self.memory.get(&path).cloned().ok_or_else(|| {
                                 RuntimeError::with_code(
@@ -3751,7 +3802,7 @@ impl<'f> ExecContext<'f> {
                                 self.stdio.emit_stdout(&s);
                                 self.stdout.push_str(&s);
                             }
-                            val_stack.push(Value::String("<stdout>".to_string()));
+                            val_stack.push(Value::str("<stdout>".to_string()));
                         }
                         StreamKind::Stderr => {
                             if !self.eof_hit {
@@ -3759,10 +3810,10 @@ impl<'f> ExecContext<'f> {
                                 self.stdio.emit_stderr(&s);
                                 self.stderr.push_str(&s);
                             }
-                            val_stack.push(Value::String("<stderr>".to_string()));
+                            val_stack.push(Value::str("<stderr>".to_string()));
                         }
                         StreamKind::Streamable(target_path) => {
-                            let stream_tag = Value::String(format!("<stream:{target_path}>"));
+                            let stream_tag = Value::str(format!("<stream:{target_path}>"));
                             if !self.eof_hit {
                                 match self.dispatch_message(&target_path, None, "write", &[val])? {
                                     DispatchOutcome::Value(_) => val_stack.push(stream_tag),
@@ -3992,7 +4043,7 @@ impl<'f> ExecContext<'f> {
                     if let Value::String(key) = idx_val {
                         let base = self.resolve_object_base(target.as_expr())?;
                         if base == "muton.env" {
-                            let val = std::env::var(&key).map(Value::String).map_err(|_| {
+                            let val = std::env::var(key.as_str()).map(Value::str).map_err(|_| {
                                 RuntimeError::with_code(
                                     "env.not_found",
                                     format!("environment variable '{key}' is not set"),
@@ -4461,8 +4512,8 @@ impl<'f> ExecContext<'f> {
         let val = match selector {
             "read_line" if target_path == "stdin" || target_path == "muton.stdio" => {
                 match self.stdio.read_line()? {
-                    Some(line) => Value::String(line),
-                    None => Value::String(String::new()),
+                    Some(line) => Value::str(line),
+                    None => Value::str(String::new()),
                 }
             }
             "is_eof" if target_path == "stdin" || target_path == "muton.stdio" => {
@@ -4470,7 +4521,7 @@ impl<'f> ExecContext<'f> {
             }
             "lines" if target_path == "stdin" || target_path == "muton.stdio" => {
                 let lines = self.stdio.read_all_lines()?;
-                Value::Array(lines.into_iter().map(Value::String).collect())
+                Value::array(lines.into_iter().map(Value::str).collect())
             }
             "ls" | "objects" => {
                 let keys: Vec<Value> = self
@@ -4478,9 +4529,9 @@ impl<'f> ExecContext<'f> {
                     .keys()
                     .filter(|k| *k == &prefix || k.starts_with(&prefix_dot))
                     .cloned()
-                    .map(Value::String)
+                    .map(Value::str)
                     .collect();
-                Value::Array(keys)
+                Value::array(keys)
             }
             "count" => {
                 let count = self
@@ -4495,9 +4546,9 @@ impl<'f> ExecContext<'f> {
                     .memory
                     .keys()
                     .filter_map(|k| k.strip_prefix(&prefix_dot))
-                    .map(|rel| Value::String(rel.to_string()))
+                    .map(|rel| Value::str(rel.to_string()))
                     .collect();
-                Value::Array(keys)
+                Value::array(keys)
             }
             "delete" => {
                 if prefix == "muton.env" {
@@ -4550,7 +4601,7 @@ impl<'f> ExecContext<'f> {
                 })?;
                 match self.memory.get_mut(&prefix) {
                     Some(Value::Array(items)) => {
-                        items.push(item);
+                        Arc::make_mut(items).push(item);
                         let new_len = items.len() as i64;
                         self.mutated_paths.insert(prefix);
                         Value::Int(new_len)
@@ -4603,12 +4654,12 @@ impl<'f> ExecContext<'f> {
                 &prefix,
             )),
             "ir" => match self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
-                Some(ir) => Value::String(format!("{ir}")),
+                Some(ir) => Value::str(format!("{ir}")),
                 None => {
                     if is_engine_target(&prefix, &self.engine_id) {
-                        Value::String("(no IR yet)".to_string())
+                        Value::str("(no IR yet)".to_string())
                     } else {
-                        Value::String(format!("(no IR for boundary '{prefix}')"))
+                        Value::str(format!("(no IR for boundary '{prefix}')"))
                     }
                 }
             },
@@ -4623,25 +4674,25 @@ impl<'f> ExecContext<'f> {
                             &self.engine_id,
                             format,
                         ) {
-                            Value::String(diagram)
+                            Value::str(diagram)
                         } else if let Some(ir) =
                             self.funcs.ir_for_boundary(&prefix, &self.engine_id)
                         {
-                            Value::String(generate_uml(&ir, kind, format))
+                            Value::str(generate_uml(&ir, kind, format))
                         } else if is_engine_target(&prefix, &self.engine_id) {
-                            Value::String("(no objects or IR yet)".to_string())
+                            Value::str("(no objects or IR yet)".to_string())
                         } else {
-                            Value::String(format!("(no objects or IR for boundary '{prefix}')"))
+                            Value::str(format!("(no objects or IR for boundary '{prefix}')"))
                         }
                     }
                     UmlKind::Sequence | UmlKind::Dag => {
                         match self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
-                            Some(ir) => Value::String(generate_uml(&ir, kind, format)),
+                            Some(ir) => Value::str(generate_uml(&ir, kind, format)),
                             None => {
                                 if is_engine_target(&prefix, &self.engine_id) {
-                                    Value::String("(no IR yet)".to_string())
+                                    Value::str("(no IR yet)".to_string())
                                 } else {
-                                    Value::String(format!("(no IR for boundary '{prefix}')"))
+                                    Value::str(format!("(no IR for boundary '{prefix}')"))
                                 }
                             }
                         }
@@ -4649,7 +4700,7 @@ impl<'f> ExecContext<'f> {
                 }
             }
             "id" if is_engine_target(&prefix, &self.engine_id) => {
-                Value::String(self.engine_id.clone())
+                Value::str(self.engine_id.clone())
             }
             "integer" | "float" | "string" | "bool" | "array" | "accessor"
                 if args.is_empty() =>
@@ -4870,7 +4921,7 @@ pub(crate) fn value_matches_type(val: &Value, expected: &str) -> bool {
     match expected {
         "integer" => matches!(val, Value::Int(_)),
         "float" => matches!(val, Value::Float(_)),
-        "string" => matches!(val, Value::String(s) if s != crate::native::JSON_NULL_SENTINEL),
+        "string" => matches!(val, Value::String(s) if s.as_str() != crate::native::JSON_NULL_SENTINEL),
         "bool" => matches!(val, Value::Bool(_)),
         "array" => matches!(val, Value::Array(_)),
         _ => true,
@@ -4925,7 +4976,7 @@ fn literal_to_value(lit: &Literal) -> Value {
     match lit {
         Literal::Int(v) => Value::Int(*v),
         Literal::Float(v) => Value::Float(*v),
-        Literal::String(s) => Value::String(s.clone()),
+        Literal::String(s) => Value::str(s.clone()),
         Literal::Bool(b) => Value::Bool(*b),
     }
 }
@@ -4954,7 +5005,7 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + b as f64)),
-            (Value::String(a), Value::String(b)) => Ok(Value::String(a + &b)),
+            (Value::String(a), Value::String(b)) => Ok(Value::str(Arc::unwrap_or_clone(a) + b.as_str())),
             (l, r) => Err(RuntimeError::with_code(
                 "type.mismatch",
                 format!("cannot add {l:?} and {r:?}"),
@@ -5349,4 +5400,25 @@ fn render_runtime_object_uml(
         }
     }
     Some(out)
+}
+
+/// True when evaluating `e` cannot write any variable: no call, message,
+/// assignment or pipeline (v0.2.3, used to run `x = x + e` as `x += e`).
+fn is_effect_free_operand(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Literal(_) => true,
+        ExprKind::Ident(name) => name != "stdin",
+        ExprKind::Member { target, .. } => is_effect_free_operand(target),
+        ExprKind::Index { target, index } => {
+            is_effect_free_operand(target) && is_effect_free_operand(index)
+        }
+        ExprKind::Unary { expr, .. } => is_effect_free_operand(expr),
+        ExprKind::Binary { op, left, right } => {
+            !matches!(op, BinaryOp::Pipe | BinaryOp::StreamOut)
+                && is_effect_free_operand(left)
+                && is_effect_free_operand(right)
+        }
+        ExprKind::Array(items) => items.iter().all(is_effect_free_operand),
+        _ => false,
+    }
 }

@@ -188,7 +188,7 @@ fn call_direct_export(
             for r in &wasm_results {
                 out.push(wasm_to_value(r)?);
             }
-            Ok(Value::Array(out))
+            Ok(Value::array(out))
         }
     }
 }

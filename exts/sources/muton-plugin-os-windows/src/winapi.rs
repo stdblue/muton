@@ -42,7 +42,7 @@ pub fn handle_exec(program: &str, cmd_args: &[String]) -> Result<Value, String> 
         };
         return Err(format!("exec '{program}' exited with {code}: {detail}"));
     }
-    Ok(Value::String(
+    Ok(Value::str(
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
 }
@@ -71,7 +71,7 @@ pub fn handle_powershell(script: &str) -> Result<Value, String> {
             stderr.trim()
         ));
     }
-    Ok(Value::String(
+    Ok(Value::str(
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
 }
@@ -204,7 +204,7 @@ mod imp {
         let product = reg_get(key, "ProductName")
             .ok()
             .and_then(|v| match v {
-                Value::String(s) => Some(s),
+                Value::String(s) => Some(s.to_string()),
                 _ => None,
             })
             .unwrap_or_else(|| "Windows".to_string());
@@ -273,7 +273,7 @@ mod imp {
             mem_load,
             uptime_ms,
         );
-        Ok(Value::String(json))
+        Ok(Value::str(json))
     }
 
     pub fn processes(filter: Option<&str>) -> Result<Value, String> {
@@ -304,7 +304,7 @@ mod imp {
                         entry.cntThreads,
                         json_escape(&name),
                     );
-                    items.push(Value::String(json));
+                    items.push(Value::str(json));
                 }
                 if unsafe { Process32NextW(snap, &mut entry) } == 0 {
                     break;
@@ -312,7 +312,7 @@ mod imp {
             }
         }
 
-        Ok(Value::Array(items))
+        Ok(Value::array(items))
     }
 
     pub fn kill_process(pid: u32) -> Result<Value, String> {
@@ -426,7 +426,7 @@ mod imp {
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
-                Ok(Value::String(from_wide_nul(&u16s)))
+                Ok(Value::str(from_wide_nul(&u16s)))
             }
             REG_DWORD => {
                 if buf.len() < 4 {
@@ -452,14 +452,14 @@ mod imp {
                 let mut items = Vec::new();
                 for part in u16s.split(|&c| c == 0) {
                     if !part.is_empty() {
-                        items.push(Value::String(String::from_utf16_lossy(part)));
+                        items.push(Value::str(String::from_utf16_lossy(part)));
                     }
                 }
-                Ok(Value::Array(items))
+                Ok(Value::array(items))
             }
             other => {
                 let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-                Ok(Value::String(format!("reg_type({other}):{hex}")))
+                Ok(Value::str(format!("reg_type({other}):{hex}")))
             }
         }
     }
@@ -507,7 +507,7 @@ mod imp {
             Value::Bool(b) => (REG_DWORD, (if *b { 1u32 } else { 0u32 }).to_le_bytes().to_vec()),
             Value::Array(items) => {
                 let mut w = Vec::new();
-                for item in items {
+                for item in items.iter() {
                     let s = item.to_string();
                     w.extend(OsStr::new(&s).encode_wide());
                     w.push(0);
@@ -612,7 +612,7 @@ mod imp {
                 "QueryServiceStatusEx('{service_name}') failed"
             )));
         }
-        Ok(Value::String(
+        Ok(Value::str(
             service_state_name(status.dwCurrentState).to_string(),
         ))
     }
@@ -741,10 +741,10 @@ mod imp {
                     json_escape(state),
                     entry.ServiceStatusProcess.dwProcessId,
                 );
-                items.push(Value::String(json));
+                items.push(Value::str(json));
             }
         }
-        Ok(Value::Array(items))
+        Ok(Value::array(items))
     }
 }
 

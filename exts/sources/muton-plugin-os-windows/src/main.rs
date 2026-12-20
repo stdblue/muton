@@ -69,10 +69,10 @@ impl MutonPlugin for WindowsOsPluginService {
 
 fn dispatch(selector: &str, args: &[Value]) -> Result<Value, String> {
     match selector {
-        "selectors" => Ok(Value::Array(
+        "selectors" => Ok(Value::array(
             SUPPORTED_SELECTORS
                 .iter()
-                .map(|s| Value::String((*s).to_string()))
+                .map(|s| Value::str(*s))
                 .collect(),
         )),
         "sysinfo" => winapi::sysinfo(),
