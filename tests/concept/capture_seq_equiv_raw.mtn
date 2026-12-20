@@ -1,0 +1,7 @@
+// 目的: キャプチャ元への書き込み（先）→ キャプチャ（後）の順序がスクリプト順に保たれること（RAW、ADR-020 2.3 の [in] 統合）
+// 状態: PASS (v0.2.1)
+func apply(f, x) { return f(x); }
+var base = 1;
+cfg { var k = 2; }
+{ base = 5; cfg.k = 7; }
+{ var r = apply(func [base, cfg.k](x) { return x + base * k; }, 10); stdout << r << endl; }

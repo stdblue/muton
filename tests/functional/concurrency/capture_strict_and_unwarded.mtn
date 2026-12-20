@@ -1,0 +1,12 @@
+// 目的: strict var（ADR-018）と unwarded バウンダリーをキャプチャしても、後続の書き込みとの順序が依存どおりで、キャプチャ側の変更が戻らないこと（ADR-020 2.3）
+// 状態: PASS (v0.2.1)
+func apply(f, x) { return f(x); }
+strict var locked = 3;
+unwarded stats { var hits = 1; }
+var r1 = 0;
+var r2 = 0;
+{ r1 = apply(func [locked](x) { locked = locked + 100; return x + locked; }, 1); }
+{ locked = 10; }
+{ r2 = apply(func [stats](x) { stats.hits = 50; return x + stats.hits; }, 1); }
+{ stats.hits = stats.hits + 1; }
+stdout << r1 << " " << locked << " " << r2 << " " << stats.hits << endl;

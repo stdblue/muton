@@ -1,0 +1,13 @@
+// 目的: キャプチャしていない外側変数をラムダ内で読む・書く・メッセージの対象にすると name.undefined で止まり、元の値が変わらないこと（ADR-020 2.3。書き込みが黙って消えないこと）
+// 状態: PASS (v0.2.1)
+func apply(f, x) { return f(x); }
+var top = 5;
+out { var n = 0; var xs = [1]; }
+try { apply(func [](x) { return top + x; }, 1); } recover (e) { stdout << "read " << e.code << endl; }
+try { apply(func [](x) { top = 9; return 0; }, 1); } recover (e) { stdout << "assign " << e.code << endl; }
+try { apply(func [](x) { out.n = x; return 0; }, 7); } recover (e) { stdout << "member " << e.code << endl; }
+try { apply(func [](x) { out.n += x; return 0; }, 7); } recover (e) { stdout << "compound " << e.code << endl; }
+try { apply(func [](x) { out["n"] = x; return 0; }, 7); } recover (e) { stdout << "index " << e.code << endl; }
+try { apply(func [](x) { out.xs:push(x); return 0; }, 7); } recover (e) { stdout << "push " << e.code << endl; }
+try { apply(func [](x) { return out.xs:len; }, 7); } recover (e) { stdout << "len " << e.code << endl; }
+stdout << top << " " << out.n << " " << out.xs:len << endl;
