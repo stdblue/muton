@@ -1,0 +1,6 @@
+map 5 15
+lambda 10 30
+relay 15 45
+each 20 60
+filter 25 75
+reduce 30 90

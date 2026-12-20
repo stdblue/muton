@@ -1,0 +1,9 @@
+a: 3.14 [0007]
+2-1-2
+{literal} 5
+2.500 00042
+[***ab] [ab...] [abcdef]
+[1=x, 2=y]
+range type.mismatch
+mix type.mismatch
+spec type.mismatch

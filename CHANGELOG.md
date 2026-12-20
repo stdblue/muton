@@ -3,7 +3,10 @@
 > [!WARNING]
 > **ver. 0.x 系は破壊的な変更を含みます。** 安定版（v1.0.0）到達までは仕様・API が変更される可能性があるため、常に最新バージョンをご利用ください。
 
-## 未リリース
+## v0.2.3 — 明示キャプチャ付きラムダ・`muton.array` 高階操作・配列と文字列の計算量改善
+
+v0.2.0 の上に、ロードマップの v0.2.1（キャプチャの規約と構文）、v0.2.2（`>>` パイプラインのままのコレクション変換）、v0.2.3（配列の添字読みと文字列の連結の計算量）をまとめて出すリリースです。v0.2.1・v0.2.2 は単独ではリリースしていません。各版の内容は下の節に分けて記載します。
+
 
 ### 言語表現力（v0.2.1）— 明示キャプチャ付きラムダ式と `Clonable`
 外側の変数を、参照を作らずに関数へ持ち込めるようにしました（[ADR-020](docs/design-decisions.md)、[#41](https://github.com/stdblue/muton/issues/41)、[#17](https://github.com/stdblue/muton/issues/17)、roadmap Milestone 1.1）。
@@ -36,7 +39,36 @@
 #### 仕様の決定（ADR-020 4 章）
 - メッセージセレクタ渡し（`xs:map(:len)` など）は採用しません。ラムダ式で書いてください。
 
-### 性能（v0.2.3 予定）
+### 言語表現力（v0.2.2）— `muton.array` の高階操作と `muton.str` のフォーマット
+`foreach` に書き直さなくても、`>>` パイプラインを途切れさせずに配列を変換・集計・整形できるようにしました（[ADR-021](docs/design-decisions.md)、[#42](https://github.com/stdblue/muton/issues/42)、roadmap Milestone 1.2、cc8e690）。
+
+#### 新機能
+- **`muton.array`（第 3 層 Rust ネイティブ）**: `import muton.array;` で使えます。どの関数も対象配列を第 1 引数に取るため、`xs >> muton.array:filter(...) >> muton.array:map(...)` と連鎖できます。新しい配列を返し、元の配列は変えません。
+  - 変換・集計: `map(arr, f)`、`filter(arr, pred)`、`reduce(arr, init, f)`（初期値は必須）、`sort_by(arr, key_fn)`、`sort(arr)`、`reverse(arr)`、`each(arr, f)`（元の配列をそのまま返す）、`any(arr, pred)`、`all(arr, pred)`、`find(arr, pred)`。
+  - 添字走査: `map_indexed(arr, f)`、`filter_indexed(arr, pred)`、`each_indexed(arr, f)`（コールバックは `f(i, x)`）、`enumerate(arr)`（`[[0, v0], [1, v1], ...]`）。
+  - コールバックは先頭から順に 1 回ずつ呼ばれます（並列マップはしません）。`sort` / `sort_by` は昇順の安定ソートです。比較できるのは数値どうし（`integer` と `float` は数値として比較）、文字列どうし、真偽値どうしだけです。
+  - 述語が `bool` 以外を返す、`map` のコールバックが値を返さない、比較できない型が混ざる、のいずれも `type.mismatch` で止まります。`find` で見つからないときは `array.not_found` です（コアに `null` が無いため。ADR-011）。
+  - 渡したラムダ・名前付き `func` がバウンダリーへ書き込む場合、その書き込みは呼び出し元ブロックの `[out]` に入ります。後続ブロックはその書き込みを待ちます（v0.2.0 の「副作用が分からない呼び出しは独立と見なさない」を維持）。
+  - コールバック内の `bail` と型エラーは通常の呼び出しと同じように伝わり、`try` のロールバックと `>> recover`（ADR-007）が使えます。
+- **`muton.str` のフォーマット**: `format(args_array, template)`、`format_num(val, spec)`、`pad_left(s, width, fill)`、`pad_right(s, width, fill)`。
+  - 可変長引数は使わず（ADR-012）、値は配列で渡します: `[name, 3.14159] >> muton.str:format("{}: {:.2f}")`。
+  - `{}`（順番）と `{0}`（位置）、最小の書式指定（`{:.2f}`、`{:04d}` など）、`{{` / `}}` のエスケープに対応します。範囲外の位置、書式と値の不一致、同じテンプレートでの `{}` と `{0}` の混在は止まります。
+
+#### 構文
+- `.` の後ろに型キーワード（`array` など）を書けるようにしました。`muton.array` を参照するためです。`var array = ...;` のような宣言は、これまでどおりできません。
+
+#### 仕様の決定（ADR-021）
+- 配列の変換用に契約（`Streamable` の流用や `Iterable` などの新設）は追加しません。`muton.array` は配列値を受け取る関数群です。
+- `func` を省略したアロー構文のラムダ（`(x) => expr`、`[](x) => { ... }`）は採用しません。ラムダの書き方は `func [caps](params) [: T] { ... }` だけです。
+
+#### 試験
+- ゴールデンテストを 8 件追加しました。
+  - `tests/concept/array_pipeline_seq_equiv`: JSON から読んだ配列の絞り込み・集計・並べ替えを `>>` で書いた結果が、`foreach` で書いた結果と一致する（Milestone 1.2 完了条件）。
+  - `tests/concept/array_callback_effect_order`: `map` / `each` / `filter` / `reduce` に渡した関数、ラムダから呼んだ関数、別の関数を経由して渡した関数がバウンダリーへ書き込んでも、後続ブロックがスクリプト順どおりの値を読む（Milestone 1.2 完了条件）。
+  - `functional/basic/array_higher_order`、`functional/error_handling/array_callback_recover`、`functional/io_stdlib/str_format`。
+  - `syntax/array_pipeline_ok`、`syntax/arrow_lambda_rejected`、`syntax/arrow_lambda_capture_rejected`。
+
+### 性能（v0.2.3）
 - **配列の添字読みと文字列の連結を、長さに比例しない時間にした**（うぇね決定 2026-12-20）。文字列と配列の中身を `Arc` で共有し、書き込むときだけ複製する（値レベルの書き込み時複製）。文字列の `+=` と、`e` が変数を書き換えない `x = x + e` はその場の追記として実行する。値渡し・ブロックのスナップショット・`try` のロールバックの意味は変えていない（[mutonse.md 2 章](docs/mutonse.md#2-オブジェクトグラフundoredocommit)）。
   - 同じ機械での比較（変更前の develop `4ae58c0` → 変更後）: `array_index_20k` 2.97 秒 → 0.091 秒（対 Perl 297 倍 → 10.8 倍、目標内）、`string_concat_200k` 1.67 秒 → 0.37 秒（対 Perl 113 倍 → 21.8 倍）。`fib30`・`loop_9m` は変わらない。
   - 試験: 保証テスト `tests/concept/cow_no_alias`・`cow_rollback_in_loop`・`cow_block_snapshot`、性能試験 `tests/performance/array_index_40k`・`string_append_400k` を追加。

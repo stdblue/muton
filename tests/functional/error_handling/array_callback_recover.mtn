@@ -1,0 +1,17 @@
+// 目的: muton.array のコールバック内の bail・型エラーが通常の呼び出しと同じように伝わり、try のロールバックと >> recover（ADR-007）が使えること（roadmap Milestone 1.2、ADR-021 2.2）
+// 状態: PASS (v0.2.2)
+import muton.array;
+log { var count = 0; }
+func rec(x) { log.count += 1; if (x == 3) { bail "boom"; } return x; }
+var items = [1, 2, 3, 4];
+try { var a = items >> muton.array:map(rec); stdout << "unreachable" << endl; } recover (e) { stdout << "bail " << e.code << " " << e.message << " " << log.count << endl; }
+stdout << "after try " << log.count << endl;
+var r = items >> muton.array:map(rec) >> recover (e) { return [0]; };
+stdout << "pipe " << r << endl;
+var z = items >> muton.array:find(func (x) { return x > 10; }) >> recover (e) { return e.code; };
+stdout << "find " << z << endl;
+try { items >> muton.array:filter(func (x) { return x; }); } recover (e) { stdout << "filter " << e.code << endl; }
+try { items >> muton.array:any(func (x) { return 1; }); } recover (e) { stdout << "any " << e.code << endl; }
+try { items >> muton.array:map(func (x) { var y = x; }); } recover (e) { stdout << "map_void " << e.code << endl; }
+try { [1, "a"] >> muton.array:sort; } recover (e) { stdout << "sort_mixed " << e.code << endl; }
+try { items >> muton.array:sort_by(func (x) { return [x]; }); } recover (e) { stdout << "sort_key " << e.code << endl; }

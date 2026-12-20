@@ -1,0 +1,9 @@
+bail user.bailed boom 0
+after try 0
+pipe [0]
+find array.not_found
+filter type.mismatch
+any type.mismatch
+map_void type.mismatch
+sort_mixed type.mismatch
+sort_key type.mismatch
