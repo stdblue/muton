@@ -3682,6 +3682,13 @@ impl<'f> ExecContext<'f> {
                     }
                     let new_val = match op {
                         AssignOp::Assign => rhs,
+                        AssignOp::AddAssign if matches!((&rhs, self.memory.get(&path)), (Value::String(_), Some(Value::String(_)))) && !self.type_constraints.contains_key(&path) && !self.funcs.contract_protected_fields.contains_key(&path) => {
+                            if let (Value::String(r), Some(Value::String(cur))) = (&rhs, self.memory.get_mut(&path)) { cur.push_str(r); }
+                            self.deleted_paths.remove(&path);
+                            self.mutated_paths.insert(path.clone());
+                            val_stack.push(Value::Void);
+                            return Ok(());
+                        }
                         _ => {
                             let cur = self.memory.get(&path).cloned().ok_or_else(|| {
                                 RuntimeError::with_code(
@@ -4010,6 +4017,18 @@ impl<'f> ExecContext<'f> {
                             val_stack.push(val);
                         }
                     } else {
+                        // PROTO: borrow the array in place for a plain variable target.
+                        if let (Value::Int(i), ExprKind::Ident(_)) = (&idx_val, &target.as_expr().kind) {
+                            let path = self.resolve_path(target.as_expr())?;
+                            if let Some(Value::Array(elems)) = self.memory.get(&path) {
+                                let i = *i;
+                                if i >= 0 && (i as usize) < elems.len() {
+                                    val_stack.push(elems[i as usize].clone());
+                                    return Ok(());
+                                }
+                                return Err(RuntimeError::new("invalid array index operation"));
+                            }
+                        }
                         frames.push(Frame::IndexAfterArr { idx_val });
                         frames.push(Frame::EvalExpr(target));
                     }
