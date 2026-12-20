@@ -6146,5 +6146,17 @@ try {
             out.stdout,
             "name.undefined,name.undefined,name.undefined,name.undefined,name.undefined,5|0|1|4"
         );
+
+        // 12. A callable parameter can be captured by name (ADR-020 4-1)
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                func outer(f) { return apply(func [f](x) { return f(x) + 1; }, 10); }
+                stdout << outer(func (v) { return v * 2; });
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "21");
     }
 }

@@ -413,6 +413,9 @@ struct BoundarySnapshot {
 enum CapturedItem {
     Value(Value),
     Boundary(BoundarySnapshot),
+    /// A callable received as a parameter of the enclosing frame (ADR-020 4-1, 2026-12-20).
+    /// Lives only for the lambda call, like the lambda itself.
+    Callable(CallableSpec),
 }
 
 /// Callable passed in call/message argument position (ADR-020):
@@ -2029,6 +2032,14 @@ impl<'f> ExecContext<'f> {
                             ),
                         ));
                     }
+                    // ADR-020 4-1 (うぇね決定 2026-12-20): a callable parameter of the enclosing
+                    // frame may be captured by name; it stays a callable (never a `Value`).
+                    if cap_path.len() == 1 {
+                        if let Some(callable) = self.local_callables.get(&cap_path[0]) {
+                            captured_items.push((local_name, CapturedItem::Callable(callable.clone())));
+                            continue;
+                        }
+                    }
                     let raw = cap_path.join(".");
                     if is_non_clonable_builtin(&raw) {
                         return Err(RuntimeError::with_code(
@@ -2343,12 +2354,17 @@ impl<'f> ExecContext<'f> {
         let mut new_name_map = child_name_map;
         // ADR-020: Bind explicit lambda snapshot captures into `__arg.<local_name>`
         for (cap_name, item) in spec.captures {
+            if let CapturedItem::Callable(callable) = item {
+                self.local_callables.insert(cap_name, callable);
+                continue;
+            }
             let local_key = format!("__arg.{cap_name}");
             new_name_map.insert(cap_name, local_key.clone());
             match item {
                 CapturedItem::Value(v) => {
                     self.memory.insert(local_key, v);
                 }
+                CapturedItem::Callable(_) => unreachable!("callable captures are bound above"),
                 CapturedItem::Boundary(snap) => {
                     for (rel, v) in snap.entries {
                         self.memory.insert(format!("{local_key}.{rel}"), v);

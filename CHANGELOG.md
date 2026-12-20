@@ -19,6 +19,7 @@
   - `return` はラムダ自身から抜けます。
   - キャプチャしたパスは生成元ブロックの `[in]` に入ります。そのため、依存辺・`warding` / `unwarded`・`strict var` の規則がそのまま適用されます。
 - **名前付き `func` の引数渡しと中継**: `apply(double, 10)` のように渡せます。受け取った仮引数は `f(x)` で呼べ、別の `func` へそのまま渡すこともできます。
+- **仮引数で受けた callable のキャプチャ `func [f](x) { … }`**（PR #46、ADR-020 4-1）: 囲む `func` の仮引数で受けた関数を、ラムダに取り込めます。取り込んだ関数も変数や戻り値には入れられません。
 - **`:clone` と `muton.clonable`（`Clonable` 契約、`clone_of`）**: `const` / `frozen` なバウンダリーを複製した結果は可変です。`stdin` / `stdout` / `stderr` / `muton.stdio` / `muton.env` / `muton.fs` と `void` は `contract.violation` になります。
 
 #### 不具合修正
@@ -30,9 +31,9 @@
   - `functional/basic/lambda_forms`・`clone_message`、`functional/concurrency/capture_strict_and_unwarded`。
   - `syntax/lambda_*`: 引数位置の制限。
 
-#### 未決（ADR-020 4 章）
-- 仮引数で受けた callable を `[f]` でキャプチャすること（現在は `name.undefined`）。
-- メッセージセレクタ（例 `:len`）を関数の代わりに渡す方式の採否。
+#### 仕様の決定（ADR-020 4 章）
+- メッセージセレクタ渡し（`xs:map(:len)` など）は採用しません。ラムダ式で書いてください。
+- 未決: `var` を付けずに未定義の名前へ代入したときの扱い（ADR-020 4-3）。
 
 ### 性能（v0.2.3 予定）
 - **配列の添字読みと文字列の連結を、長さに比例しない時間にした**（うぇね決定 2026-12-20）。文字列と配列の中身を `Arc` で共有し、書き込むときだけ複製する（値レベルの書き込み時複製）。文字列の `+=` と、`e` が変数を書き換えない `x = x + e` はその場の追記として実行する。値渡し・ブロックのスナップショット・`try` のロールバックの意味は変えていない（[mutonse.md 2 章](docs/mutonse.md#2-オブジェクトグラフundoredocommit)）。

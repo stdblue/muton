@@ -1113,10 +1113,10 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 - `muton.time` の省略可能引数 11 関数の固定長統一（ADR-012）および [#15](https://github.com/stdblue/muton/issues/15)（`const` バウンダリー内メンバー規則）は別タスクで扱う。
 - `muton.array` の高階操作（`map` / `filter` / `reduce` / `sort_by`）は `v0.2.2`（[#42](https://github.com/stdblue/muton/issues/42)）で本 ADR の仕組みを利用して実装する。
 
-### 4. 未決事項（2026-12-20 時点、要判断）
-1. **仮引数で受けた callable のキャプチャ**: `func outer(f) { return apply(func [f](x) { return f(x) + 1; }, 0); }` の `[f]` は現在 `name.undefined` になる。callable は `Value` に入らない（2.2）ため値スナップショットの対象外だが、`v0.2.2` で高階操作を `func` で包むと必要になる。キャプチャリストに callable を許す（寿命はラムダと同じく呼び出しの間だけ）か、禁止して名前付き `func` の中継だけにするかを決める。
-2. **メッセージセレクタ渡し**: roadmap Milestone 1.1 で候補に挙げた「既存のメッセージセレクタを指定する方式」（例: `xs:map(:len)`）は、本 ADR では採否を決めていない。ラムダ式 `func (x) { return x:len; }` で代替できる。
-3. **通常の `func` 内で未宣言の名前への代入**（ラムダ外、既存の挙動）: `func f() { y = 3; }` はエラーにならず、短い名前のまま書き込まれる。ラムダ内は 2.3 のとおり `name.undefined` にした。通常の `func` でも同じ規則にするかを決める。
+### 4. 追加決定と未決事項
+1. **仮引数で受けた callable のキャプチャ — 許可（うぇね決定 2026-12-20）**: `func outer(f) { return apply(func [f](x) { return f(x) + 1; }, 0); }` のように、囲む `func`（またはラムダ）の仮引数で受けた callable を `[f]` でキャプチャできる。callable は `Value` にならず（2.2）、キャプチャしたラムダの呼び出しの間だけ有効で、ラムダ内でも変数・戻り値・バウンダリーへは持ち出せない（`var g = f;` は `name.undefined`）。同じ名前の二重キャプチャは `name.collision`。`v0.2.2` で高階操作を `func` で包む用途を想定する。
+2. **メッセージセレクタ渡し — 不採用（うぇね決定 2026-12-20）**: roadmap Milestone 1.1 で候補に挙げた「既存のメッセージセレクタを指定する方式」（例: `xs:map(:len)`）は採らない。ラムダ式 `func (x) { return x:len; }` で同じことが書けるため、構文を増やさない。
+3. **未定義の名前への `var` なし代入（未決、要判断）**（ラムダ外、既存の挙動）: どこにも宣言されていない名前に `var` なしで代入すると、エラーにならず変数が暗黙に作られる（`func f() { y = 3; }`、`{ z = 5; }`、トップレベルの `w = 5;`）。外側に実在する変数を書き換える場合（`var y = 1; func f() { y = 3; }`）は仕様どおりで、対象外。暗黙に作られた `y` は Block IR では `mutonse.<engine>.<script>.y` への書き込みとして依存が組まれるが、実行時は名前空間外の短い名前 `y` に書かれ、トップレベルからは `name.undefined`、別の `func` からは見える、と一貫しない。ADR-011（宣言は `var` で初期化必須）に合わせて `name.undefined` にするかを決める（破壊的変更）。ラムダ内は 2.3 のとおり `name.undefined` にした。
 
 ### 5. 実装・試験
 - 実装: develop `6da4104`（パーサー・Block IR・実行器・`std/muton/clonable.mtn`）。PR #46 で、未キャプチャ変数への書き込み・メッセージ対象を `name.undefined` にする修正を加えた。

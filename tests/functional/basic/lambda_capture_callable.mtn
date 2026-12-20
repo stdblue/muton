@@ -1,0 +1,20 @@
+// 目的: 仮引数で受けた callable を [f] でラムダに取り込めること、取り込んだ callable も持ち出せないこと（ADR-020 4-1、うぇね決定 2026-12-20）
+// 状態: PASS (v0.2.1)
+func apply(f, x) { return f(x); }
+func map_times10(xs, f) {
+    var out = [];
+    foreach (x in xs) { out:push(apply(func [f](v) { return f(v) * 10; }, x)); }
+    return out;
+}
+var r = map_times10([1, 2, 3], func (v) { return v + 1; });
+stdout << r[0] << " " << r[1] << " " << r[2] << endl;
+func nest(f) { return apply(func [f](a) { return apply(func [f](b) { return f(b) + 100; }, a); }, 1); }
+stdout << nest(func (v) { return v * 7; }) << endl;
+var k = 2;
+func double(n) { return n * 2; }
+func mix(f) { return apply(func [f, k](x) { return f(x) + k; }, 1); }
+stdout << mix(double) << endl;
+func esc(f) { return apply(func [f](x) { var g = f; return 0; }, 1); }
+try { esc(func (v) { return v; }); } recover (e) { stdout << "escape " << e.code << endl; }
+func dup(f) { return apply(func [f, f](x) { return x; }, 1); }
+try { dup(func (v) { return v; }); } recover (e) { stdout << "dup " << e.code << endl; }
