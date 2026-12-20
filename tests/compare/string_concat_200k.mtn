@@ -1,0 +1,5 @@
+// 比較: 文字列連結 20 万回（s = s + "x"）
+import muton.str;
+var s = "";
+for (var i = 0; i < 200000; i += 1) { s = s + "x"; }
+stdout << muton.str:len(s) << endl;

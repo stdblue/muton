@@ -12,6 +12,7 @@
 #   <名前>.in      … 標準入力に流す内容（なければ空）
 # tests/syntax/ 配下は `muton_cli parse` で構文解析のみ行い、.exit と .stderr だけを検査する。
 # N 回のうち 1 回でも不一致なら FAIL（非決定性の検出のため）。
+# fixtures/（取り込み用）と compare/（他言語比較、tests/compare/run.sh で実行）は対象外。
 set -u
 N=3
 BIN=./target/release/muton_cli
@@ -25,8 +26,8 @@ shift $((OPTIND-1))
 targets=("$@"); [ ${#targets[@]} -eq 0 ] && targets=(tests)
 files=()
 for t in "${targets[@]}"; do
-  if [ -d "$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "$t" -name '*.mtn' -not -path '*/fixtures/*' | sort)
-  elif [ -d "tests/$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "tests/$t" -name '*.mtn' -not -path '*/fixtures/*' | sort)
+  if [ -d "$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "$t" -name '*.mtn' -not -path '*/fixtures/*' -not -path '*/compare/*' | sort)
+  elif [ -d "tests/$t" ]; then while IFS= read -r f; do files+=("$f"); done < <(find "tests/$t" -name '*.mtn' -not -path '*/fixtures/*' -not -path '*/compare/*' | sort)
   else files+=("$t"); fi
 done
 
