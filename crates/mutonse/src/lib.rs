@@ -6158,5 +6158,21 @@ try {
             )
             .unwrap();
         assert_eq!(out.stdout, "21");
+
+        // 13. Assignment never declares a variable (ADR-011, ADR-020 4-3)
+        let out = engine
+            .run_source(
+                r#"
+                var y = 1;
+                func set_y(v) { y = v; }
+                func make_local() { t = 3; return t; }
+                set_y(5);
+                try { make_local(); } recover (e) { stdout << e.code << ","; }
+                try { w = 5; } recover (e) { stdout << e.code << ","; }
+                stdout << y;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "name.undefined,name.undefined,5");
     }
 }

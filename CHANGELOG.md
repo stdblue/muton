@@ -10,6 +10,7 @@
 
 #### 破壊的変更（Breaking Changes）
 - **バウンダリーの直接代入を禁止**（ADR-012・ADR-020 2.4）: `var copy = opt;` や `copy = opt;` は `contract.violation` になります。複製するときは `var copy = opt:clone;` と書いてください。配列とプリミティブの代入は、これまでどおり値のコピーです。
+- **宣言していない名前への `var` なし代入を禁止**（ADR-011・ADR-020 4-3、うぇね決定 2026-12-20、PR #46）: `func f() { y = 3; }`、`{ z = 5; }`、トップレベルの `w = 5;` で `y` などがどこにも宣言されていないと、`name.undefined` になります。これまでは暗黙に変数が作られ、作られた場所によって見えたり見えなかったりしていました。`var y = 3;` と宣言してください。外側に実在する変数の書き換えと、既存バウンダリーへのメンバー追加（`o.b = 2;`）はこれまでどおりです。
 - **`func` を式の位置に書けるのは、呼び出しの引数位置だけです**: `var f = func (x) { … };`、`[func (x) { … }]`、`return func (x) { … };` は構文エラーになります。
 
 #### 新機能
@@ -30,10 +31,10 @@
   - `tests/concept/capture_*`: スナップショットの分離、RAW / WAR の順序、独立したキャプチャの並列実行、未キャプチャ変数の Fail-Fast。
   - `functional/basic/lambda_forms`・`clone_message`、`functional/concurrency/capture_strict_and_unwarded`。
   - `syntax/lambda_*`: 引数位置の制限。
+  - `functional/basic/lambda_capture_callable`（callable のキャプチャ）、`concept/failfast_undeclared_assign`（`var` なし代入の禁止）。
 
 #### 仕様の決定（ADR-020 4 章）
 - メッセージセレクタ渡し（`xs:map(:len)` など）は採用しません。ラムダ式で書いてください。
-- 未決: `var` を付けずに未定義の名前へ代入したときの扱い（ADR-020 4-3）。
 
 ### 性能（v0.2.3 予定）
 - **配列の添字読みと文字列の連結を、長さに比例しない時間にした**（うぇね決定 2026-12-20）。文字列と配列の中身を `Arc` で共有し、書き込むときだけ複製する（値レベルの書き込み時複製）。文字列の `+=` と、`e` が変数を書き換えない `x = x + e` はその場の追記として実行する。値渡し・ブロックのスナップショット・`try` のロールバックの意味は変えていない（[mutonse.md 2 章](docs/mutonse.md#2-オブジェクトグラフundoredocommit)）。

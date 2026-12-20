@@ -1286,6 +1286,48 @@ impl<'f> ExecContext<'f> {
         Err(self.lambda_uncaptured_write_error(&name))
     }
 
+    /// True when `path` is a value or a boundary (has members) in the working memory.
+    fn path_defined(&self, path: &str) -> bool {
+        if self.memory.contains_key(path) {
+            return true;
+        }
+        let dot = format!("{path}.");
+        self.memory
+            .range(dot.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&dot))
+    }
+
+    /// ADR-011 / ADR-020 4-3 (うぇね決定 2026-12-20): assignment never declares a variable.
+    /// `x = v` needs `x` declared with `var` / `const` / `define` (or a parameter / capture);
+    /// `a.b = v` needs the boundary `a` to exist. Otherwise the write fails fast with
+    /// `name.undefined` instead of creating a stray short-name key outside the script namespace.
+    fn check_assign_target_declared(&self, path: &str, target: &Expr) -> Result<(), RuntimeError> {
+        if self.path_defined(path) {
+            return Ok(());
+        }
+        match &target.kind {
+            ExprKind::Ident(name) => Err(RuntimeError::with_code(
+                "name.undefined",
+                format!("cannot assign to undeclared variable '{name}' (declare it with 'var')"),
+            )
+            .with_hint(format!("write 'var {name} = ...;' to declare it (ADR-011)"))),
+            _ => {
+                let parent = match path.rfind('.') {
+                    Some(i) => &path[..i],
+                    None => path,
+                };
+                if parent != path && self.path_defined(parent) {
+                    return Ok(());
+                }
+                let raw = extract_member_chain(target)
+                    .map(|p| p.join("."))
+                    .unwrap_or_else(|| path.to_string());
+                Err(self.undefined_var_error(&raw, path))
+            }
+        }
+    }
+
     fn lambda_uncaptured_write_error(&self, name: &str) -> RuntimeError {
         RuntimeError::with_code(
             "name.undefined",
@@ -3007,6 +3049,7 @@ impl<'f> ExecContext<'f> {
                             } else {
                                 let path = self.resolve_path(target)?;
                                 self.check_lambda_assign_target(&path, target)?;
+                                self.check_assign_target_declared(&path, target)?;
                                 self.check_writable(&path)?;
                                 if *op == AssignOp::Assign {
                                     if let Some(snap) = self.try_eval_clone_or_reject_boundary(value)? {

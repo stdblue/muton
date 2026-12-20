@@ -100,6 +100,7 @@ func shout<T : Named> { return muton.str:upper(T.name); }         // 契約で�
 - 明示修飾: `user:muton.serializable.to_text`。`:` の直後の `.` は常に名前空間と解釈されるので、戻り値のフィールドは `obj:msg().field` と書く。
 - `bail` は func の境界を越えて伝わる。`return` は越えない。
 - ラムダ式（v0.2.1、ADR-020）: `apply(func [a, opt.port](x) { return x + a + port; }, 5)`。書けるのは呼び出しの引数位置だけで、変数・配列・戻り値には入れられない。`[...]` に書いた値だけを生成時のコピーとして取り込み、ラムダ内で書き換えても元は変わらない。キャプチャしていない外側変数は読んでも書いても `name.undefined`。名前付き func も `apply(double, 10)` で渡せる。仮引数で受けた関数は `func [f](x) { return f(x); }` で取り込める。セレクタ渡し（`xs:map(:len)`）は無い。
+- 代入は変数を作らない。宣言していない名前に `y = 3;` と書くと `name.undefined`（v0.2.1）。必ず `var y = 3;` で宣言する。
 - バウンダリーを別の変数へ入れるときは `var copy = opt:clone;`。`var copy = opt;` は `contract.violation`。
 
 ## バウンダリー（メモリ空間）
