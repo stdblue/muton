@@ -1,0 +1,3 @@
+name.undefined
+send it as a message (`log:bump(...)`), or wrap it in a top-level func such as `func bump_of(x) { return log:bump(x); }` and pass that (ADR-021)
+[10, 20] 2

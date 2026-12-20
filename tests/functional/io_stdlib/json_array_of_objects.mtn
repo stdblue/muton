@@ -1,0 +1,10 @@
+// 目的: JSON 配列の要素になっているオブジェクトを load_json → to_json で往復しても JSON の形が変わらないこと（KNOWN_ISSUES #29）
+// 状態: FAIL (v0.2.3) — 配列の中のオブジェクトは JSON 文字列のまま配列に入り（native.rs json_node_to_value）、to_json でエスケープされた文字列として書き戻される。対応は JSON 対応の拡充時にライブラリで行う（うぇね決定 2026-12-20）
+import muton.json;
+o { }
+"{\"meta\":{\"n\":2},\"rows\":[{\"age\":30,\"name\":\"a\"},{\"age\":17,\"name\":\"b\"}]}" >> o:load_json;
+stdout << o:to_json << endl;
+// 回避策: 要素ごとに load_json で読み直すと値を取り出せる
+r { }
+o.rows[0] >> r:load_json;
+stdout << r.name << " " << r.age << endl;

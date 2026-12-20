@@ -1,0 +1,13 @@
+// 目的: muton.str の format / format_num / pad_left / pad_right が ADR-021 2.3 どおりに整形し、範囲外・書式不一致・{} と {0} の混在で止まること
+// 状態: PASS (v0.2.2)
+import muton.str;
+import muton.array;
+stdout << (["a", 3.14159, 7] >> muton.str:format("{}: {:.2f} [{:04d}]")) << endl;
+stdout << ([1, 2] >> muton.str:format("{1}-{0}-{1}")) << endl;
+stdout << ([5] >> muton.str:format("{{literal}} {0}")) << endl;
+stdout << muton.str:format_num(2.5, ".3f") << " " << muton.str:format_num(42, "05d") << endl;
+stdout << "[" << muton.str:pad_left("ab", 5, "*") << "] [" << muton.str:pad_right("ab", 5, ".") << "] [" << muton.str:pad_left("abcdef", 3, "*") << "]" << endl;
+stdout << ([[1, "x"], [2, "y"]] >> muton.array:map(func (r) { return r >> muton.str:format("{}={}"); })) << endl;
+try { [1] >> muton.str:format("{2}"); } recover (e) { stdout << "range " << e.code << endl; }
+try { [1, 2] >> muton.str:format("{} {1}"); } recover (e) { stdout << "mix " << e.code << endl; }
+try { ["s"] >> muton.str:format("{:.2f}"); } recover (e) { stdout << "spec " << e.code << endl; }

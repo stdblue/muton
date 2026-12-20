@@ -1,0 +1,9 @@
+// 目的: muton.array:sort_desc / sort_by_desc が降順の安定ソートで、同じキーの要素が元の順番を保つこと。sort_by → reverse では同じキーの順番が逆になること（ADR-021 2.2、うぇね決定 2026-12-20）
+// 状態: PASS (v0.2.3)
+import muton.array;
+var rows = [["a", 2], ["b", 1], ["c", 2], ["d", 3]];
+stdout << (rows >> muton.array:sort_by_desc(func (r) { return r[1]; })) << endl;
+stdout << (rows >> muton.array:sort_by(func (r) { return r[1]; }) >> muton.array:reverse) << endl;
+stdout << ([3, 1.5, 2, 3] >> muton.array:sort_desc) << " " << (["b", "a", "c"] >> muton.array:sort_desc) << " " << ([] >> muton.array:sort_desc) << endl;
+try { [1, "a"] >> muton.array:sort_desc; } recover (e) { stdout << "mixed " << e.code << endl; }
+try { rows >> muton.array:sort_by_desc(func (r) { var k = r[1]; }); } recover (e) { stdout << "void " << e.code << endl; }

@@ -59,6 +59,9 @@ pub struct FuncRegistry {
     pub last_ir: Option<IrProgram>,
     /// Latest IR program recorded per boundary path (module full name or script namespace).
     pub boundary_irs: BTreeMap<String, IrProgram>,
+    /// Full paths of boundaries declared with `name { ... }` (including empty ones), registered
+    /// before execution so `o.b = v` can add a member to an empty boundary (ADR-020 4-3).
+    pub declared_boundaries: BTreeSet<String>,
     /// Fields protected by contracts attached to object declarations (ADR-016):
     /// `full_field_path -> optional required type name` (cannot be `:delete`d; writes checked against type).
     pub contract_protected_fields: BTreeMap<String, Option<String>>,
@@ -1288,7 +1291,7 @@ impl<'f> ExecContext<'f> {
 
     /// True when `path` is a value or a boundary (has members) in the working memory.
     fn path_defined(&self, path: &str) -> bool {
-        if self.memory.contains_key(path) {
+        if self.memory.contains_key(path) || self.funcs.declared_boundaries.contains(path) {
             return true;
         }
         let dot = format!("{path}.");
@@ -3006,6 +3009,31 @@ impl<'f> ExecContext<'f> {
                                 ));
                             } else {
                                 let val = self.memory.get(&path).cloned().ok_or_else(|| {
+                                    if let Some((owner, fname)) = path.rsplit_once('.') {
+                                        if self
+                                            .funcs
+                                            .module_funcs
+                                            .contains_key(&(owner.to_string(), fname.to_string()))
+                                        {
+                                            // ADR-021 2.5: a boundary's own func is not a callable value.
+                                            let raw = extract_member_chain(expr)
+                                                .map(|p| p.join("."))
+                                                .unwrap_or_else(|| path.clone());
+                                            let owner = raw
+                                                .rsplit_once('.')
+                                                .map(|(o, _)| o.to_string())
+                                                .unwrap_or_else(|| owner.to_string());
+                                            return RuntimeError::with_code(
+                                                "name.undefined",
+                                                format!(
+                                                    "'{raw}' is a func of a boundary and cannot be used as a value or passed as a callable"
+                                                ),
+                                            )
+                                            .with_hint(format!(
+                                                "send it as a message (`{owner}:{fname}(...)`), or wrap it in a top-level func such as `func {fname}_of(x) {{ return {owner}:{fname}(x); }}` and pass that (ADR-021)"
+                                            ));
+                                        }
+                                    }
                                     RuntimeError::with_code(
                                         "name.undefined",
                                         format!("undefined object '{path}'"),
@@ -5804,7 +5832,7 @@ impl<'f> ExecContext<'f> {
                     .collect();
                 Ok(Value::array(out))
             }
-            "sort" => {
+            "sort" | "sort_desc" => {
                 check_arity(1)?;
                 let arr = get_array(0)?;
                 let mut keyed: Vec<(Value, Value)> = arr
@@ -5812,10 +5840,15 @@ impl<'f> ExecContext<'f> {
                     .map(|v| (v.clone(), v.clone()))
                     .collect();
                 validate_sort_keys(&keyed)?;
-                keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
+                // Stable in both directions: equal keys keep their original order (ADR-021 2.2).
+                if selector == "sort_desc" {
+                    keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(b, a));
+                } else {
+                    keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
+                }
                 Ok(Value::array(keyed.into_iter().map(|(_, v)| v).collect()))
             }
-            "sort_by" => {
+            "sort_by" | "sort_by_desc" => {
                 check_arity(2)?;
                 let arr = get_array(0)?;
                 let cb = get_callable(1)?.clone();
@@ -5825,13 +5858,17 @@ impl<'f> ExecContext<'f> {
                     if matches!(key, Value::Void) {
                         return Err(RuntimeError::with_code(
                             "type.mismatch",
-                            "muton.array:sort_by: key function returned void",
+                            format!("muton.array:{selector}: key function returned void"),
                         ));
                     }
                     keyed.push((key, item.clone()));
                 }
                 validate_sort_keys(&keyed)?;
-                keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
+                if selector == "sort_by_desc" {
+                    keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(b, a));
+                } else {
+                    keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
+                }
                 Ok(Value::array(keyed.into_iter().map(|(_, v)| v).collect()))
             }
             other => Err(RuntimeError::with_code(

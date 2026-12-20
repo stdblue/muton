@@ -326,6 +326,7 @@ var port = muton.env:get("PORT")
   - **オブジェクト宣言への直接付与**: `logger : Streamable { ... }` や `public user : UserSchema, Serializable { ... }` のようにバウンダリー定義自体に契約を付与できる。構築完了時に L1・L5 のみで即時検証し、実行中も必須フィールドの `:delete` や契約違反の型代入を `contract.violation` で即座に拒否する（`try` / `recover` 内では自動ロールバック）。
   - **ジェネリクス関数制約**: `func read<T : Countable> { ... }` では L1・L5 に加え、呼び出し側スコープの独立 `func<T>`（L2〜L4）による後付け拡張も充足対象として認める。
   - なお、未使用の型キーワード `accessor` は廃止され、通常の識別子として利用可能（`type_keyword` はプリミティブ 5 型に純化）。
+  - 型キーワード（`integer` / `float` / `string` / `bool` / `array`）は、`.` の後ろのメンバー名としては使える（`o.string`、`o.array = [1];`、`muton.array`）。JSON のキーを `load_json` で読んだ値も `o.string` で読める。`var string = 1;` のような宣言（バウンダリーの中を含む）には使えない（[ADR-021](design-decisions.md) 2.6）。
 - **軽量ラムダ式と明示スナップショットキャプチャ（[ADR-020](design-decisions.md)）**:
   - 構文: `func [cap1, opt.port](params) [: ret] { ... }`（キャプチャなしは `func (x) { ... }` または `func [](x) { ... }`）。`func` を省略したアロー構文（`[]() => {}` / `(x) => expr`）は、返り値の暗黙性・曖昧さを避けて ADR-007 の明示 `return` と構文の一貫性を保つため不採用（[ADR-021](design-decisions.md)）。
   - 配置制約: **関数呼び出し・メッセージ呼び出しの引数位置にのみ**記述可能（変数代入・配列・戻り値・`ObjectGraph`・`public`・`:serialize`・gRPC/Wasm には保持しない）。名前付き `func` 識別子も同様に引数渡し・中継渡しできる。

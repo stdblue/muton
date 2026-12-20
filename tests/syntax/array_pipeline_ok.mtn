@@ -1,0 +1,8 @@
+// 目的: muton.array の高階操作を >> で連鎖し、ラムダ・名前付き func を渡す書き方が構文として通ること（ADR-021）
+// 状態: PASS (v0.2.2)
+import muton.array;
+import muton.str;
+func double(x) { return x * 2; }
+var lim = 1;
+var s = [1, 2, 3] >> muton.array:filter(func [lim](x) { return x > lim; }) >> muton.array:map(double) >> muton.array:reduce(0, func (a, x) { return a + x; });
+var t = [s] >> muton.str:format("{:04d}");

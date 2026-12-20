@@ -1,0 +1,11 @@
+// 目的: バウンダリーの中の func（log.bump）は callable として渡せず name.undefined で止まり、ヒントに回避策が出ること。トップレベルの func で包めば渡せて、書き込みも反映されること（ADR-021 2.5、うぇね決定 2026-12-20）
+// 状態: PASS (v0.2.3)
+import muton.array;
+log {
+    var count = 0;
+    func bump(x) { count += 1; return x * 10; }
+}
+func bump_log(x) { return log:bump(x); }
+try { var a = [1, 2] >> muton.array:map(log.bump); } recover (e) { stdout << e.code << endl; stdout << e.hint << endl; }
+var b = [1, 2] >> muton.array:map(bump_log);
+stdout << b << " " << log.count << endl;
