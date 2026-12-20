@@ -201,8 +201,10 @@ pub fn lower_to_ir_with_warding(
     script_id: &str,
     file_warding: Option<SpaceKind>,
 ) -> IrProgram {
+    // ADR-022: statements and non-constant initializers inside boundary declarations run.
+    let program = crate::boundary_init::desugar_boundary_bodies(program);
     let mut builder = IrBuilder::new(engine_id.to_string(), script_id.to_string(), file_warding);
-    builder.lower_program(program);
+    builder.lower_program(&program);
     builder.finish()
 }
 

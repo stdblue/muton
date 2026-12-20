@@ -15,3 +15,9 @@ tests/load/many_blocks_2000.mtn                                 # 20 v0.4.0 CoW 
 # 仕様の拡充待ち（v0.2.2 確認、2026-12-20）
 tests/functional/io_stdlib/json_array_of_objects.mtn            # 29 JSON 対応の拡充時にライブラリで対応
 tests/functional/basic/empty_boundary_index_and_func_write.mtn  # 30 空のバウンダリーへの添字代入・func 内代入
+
+# 言語機能の棚卸しで見つかった障害（2026-12-20、develop 5bd02b8）
+tests/functional/basic/array_count_message.mtn                  # 32 配列への :count が 1 を返す
+tests/functional/basic/boundary_func_sibling_call.mtn           # 33 バウンダリー内 func から兄弟 func を短い名前で呼べない
+tests/syntax/nested_func_decl_message.mtn                       # 34 入れ子の func 宣言がラムダのエラー文になる
+tests/functional/basic/typed_boundary_member_write.mtn          # 35 型を宣言したメンバーへの別の型の代入が通る

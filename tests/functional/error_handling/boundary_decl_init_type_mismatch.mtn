@@ -1,0 +1,4 @@
+// 目的: 型を宣言したバウンダリーのメンバーに、初期値の式で別の型が入ると停止すること（ADR-022）
+// 状態: PASS
+a { var s:string = 1 + 1; }
+stdout << "unreachable" << endl;

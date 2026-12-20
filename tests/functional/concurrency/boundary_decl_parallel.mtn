@@ -1,0 +1,6 @@
+// 目的: 別々のバウンダリー宣言の中の文は並列に実行され、結果はどちらも反映されること（ADR-022）
+// 状態: PASS
+import muton.time;
+a { var x = 0; muton.time:sleep_ms(300); x = 1; }
+b { var y = 0; muton.time:sleep_ms(300); y = 2; }
+stdout << a.x + b.y << endl;

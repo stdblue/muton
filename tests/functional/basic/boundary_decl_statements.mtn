@@ -1,0 +1,16 @@
+// 目的: バウンダリー宣言の中の文（代入・if・for・出力・入れ子・開き直し）が実行されること（ADR-022、旧: 黙って捨てられていた）
+// 状態: PASS
+app {
+    var n = 0;
+    var xs = [];
+    n = 5;
+    if (n > 3) { n += 1; }
+    for (var i = 0; i < 3; i += 1) { xs:push(i); }
+    stdout << "init app" << endl;
+    cfg {
+        var port = 80;
+        port += 1;
+    }
+}
+app { n += 10; }
+stdout << app.n << " " << app.xs << " " << app.cfg.port << endl;

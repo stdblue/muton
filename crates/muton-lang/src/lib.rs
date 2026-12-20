@@ -1,5 +1,6 @@
 pub mod alias;
 pub mod ast;
+pub mod boundary_init;
 pub mod header;
 pub mod ir;
 pub mod lexer;

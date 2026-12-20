@@ -154,6 +154,9 @@ pub fn run_program_with_origin(
         let mut shared_ns_to_mark = Vec::new();
         let mut const_to_mark = Vec::new();
         let mut strict_to_mark = Vec::new();
+        let mut deferred_init: BTreeSet<String> = BTreeSet::new();
+        let mut init_consts: Vec<((String, String), Vec<String>)> = Vec::new();
+        let mut init_types: Vec<((String, String), Vec<(String, String)>)> = Vec::new();
         {
             let g = graph.read().expect("object graph poisoned");
             for m in &ir.modules {
@@ -164,12 +167,44 @@ pub fn run_program_with_origin(
                 if m.is_shared {
                     shared_ns_to_mark.push(m.full_name());
                 }
+                // ADR-022: a declaration with a synthesized initializer func writes its members
+                // when that func runs; `const` marking for those members (and for the whole
+                // boundary of a `const` declaration) is deferred until the initializer returns.
+                let init_func = m
+                    .funcs
+                    .iter()
+                    .find(|f| {
+                        f.name
+                            .starts_with(muton_lang::boundary_init::BOUNDARY_INIT_PREFIX)
+                    })
+                    .map(|f| f.name.clone());
+                let init_key = init_func.as_ref().map(|f| (m.full_name(), f.clone()));
+                let mut deferred_consts: Vec<String> = Vec::new();
+                let mut deferred_types: Vec<(String, String)> = Vec::new();
                 if m.is_const {
-                    const_to_mark.push(m.full_name());
+                    if init_key.is_some() {
+                        deferred_consts.push(m.full_name());
+                    } else {
+                        const_to_mark.push(m.full_name());
+                    }
                 }
                 for v in &m.vars {
-                    if v.is_const {
-                        const_to_mark.push(v.path.clone());
+                    let static_init = v
+                        .init_expr
+                        .as_ref()
+                        .is_none_or(muton_lang::boundary_init::is_static_init_expr);
+                    if !static_init {
+                        deferred_init.insert(v.path.clone());
+                    }
+                    if let (Some(_), Some(t)) = (&init_key, &v.explicit_type) {
+                        deferred_types.push((v.path.clone(), t.clone()));
+                    }
+                    if v.is_const || m.is_const {
+                        if init_key.is_some() && (m.is_const || !static_init) {
+                            deferred_consts.push(v.path.clone());
+                        } else if v.is_const {
+                            const_to_mark.push(v.path.clone());
+                        }
                     }
                     if v.is_strict {
                         strict_to_mark.push(v.path.clone());
@@ -198,7 +233,11 @@ pub fn run_program_with_origin(
                                 })
                             });
                         let has_static_init = resolved.is_some();
-                        let init_val = resolved.unwrap_or(Value::Int(0));
+                        // ADR-022: members initialized by the boundary initializer start from
+                        // the zero value of their declared (or inferred) type.
+                        let init_val = resolved.unwrap_or_else(|| {
+                            placeholder_for(v.explicit_type.as_deref(), &v.inferred_type)
+                        });
                         if let Some(expected) = &v.explicit_type {
                             if has_static_init
                                 && !crate::executor::value_matches_type(&init_val, expected)
@@ -215,6 +254,10 @@ pub fn run_program_with_origin(
                         init_changes.insert(v.path.clone(), init_val);
                     }
                 }
+                if let Some(key) = init_key {
+                    init_consts.push((key.clone(), deferred_consts));
+                    init_types.push((key, deferred_types));
+                }
             }
 
             // ADR-016: Immediately verify contracts attached to object declarations (L1 + L5 only)
@@ -228,6 +271,11 @@ pub fn run_program_with_origin(
                 for cp in &const_to_mark {
                     check_consts.insert(cp.clone());
                 }
+                for (_, paths) in &init_consts {
+                    for cp in paths {
+                        check_consts.insert(cp.clone());
+                    }
+                }
                 let reg = funcs.read().expect("func registry poisoned");
                 for m in &ir.modules {
                     if m.contracts.is_empty() {
@@ -235,16 +283,26 @@ pub fn run_program_with_origin(
                     }
                     let ns = m.full_name();
                     for contract_path in &m.contracts {
-                        crate::executor::verify_contract_against(
+                        crate::executor::verify_contract_against_deferred(
                             &reg,
                             &check_mem,
                             &check_consts,
+                            &deferred_init,
                             &ns,
                             contract_path,
                             false,
                         )?;
                     }
                 }
+            }
+        }
+        {
+            let mut reg = funcs.write().expect("func registry poisoned");
+            for (key, paths) in init_consts {
+                reg.boundary_init_consts.insert(key, paths);
+            }
+            for (key, types) in init_types {
+                reg.boundary_init_types.insert(key, types);
             }
         }
         // Record contract-protected required fields into FuncRegistry for runtime protection (ADR-016)
@@ -562,6 +620,29 @@ pub fn run_program_with_origin(
         attached_deletes: all_deleted,
         attached_freezes: all_freezes,
     })
+}
+
+/// Zero value used for a boundary member until its initializer runs (ADR-022).
+fn placeholder_for(explicit: Option<&str>, inferred: &muton_lang::ir::InferredType) -> Value {
+    use muton_lang::ir::InferredType;
+    let by_name = |t: &str| match t {
+        "float" => Some(Value::Float(0.0)),
+        "string" => Some(Value::str(String::new())),
+        "bool" => Some(Value::Bool(false)),
+        "array" => Some(Value::array(Vec::new())),
+        "integer" => Some(Value::Int(0)),
+        _ => None,
+    };
+    if let Some(v) = explicit.and_then(by_name) {
+        return v;
+    }
+    match inferred {
+        InferredType::Float => Value::Float(0.0),
+        InferredType::String => Value::str(String::new()),
+        InferredType::Bool => Value::Bool(false),
+        InferredType::Array => Value::array(Vec::new()),
+        _ => Value::Int(0),
+    }
 }
 
 fn eval_const_init_expr(expr: &Expr) -> Option<Value> {

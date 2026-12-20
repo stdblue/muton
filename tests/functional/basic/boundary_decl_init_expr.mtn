@@ -1,0 +1,13 @@
+// 目的: バウンダリー宣言の中の初期値の式が評価されること（ADR-022、旧: 黙って 0 になっていた）
+// 状態: PASS
+func three { return 3; }
+var base = 10;
+calc {
+    var x = 2 * 3;
+    var s:string = "x" + "y";
+    var arr = [1, 1 + 1];
+    var from_outer = base * 2;
+    var from_func = three();
+    var lit = 7;
+}
+stdout << calc.x << " " << calc.s << " " << calc.arr << " " << calc.from_outer << " " << calc.from_func << " " << calc.lit << endl;
