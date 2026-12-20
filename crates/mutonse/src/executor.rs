@@ -385,9 +385,10 @@ pub const MAX_CALL_DEPTH: usize = 16_384;
 const ARG_RANGE_START: &str = "__arg.";
 const ARG_RANGE_END: &str = "__arg/";
 
+#[derive(Clone)]
 enum FuncRef<'f> {
     Borrowed(&'f FuncDecl),
-    Owned(Box<FuncDecl>),
+    Owned(std::rc::Rc<FuncDecl>),
 }
 
 impl<'f> FuncRef<'f> {
@@ -407,12 +408,39 @@ struct BoundarySnapshot {
     consts: Vec<String>,
 }
 
+/// Snapshot item captured by a lightweight lambda expression (ADR-020).
+#[derive(Clone)]
+enum CapturedItem {
+    Value(Value),
+    Boundary(BoundarySnapshot),
+}
+
+/// Callable passed in call/message argument position (ADR-020):
+/// either a lightweight lambda with explicit snapshot captures or a named `func`.
+#[derive(Clone)]
+struct CallableSpec {
+    func: std::rc::Rc<FuncDecl>,
+    captures: Vec<(String, CapturedItem)>,
+    origin_boundary: Option<String>,
+    is_lambda: bool,
+}
+
+fn is_non_clonable_builtin(path: &str) -> bool {
+    matches!(
+        path,
+        "stdin" | "stdout" | "stderr" | "muton.stdio" | "muton.env" | "muton.fs"
+    )
+}
+
 struct CallSpec<'f> {
     func: FuncRef<'f>,
     target_binding: Option<(Option<String>, String)>,
     origin_boundary: Option<String>,
+    captures: Vec<(String, CapturedItem)>,
+    is_lambda: bool,
     args: Vec<Value>,
     arg_boundaries: Vec<Option<BoundarySnapshot>>,
+    arg_callables: Vec<Option<CallableSpec>>,
 }
 
 enum DispatchOutcome<'f> {
@@ -431,6 +459,7 @@ struct SavedCallState {
     prev_arg_local_func_origins: Vec<((String, String), String)>,
     prev_arg_local_includes: Vec<(String, String)>,
     prev_has_arg_local_funcs: bool,
+    prev_local_callables: HashMap<String, CallableSpec>,
     prev_arg_consts: Vec<String>,
     prev_arg_frozens: Vec<String>,
     prev_arg_mutated: Vec<String>,
@@ -471,6 +500,7 @@ struct RollbackSnapshot {
     local_module_func_origins: HashMap<(String, String), String>,
     local_loaded_includes: HashMap<String, String>,
     has_arg_local_funcs: bool,
+    local_callables: HashMap<String, CallableSpec>,
     eof_hit: bool,
     current_span: Option<Span>,
 }
@@ -656,6 +686,7 @@ pub fn execute_direct_message(
         local_module_func_origins: HashMap::new(),
         local_loaded_includes: HashMap::new(),
         has_arg_local_funcs: false,
+        local_callables: HashMap::new(),
         target_alias: None,
         module_scope: None,
         funcs,
@@ -805,6 +836,7 @@ pub fn execute_block(
         local_module_func_origins: HashMap::new(),
         local_loaded_includes: HashMap::new(),
         has_arg_local_funcs: false,
+        local_callables: HashMap::new(),
         target_alias: None,
         module_scope: None,
         funcs,
@@ -1115,12 +1147,15 @@ enum Frame<'a, 'f> {
         idx_val: Value,
     },
     CallArgs {
-        func: &'f FuncDecl,
+        func: FuncRef<'f>,
         origin: Option<String>,
+        captures: Vec<(String, CapturedItem)>,
+        is_lambda: bool,
         args: ExprList<'a>,
         idx: usize,
         values: Vec<Value>,
         boundaries: Vec<Option<BoundarySnapshot>>,
+        callables: Vec<Option<CallableSpec>>,
     },
     MsgArgs {
         target_path: String,
@@ -1130,6 +1165,7 @@ enum Frame<'a, 'f> {
         idx: usize,
         values: Vec<Value>,
         boundaries: Vec<Option<BoundarySnapshot>>,
+        callables: Vec<Option<CallableSpec>>,
     },
     MsgValueFallback {
         selector: String,
@@ -1163,6 +1199,8 @@ struct ExecContext<'f> {
     local_loaded_includes: HashMap<String, String>,
     /// True if any function-local `__arg.*` entry was inserted into `local_module_funcs`/`local_loaded_includes`
     has_arg_local_funcs: bool,
+    /// Callable arguments bound in the current function frame (ADR-020; never stored in `ObjectGraph`)
+    local_callables: HashMap<String, CallableSpec>,
     /// Generic `<T>` target binding inside a standalone `func Name<T>` (e.g. `("T", "SampleB")`)
     target_alias: Option<(String, String)>,
     /// Module scope inside a module-scoped `func` (e.g. `Some("SampleA")`)
@@ -1505,6 +1543,7 @@ impl<'f> ExecContext<'f> {
             local_module_func_origins: child_module_func_origins,
             local_loaded_includes: self.local_loaded_includes.clone(),
             has_arg_local_funcs: self.has_arg_local_funcs,
+            local_callables: HashMap::new(),
             target_alias: None,
             module_scope: None,
             funcs: self.funcs,
@@ -1651,6 +1690,7 @@ impl<'f> ExecContext<'f> {
             local_module_func_origins: self.local_module_func_origins.clone(),
             local_loaded_includes: self.local_loaded_includes.clone(),
             has_arg_local_funcs: self.has_arg_local_funcs,
+            local_callables: self.local_callables.clone(),
             eof_hit: self.eof_hit,
             current_span: self.current_span,
         })
@@ -1678,18 +1718,57 @@ impl<'f> ExecContext<'f> {
         self.local_module_func_origins = snap.local_module_func_origins;
         self.local_loaded_includes = snap.local_loaded_includes;
         self.has_arg_local_funcs = snap.has_arg_local_funcs;
+        self.local_callables = snap.local_callables;
         self.eof_hit = snap.eof_hit;
         self.current_span = snap.current_span;
     }
 
-    /// If `expr` refers to a memory boundary (no scalar entry at `path`, but has child keys
-    /// under `{path}.`), capture a value-copied `BoundarySnapshot` (ADR-012, #16).
-    fn try_capture_boundary(&self, expr: &Expr) -> Option<BoundarySnapshot> {
-        if !matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Member { .. }) {
-            return None;
+    /// Resolve a dot-separated identifier chain using the same rules as `resolve_path`.
+    fn resolve_parts_path(&self, parts: &[String]) -> String {
+        let raw = parts.join(".");
+        if let Some((alias, bound_target)) = &self.target_alias {
+            if raw == *alias {
+                return bound_target.clone();
+            }
+            let alias_dot = format!("{alias}.");
+            if let Some(rest) = raw.strip_prefix(&alias_dot) {
+                return format!("{bound_target}.{rest}");
+            }
         }
-        let path = self.resolve_path(expr).ok()?;
-        if self.memory.contains_key(&path) {
+        if parts.len() == 1 {
+            let name = &parts[0];
+            if let Some(mapped) = self.name_map.get(name) {
+                if mapped.starts_with(ARG_RANGE_START) {
+                    return mapped.clone();
+                }
+            }
+            if let Some(mod_ns) = &self.module_scope {
+                let candidate = format!("{mod_ns}.{name}");
+                if self.memory.contains_key(&candidate) {
+                    return candidate;
+                }
+            }
+            if let Some(mapped) = self.name_map.get(name) {
+                return mapped.clone();
+            }
+            return name.clone();
+        }
+        if let Some(rest) = raw.strip_prefix("this.") {
+            if let Some(prefix) = &self.engine_prefix {
+                return format!("{prefix}.{rest}");
+            }
+        }
+        if let Some(first) = parts.first() {
+            if let Some(mapped) = self.name_map.get(first) {
+                return format!("{mapped}.{}", parts[1..].join("."));
+            }
+        }
+        raw
+    }
+
+    /// Capture a boundary snapshot at `path` (if it has no scalar entry, only child keys).
+    fn capture_boundary_at(&self, path: &str, preserve_consts: bool) -> Option<BoundarySnapshot> {
+        if self.memory.contains_key(path) {
             return None;
         }
         let start = format!("{path}.");
@@ -1699,7 +1778,8 @@ impl<'f> ExecContext<'f> {
         for (k, v) in self.memory.range(start..end) {
             if let Some(rel) = k.strip_prefix(&format!("{path}.")) {
                 entries.push((rel.to_string(), v.clone()));
-                if crate::object_graph::path_or_ancestor_in(&self.const_paths, k) {
+                if preserve_consts && crate::object_graph::path_or_ancestor_in(&self.const_paths, k)
+                {
                     consts.push(rel.to_string());
                 }
             }
@@ -1708,6 +1788,296 @@ impl<'f> ExecContext<'f> {
             None
         } else {
             Some(BoundarySnapshot { entries, consts })
+        }
+    }
+
+    /// If `expr` refers to a memory boundary (no scalar entry at `path`, but has child keys
+    /// under `{path}.`), capture a value-copied `BoundarySnapshot` (ADR-012, #16).
+    fn try_capture_boundary(&self, expr: &Expr) -> Option<BoundarySnapshot> {
+        if !matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Member { .. }) {
+            return None;
+        }
+        let path = self.resolve_path(expr).ok()?;
+        self.capture_boundary_at(&path, true)
+    }
+
+    /// Capture a boundary passed directly or via explicit `:clone` (mutable copy per ADR-012/ADR-020).
+    fn try_capture_boundary_or_clone(&self, expr: &Expr) -> Result<Option<BoundarySnapshot>, RuntimeError> {
+        if let ExprKind::Message {
+            target,
+            qualifier: None,
+            selector,
+            args,
+        } = &expr.kind
+        {
+            if selector == "clone" && args.is_empty() {
+                if let Some(parts) = extract_member_chain(target) {
+                    let raw = parts.join(".");
+                    if is_non_clonable_builtin(&raw) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!("ContractViolation: '{raw}' is not Clonable (ADR-020)"),
+                        ));
+                    }
+                    let path = self.resolve_parts_path(&parts);
+                    if is_non_clonable_builtin(&path) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!("ContractViolation: '{path}' is not Clonable (ADR-020)"),
+                        ));
+                    }
+                    if let Some(snap) = self.capture_boundary_at(&path, false) {
+                        return Ok(Some(snap));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        Ok(self.try_capture_boundary(expr))
+    }
+
+    /// Handle assignment / variable initialization RHS for `Clonable` (`:clone`) and
+    /// reject direct boundary assignment without `:clone` (ADR-012, ADR-020).
+    fn try_eval_clone_or_reject_boundary(
+        &self,
+        expr: &Expr,
+    ) -> Result<Option<BoundarySnapshot>, RuntimeError> {
+        if let ExprKind::Message {
+            target,
+            qualifier: None,
+            selector,
+            args,
+        } = &expr.kind
+        {
+            if selector == "clone" && args.is_empty() {
+                if let Some(parts) = extract_member_chain(target) {
+                    let raw = parts.join(".");
+                    if is_non_clonable_builtin(&raw) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!("ContractViolation: '{raw}' is not Clonable (ADR-020)"),
+                        ));
+                    }
+                    let path = self.resolve_parts_path(&parts);
+                    if is_non_clonable_builtin(&path) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!("ContractViolation: '{path}' is not Clonable (ADR-020)"),
+                        ));
+                    }
+                    if let Some(snap) = self.capture_boundary_at(&path, false) {
+                        return Ok(Some(snap));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        if matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Member { .. }) {
+            if let Ok(path) = self.resolve_path(expr) {
+                if self.capture_boundary_at(&path, true).is_some() {
+                    return Err(RuntimeError::with_code(
+                        "contract.violation",
+                        format!(
+                            "ContractViolation: boundary '{path}' cannot be assigned directly; use ':clone' (ADR-012, ADR-020)"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Store a cloned `BoundarySnapshot` into `dest`, clearing any stale keys/frozen state.
+    fn store_cloned_boundary(
+        &mut self,
+        dest: &str,
+        snap: BoundarySnapshot,
+        is_const: bool,
+        is_strict: bool,
+        hint: Option<&[String]>,
+    ) -> Result<(), RuntimeError> {
+        let is_local = dest.starts_with(ARG_RANGE_START);
+        let dest_dot = format!("{dest}.");
+        let stale_keys: Vec<String> = self
+            .memory
+            .keys()
+            .filter(|k| *k == dest || k.starts_with(&dest_dot))
+            .cloned()
+            .collect();
+        for k in stale_keys {
+            self.memory.remove(&k);
+            if !is_local {
+                self.mutated_paths.remove(&k);
+                self.deleted_paths.insert(k);
+            }
+        }
+        self.frozen_paths
+            .retain(|k| k != dest && !k.starts_with(&dest_dot));
+        self.const_paths
+            .retain(|k| k != dest && !k.starts_with(&dest_dot));
+
+        for (rel, v) in snap.entries {
+            let full = format!("{dest}.{rel}");
+            self.memory.insert(full.clone(), v);
+            if !is_local {
+                self.deleted_paths.remove(&full);
+                self.mutated_paths.insert(full);
+            }
+        }
+        if is_const {
+            self.const_paths.insert(dest.to_string());
+        }
+        if let Some(hint_parts) = hint {
+            let expected = hint_parts.join(".");
+            if self.funcs.contracts.contains_key(&expected) {
+                verify_contract_against(
+                    self.funcs,
+                    &self.memory,
+                    &self.const_paths,
+                    dest,
+                    hint_parts,
+                    true,
+                )?;
+            } else {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!(
+                        "TypeError: '{dest}' expects type '{expected}', got cloned boundary object"
+                    ),
+                ));
+            }
+        }
+        if is_strict && !is_local {
+            self.strict_paths.insert(dest.to_string());
+        }
+        if !is_local {
+            self.ext_map_valid = false;
+        }
+        Ok(())
+    }
+
+    /// Capture a callable argument (lambda expression or named `func` identifier) (ADR-020).
+    fn try_capture_callable(&self, expr: &Expr) -> Result<Option<CallableSpec>, RuntimeError> {
+        match &expr.kind {
+            ExprKind::Lambda {
+                captures,
+                params,
+                return_type,
+                body,
+            } => {
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                let mut captured_items: Vec<(String, CapturedItem)> =
+                    Vec::with_capacity(captures.len());
+                for cap_path in captures {
+                    let local_name = cap_path
+                        .last()
+                        .ok_or_else(|| {
+                            RuntimeError::with_code("name.undefined", "empty capture path")
+                        })?
+                        .clone();
+                    if !seen.insert(local_name.clone()) {
+                        return Err(RuntimeError::with_code(
+                            "name.collision",
+                            format!(
+                                "duplicate capture local name '{local_name}' in lambda expression (ADR-020)"
+                            ),
+                        ));
+                    }
+                    if params.iter().any(|p| p.name == local_name) {
+                        return Err(RuntimeError::with_code(
+                            "name.collision",
+                            format!(
+                                "lambda parameter '{local_name}' collides with captured name '{local_name}' (ADR-020)"
+                            ),
+                        ));
+                    }
+                    let raw = cap_path.join(".");
+                    if is_non_clonable_builtin(&raw) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!("ContractViolation: '{raw}' is not Clonable and cannot be captured (ADR-020)"),
+                        ));
+                    }
+                    let full_path = self.resolve_parts_path(cap_path);
+                    if is_non_clonable_builtin(&full_path) {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!("ContractViolation: '{full_path}' is not Clonable and cannot be captured (ADR-020)"),
+                        ));
+                    }
+                    if let Some(val) = self.memory.get(&full_path) {
+                        if matches!(val, Value::Void) {
+                            if let Some(snap) = self.capture_boundary_at(&full_path, true) {
+                                captured_items.push((local_name, CapturedItem::Boundary(snap)));
+                            } else {
+                                return Err(RuntimeError::with_code(
+                                    "contract.violation",
+                                    format!(
+                                        "ContractViolation: void value '{raw}' is not Clonable and cannot be captured (ADR-020)"
+                                    ),
+                                ));
+                            }
+                        } else {
+                            captured_items.push((local_name, CapturedItem::Value(val.clone())));
+                        }
+                    } else if let Some(snap) = self.capture_boundary_at(&full_path, true) {
+                        captured_items.push((local_name, CapturedItem::Boundary(snap)));
+                    } else {
+                        return Err(self.undefined_var_error(&local_name, &full_path));
+                    }
+                }
+                let decl = FuncDecl {
+                    visibility: Visibility::Private,
+                    modifiers: BlockModifiers::default(),
+                    name: "<lambda>".to_string(),
+                    target_param: None,
+                    target_contract: None,
+                    params: params.clone(),
+                    return_type: return_type.clone(),
+                    body: body.clone(),
+                    span: expr.span,
+                };
+                Ok(Some(CallableSpec {
+                    func: std::rc::Rc::new(decl),
+                    captures: captured_items,
+                    origin_boundary: None,
+                    is_lambda: true,
+                }))
+            }
+            ExprKind::Ident(name) => {
+                if let Some(spec) = self.local_callables.get(name) {
+                    return Ok(Some(spec.clone()));
+                }
+                if matches!(name.as_str(), "endl" | "stdout" | "stderr" | "stdin") {
+                    return Ok(None);
+                }
+                if self.target_alias.as_ref().is_some_and(|(a, _)| a == name) {
+                    return Ok(None);
+                }
+                if let Ok(resolved) = self.resolve_path(expr) {
+                    let resolved_dot = format!("{resolved}.");
+                    if self.memory.contains_key(&resolved)
+                        || self.memory.keys().any(|k| k.starts_with(&resolved_dot))
+                    {
+                        return Ok(None);
+                    }
+                }
+                if let Some(func) = self
+                    .funcs
+                    .resolve_global_ref(name, "_")
+                    .map_err(|e| RuntimeError::with_code("message.ambiguous", e))?
+                {
+                    let origin = self.funcs.script_func_origins.get(&func.name).cloned();
+                    return Ok(Some(CallableSpec {
+                        func: std::rc::Rc::new(func.clone()),
+                        captures: Vec::new(),
+                        origin_boundary: origin,
+                        is_lambda: false,
+                    }));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1768,12 +2138,25 @@ impl<'f> ExecContext<'f> {
         let mut contract_checks: Vec<(String, Vec<String>)> = Vec::new();
         for (i, (param, val)) in decl.params.iter().zip(spec.args.iter()).enumerate() {
             let local_key = format!("__arg.{}", param.name);
+            let is_callable = spec
+                .arg_callables
+                .get(i)
+                .is_some_and(Option::is_some);
             let is_boundary = spec
                 .arg_boundaries
                 .get(i)
                 .is_some_and(Option::is_some);
             if let Some(hint) = &param.type_hint {
                 let expected = hint.join(".");
+                if is_callable {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "TypeError: parameter '{}' of func '{}' expects type '{}', got callable",
+                            param.name, decl.name, expected
+                        ),
+                    ));
+                }
                 if self.funcs.contracts.contains_key(&expected) {
                     if !is_boundary {
                         return Err(RuntimeError::with_code(
@@ -1808,25 +2191,34 @@ impl<'f> ExecContext<'f> {
         }
 
         let origin_ref = spec.origin_boundary.as_deref();
-        let reuse_ext_map = match origin_ref {
-            None => true,
-            Some(orig) => self.origin_boundary.as_deref() == Some(orig) && self.ext_map_valid,
-        };
-        let (prev_external_name_map, prev_ext_map_valid, child_name_map) = if reuse_ext_map {
-            (None, self.ext_map_valid, self.external_name_map.clone())
-        } else {
-            let orig = origin_ref.expect("Some checked above");
-            let new_ext = build_static_name_map(
-                &self.memory,
-                &self.engine_id,
-                orig,
-                &self.funcs.engine_roots,
-            );
-            let child_nm = new_ext.clone();
-            let prev_ext = std::mem::replace(&mut self.external_name_map, new_ext);
+        let (prev_external_name_map, prev_ext_map_valid, child_name_map) = if spec.is_lambda {
+            // ADR-020: Lambdas start with an isolated empty name map so uncaptured
+            // outer variables fail fast with `name.undefined`.
+            let prev_ext = std::mem::replace(&mut self.external_name_map, HashMap::new());
             let prev_valid = self.ext_map_valid;
-            self.ext_map_valid = true;
-            (Some(prev_ext), prev_valid, child_nm)
+            self.ext_map_valid = false;
+            (Some(prev_ext), prev_valid, HashMap::new())
+        } else {
+            let reuse_ext_map = match origin_ref {
+                None => true,
+                Some(orig) => self.origin_boundary.as_deref() == Some(orig) && self.ext_map_valid,
+            };
+            if reuse_ext_map {
+                (None, self.ext_map_valid, self.external_name_map.clone())
+            } else {
+                let orig = origin_ref.expect("Some checked above");
+                let new_ext = build_static_name_map(
+                    &self.memory,
+                    &self.engine_id,
+                    orig,
+                    &self.funcs.engine_roots,
+                );
+                let child_nm = new_ext.clone();
+                let prev_ext = std::mem::replace(&mut self.external_name_map, new_ext);
+                let prev_valid = self.ext_map_valid;
+                self.ext_map_valid = true;
+                (Some(prev_ext), prev_valid, child_nm)
+            }
         };
 
         // A func defined by an auto-variable include (`__arg.<name>`, ADR-015 5.6-4) operates on
@@ -1909,9 +2301,33 @@ impl<'f> ExecContext<'f> {
                     .any(|k| k.0.starts_with(ARG_RANGE_START));
         }
 
+        let prev_local_callables = std::mem::take(&mut self.local_callables);
         let mut new_name_map = child_name_map;
+        // ADR-020: Bind explicit lambda snapshot captures into `__arg.<local_name>`
+        for (cap_name, item) in spec.captures {
+            let local_key = format!("__arg.{cap_name}");
+            new_name_map.insert(cap_name, local_key.clone());
+            match item {
+                CapturedItem::Value(v) => {
+                    self.memory.insert(local_key, v);
+                }
+                CapturedItem::Boundary(snap) => {
+                    for (rel, v) in snap.entries {
+                        self.memory.insert(format!("{local_key}.{rel}"), v);
+                    }
+                    for rel in snap.consts {
+                        self.const_paths.insert(format!("{local_key}.{rel}"));
+                    }
+                }
+            }
+        }
         let mut arg_boundaries = spec.arg_boundaries;
+        let mut arg_callables = spec.arg_callables;
         for (i, (param, val)) in decl.params.iter().zip(spec.args.into_iter()).enumerate() {
+            if let Some(callable) = arg_callables.get_mut(i).and_then(Option::take) {
+                self.local_callables.insert(param.name.clone(), callable);
+                continue;
+            }
             let local_key = format!("__arg.{}", param.name);
             new_name_map.insert(param.name.clone(), local_key.clone());
             let b_snap = arg_boundaries.get_mut(i).and_then(Option::take);
@@ -1940,6 +2356,7 @@ impl<'f> ExecContext<'f> {
             prev_arg_local_func_origins,
             prev_arg_local_includes,
             prev_has_arg_local_funcs,
+            prev_local_callables,
             prev_arg_consts,
             prev_arg_frozens,
             prev_arg_mutated,
@@ -1954,9 +2371,12 @@ impl<'f> ExecContext<'f> {
             prev_in_func: self.in_func,
             prev_in_nested_block: self.in_nested_block,
             prev_origin_boundary: {
-                let new_origin = spec
-                    .origin_boundary
-                    .or_else(|| self.origin_boundary.clone());
+                let new_origin = if spec.is_lambda {
+                    None
+                } else {
+                    spec.origin_boundary
+                        .or_else(|| self.origin_boundary.clone())
+                };
                 std::mem::replace(&mut self.origin_boundary, new_origin)
             },
             prev_target_alias: std::mem::replace(&mut self.target_alias, target_alias),
@@ -1992,15 +2412,11 @@ impl<'f> ExecContext<'f> {
                 f.return_type.clone(),
                 StmtList::Borrowed(&f.body),
             ),
-            FuncRef::Owned(f) => {
-                let FuncDecl {
-                    name,
-                    return_type,
-                    body,
-                    ..
-                } = *f;
-                (name, return_type, StmtList::Owned(std::rc::Rc::new(body)))
-            }
+            FuncRef::Owned(f) => (
+                f.name.clone(),
+                f.return_type.clone(),
+                StmtList::Owned(std::rc::Rc::new(f.body.clone())),
+            ),
         };
 
         frames.push(Frame::CallReturn {
@@ -2059,6 +2475,7 @@ impl<'f> ExecContext<'f> {
             self.local_loaded_includes.insert(k, v);
         }
         self.has_arg_local_funcs = saved.prev_has_arg_local_funcs;
+        self.local_callables = saved.prev_local_callables;
 
         for (k, v) in saved.prev_args {
             self.memory.insert(k, v);
@@ -2533,6 +2950,13 @@ impl<'f> ExecContext<'f> {
                             } else {
                                 let path = self.resolve_path(target)?;
                                 self.check_writable(&path)?;
+                                if *op == AssignOp::Assign {
+                                    if let Some(snap) = self.try_eval_clone_or_reject_boundary(value)? {
+                                        self.store_cloned_boundary(&path, snap, false, false, None)?;
+                                        val_stack.push(Value::Void);
+                                        return Ok(());
+                                    }
+                                }
                                 // v0.2.3: `x = x + e` runs as `x += e` so that a string held
                                 // only by `x` is appended in place (O(len(e)) instead of
                                 // copying `x`). Only when `e` cannot change `x` (no call,
@@ -2735,10 +3159,29 @@ impl<'f> ExecContext<'f> {
                             });
                             frames.push(Frame::EvalExpr(mk_expr(index)));
                         }
+                        ExprKind::Lambda { .. } => {
+                            return Err(RuntimeError::with_code(
+                                "syntax.invalid_lambda",
+                                "lambda expressions are only allowed in call argument positions (ADR-020)",
+                            ));
+                        }
                         ExprKind::Call { callee, args } => {
-                            let mut matched = None;
+                            let mut matched: Option<(
+                                FuncRef<'f>,
+                                Option<String>,
+                                Vec<(String, CapturedItem)>,
+                                bool,
+                            )> = None;
                             if let ExprKind::Ident(func_name) = &callee.kind {
-                                if let Some(func) = self
+                                if let Some(callable) = self.local_callables.get(func_name).cloned()
+                                {
+                                    matched = Some((
+                                        FuncRef::Owned(callable.func),
+                                        callable.origin_boundary,
+                                        callable.captures,
+                                        callable.is_lambda,
+                                    ));
+                                } else if let Some(func) = self
                                     .funcs
                                     .resolve_global_ref(func_name, "_")
                                     .map_err(|e| RuntimeError::with_code("message.ambiguous", e))?
@@ -2748,19 +3191,27 @@ impl<'f> ExecContext<'f> {
                                         .script_func_origins
                                         .get(&func.name)
                                         .cloned();
-                                    matched = Some((func, origin));
+                                    matched = Some((
+                                        FuncRef::Borrowed(func),
+                                        origin,
+                                        Vec::new(),
+                                        false,
+                                    ));
                                 }
                             }
-                            if let Some((func, origin)) = matched {
+                            if let Some((func, origin, captures, is_lambda)) = matched {
                                 if args.is_empty() {
                                     self.push_call_frame(
                                         frames,
                                         CallSpec {
-                                            func: FuncRef::Borrowed(func),
+                                            func,
                                             target_binding: None,
                                             origin_boundary: origin,
+                                            captures,
+                                            is_lambda,
                                             args: Vec::new(),
                                             arg_boundaries: Vec::new(),
+                                            arg_callables: Vec::new(),
                                         },
                                     )?;
                                 } else {
@@ -2768,23 +3219,49 @@ impl<'f> ExecContext<'f> {
                                     frames.push(Frame::CallArgs {
                                         func,
                                         origin,
+                                        captures,
+                                        is_lambda,
                                         args: mk_exprs(args),
                                         idx: 1,
                                         values: Vec::with_capacity(args.len()),
                                         boundaries: Vec::with_capacity(args.len()),
+                                        callables: Vec::with_capacity(args.len()),
                                     });
-                                    if let Some(snap) = self.try_capture_boundary(first.as_expr()) {
+                                    if let Some(callable) =
+                                        self.try_capture_callable(first.as_expr())?
+                                    {
                                         val_stack.push(Value::Void);
-                                        if let Some(Frame::CallArgs { boundaries, .. }) =
-                                            frames.last_mut()
-                                        {
-                                            boundaries.push(Some(snap));
-                                        }
-                                    } else {
-                                        if let Some(Frame::CallArgs { boundaries, .. }) =
-                                            frames.last_mut()
+                                        if let Some(Frame::CallArgs {
+                                            boundaries,
+                                            callables,
+                                            ..
+                                        }) = frames.last_mut()
                                         {
                                             boundaries.push(None);
+                                            callables.push(Some(callable));
+                                        }
+                                    } else if let Some(snap) =
+                                        self.try_capture_boundary_or_clone(first.as_expr())?
+                                    {
+                                        val_stack.push(Value::Void);
+                                        if let Some(Frame::CallArgs {
+                                            boundaries,
+                                            callables,
+                                            ..
+                                        }) = frames.last_mut()
+                                        {
+                                            boundaries.push(Some(snap));
+                                            callables.push(None);
+                                        }
+                                    } else {
+                                        if let Some(Frame::CallArgs {
+                                            boundaries,
+                                            callables,
+                                            ..
+                                        }) = frames.last_mut()
+                                        {
+                                            boundaries.push(None);
+                                            callables.push(None);
                                         }
                                         frames.push(Frame::EvalExpr(first));
                                     }
@@ -2827,19 +3304,43 @@ impl<'f> ExecContext<'f> {
                                         idx: 1,
                                         values: Vec::with_capacity(args.len()),
                                         boundaries: Vec::with_capacity(args.len()),
+                                        callables: Vec::with_capacity(args.len()),
                                     });
-                                    if let Some(snap) = self.try_capture_boundary(first.as_expr()) {
+                                    if let Some(callable) =
+                                        self.try_capture_callable(first.as_expr())?
+                                    {
                                         val_stack.push(Value::Void);
-                                        if let Some(Frame::MsgArgs { boundaries, .. }) =
-                                            frames.last_mut()
-                                        {
-                                            boundaries.push(Some(snap));
-                                        }
-                                    } else {
-                                        if let Some(Frame::MsgArgs { boundaries, .. }) =
-                                            frames.last_mut()
+                                        if let Some(Frame::MsgArgs {
+                                            boundaries,
+                                            callables,
+                                            ..
+                                        }) = frames.last_mut()
                                         {
                                             boundaries.push(None);
+                                            callables.push(Some(callable));
+                                        }
+                                    } else if let Some(snap) =
+                                        self.try_capture_boundary_or_clone(first.as_expr())?
+                                    {
+                                        val_stack.push(Value::Void);
+                                        if let Some(Frame::MsgArgs {
+                                            boundaries,
+                                            callables,
+                                            ..
+                                        }) = frames.last_mut()
+                                        {
+                                            boundaries.push(Some(snap));
+                                            callables.push(None);
+                                        }
+                                    } else {
+                                        if let Some(Frame::MsgArgs {
+                                            boundaries,
+                                            callables,
+                                            ..
+                                        }) = frames.last_mut()
+                                        {
+                                            boundaries.push(None);
+                                            callables.push(None);
                                         }
                                         frames.push(Frame::EvalExpr(first));
                                     }
@@ -3138,8 +3639,43 @@ impl<'f> ExecContext<'f> {
                         },
                     }?;
                     if let Some(expr_ref) = init_ref {
-                        frames.push(Frame::VarDeclStore { decl, idx });
-                        frames.push(Frame::EvalExpr(expr_ref));
+                        if let Some(snap) =
+                            self.try_eval_clone_or_reject_boundary(expr_ref.as_expr())?
+                        {
+                            let (b_name, b_hint, is_const, is_strict) = {
+                                let d = decl.as_decl();
+                                let b = &d.bindings[idx];
+                                (b.name.clone(), b.type_hint.clone(), d.is_const, d.is_strict)
+                            };
+                            let path = if self.in_func {
+                                let local = format!("__arg.{b_name}");
+                                self.name_map.insert(b_name.clone(), local.clone());
+                                local
+                            } else {
+                                match self.name_map.get(&b_name) {
+                                    Some(p) => p.clone(),
+                                    None => {
+                                        let local = format!("__arg.{b_name}");
+                                        self.name_map.insert(b_name.clone(), local.clone());
+                                        local
+                                    }
+                                }
+                            };
+                            self.store_cloned_boundary(
+                                &path,
+                                snap,
+                                is_const,
+                                is_strict,
+                                b_hint.as_deref(),
+                            )?;
+                            frames.push(Frame::VarDeclNext {
+                                decl,
+                                idx: idx + 1,
+                            });
+                        } else {
+                            frames.push(Frame::VarDeclStore { decl, idx });
+                            frames.push(Frame::EvalExpr(expr_ref));
+                        }
                     }
                     Ok(())
                 }
@@ -3870,6 +4406,7 @@ impl<'f> ExecContext<'f> {
                                 idx: 1,
                                 values,
                                 boundaries: vec![None],
+                                callables: vec![None],
                             });
                             frames.push(Frame::EvalExpr(first));
                         } else {
@@ -3897,12 +4434,15 @@ impl<'f> ExecContext<'f> {
                         values.push(piped);
                         if let Some(first) = args.get(0) {
                             frames.push(Frame::CallArgs {
-                                func,
+                                func: FuncRef::Borrowed(func),
                                 origin,
+                                captures: Vec::new(),
+                                is_lambda: false,
                                 args,
                                 idx: 1,
                                 values,
                                 boundaries: vec![None],
+                                callables: vec![None],
                             });
                             frames.push(Frame::EvalExpr(first));
                         } else {
@@ -3912,8 +4452,11 @@ impl<'f> ExecContext<'f> {
                                     func: FuncRef::Borrowed(func),
                                     target_binding: None,
                                     origin_boundary: origin,
+                                    captures: Vec::new(),
+                                    is_lambda: false,
                                     args: values,
                                     arg_boundaries: Vec::new(),
+                                    arg_callables: Vec::new(),
                                 },
                             )?;
                         }
@@ -3942,8 +4485,11 @@ impl<'f> ExecContext<'f> {
                                 func: FuncRef::Borrowed(func),
                                 target_binding: None,
                                 origin_boundary: origin,
+                                captures: Vec::new(),
+                                is_lambda: false,
                                 args: vec![piped],
                                 arg_boundaries: Vec::new(),
+                                arg_callables: Vec::new(),
                             },
                         )?;
                     }
@@ -4083,33 +4629,61 @@ impl<'f> ExecContext<'f> {
                 Frame::CallArgs {
                     func,
                     origin,
+                    captures,
+                    is_lambda,
                     args,
                     idx,
                     mut values,
                     mut boundaries,
+                    mut callables,
                 } => {
                     values.push(val_stack.pop().unwrap_or(Value::Void));
                     if let Some(next) = args.get(idx) {
-                        if let Some(snap) = self.try_capture_boundary(next.as_expr()) {
-                            boundaries.push(Some(snap));
+                        if let Some(callable) = self.try_capture_callable(next.as_expr())? {
+                            boundaries.push(None);
+                            callables.push(Some(callable));
                             val_stack.push(Value::Void);
                             frames.push(Frame::CallArgs {
                                 func,
                                 origin,
+                                captures,
+                                is_lambda,
                                 args,
                                 idx: idx + 1,
                                 values,
                                 boundaries,
+                                callables,
                             });
-                        } else {
-                            boundaries.push(None);
+                        } else if let Some(snap) =
+                            self.try_capture_boundary_or_clone(next.as_expr())?
+                        {
+                            boundaries.push(Some(snap));
+                            callables.push(None);
+                            val_stack.push(Value::Void);
                             frames.push(Frame::CallArgs {
                                 func,
                                 origin,
+                                captures,
+                                is_lambda,
                                 args,
                                 idx: idx + 1,
                                 values,
                                 boundaries,
+                                callables,
+                            });
+                        } else {
+                            boundaries.push(None);
+                            callables.push(None);
+                            frames.push(Frame::CallArgs {
+                                func,
+                                origin,
+                                captures,
+                                is_lambda,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                                callables,
                             });
                             frames.push(Frame::EvalExpr(next));
                         }
@@ -4117,11 +4691,14 @@ impl<'f> ExecContext<'f> {
                         self.push_call_frame(
                             frames,
                             CallSpec {
-                                func: FuncRef::Borrowed(func),
+                                func,
                                 target_binding: None,
                                 origin_boundary: origin,
+                                captures,
+                                is_lambda,
                                 args: values,
                                 arg_boundaries: boundaries,
+                                arg_callables: callables,
                             },
                         )?;
                     }
@@ -4135,11 +4712,13 @@ impl<'f> ExecContext<'f> {
                     idx,
                     mut values,
                     mut boundaries,
+                    mut callables,
                 } => {
                     values.push(val_stack.pop().unwrap_or(Value::Void));
                     if let Some(next) = args.get(idx) {
-                        if let Some(snap) = self.try_capture_boundary(next.as_expr()) {
-                            boundaries.push(Some(snap));
+                        if let Some(callable) = self.try_capture_callable(next.as_expr())? {
+                            boundaries.push(None);
+                            callables.push(Some(callable));
                             val_stack.push(Value::Void);
                             frames.push(Frame::MsgArgs {
                                 target_path,
@@ -4149,9 +4728,14 @@ impl<'f> ExecContext<'f> {
                                 idx: idx + 1,
                                 values,
                                 boundaries,
+                                callables,
                             });
-                        } else {
-                            boundaries.push(None);
+                        } else if let Some(snap) =
+                            self.try_capture_boundary_or_clone(next.as_expr())?
+                        {
+                            boundaries.push(Some(snap));
+                            callables.push(None);
+                            val_stack.push(Value::Void);
                             frames.push(Frame::MsgArgs {
                                 target_path,
                                 qualifier,
@@ -4160,6 +4744,20 @@ impl<'f> ExecContext<'f> {
                                 idx: idx + 1,
                                 values,
                                 boundaries,
+                                callables,
+                            });
+                        } else {
+                            boundaries.push(None);
+                            callables.push(None);
+                            frames.push(Frame::MsgArgs {
+                                target_path,
+                                qualifier,
+                                selector,
+                                args,
+                                idx: idx + 1,
+                                values,
+                                boundaries,
+                                callables,
                             });
                             frames.push(Frame::EvalExpr(next));
                         }
@@ -4173,6 +4771,7 @@ impl<'f> ExecContext<'f> {
                             DispatchOutcome::Value(v) => val_stack.push(v),
                             DispatchOutcome::Call(mut spec) => {
                                 spec.arg_boundaries = boundaries;
+                                spec.arg_callables = callables;
                                 self.push_call_frame(frames, spec)?;
                             }
                         }
@@ -4186,6 +4785,16 @@ impl<'f> ExecContext<'f> {
                 } => {
                     let val = val_stack.pop().unwrap_or(Value::Void);
                     if qualifier_none && args_empty {
+                        if selector == "clone" {
+                            if matches!(val, Value::Void) {
+                                return Err(RuntimeError::with_code(
+                                    "contract.violation",
+                                    "ContractViolation: void value is not Clonable (ADR-020)",
+                                ));
+                            }
+                            val_stack.push(val);
+                            return Ok(());
+                        }
                         if matches!(
                             selector.as_str(),
                             "integer" | "float" | "string" | "bool" | "array" | "accessor"
@@ -4408,8 +5017,11 @@ impl<'f> ExecContext<'f> {
                     func: FuncRef::Borrowed(func),
                     target_binding: Some((alias, prefix)),
                     origin_boundary: origin,
+                    captures: Vec::new(),
+                    is_lambda: false,
                     args: args.to_vec(),
                     arg_boundaries: Vec::new(),
+                    arg_callables: Vec::new(),
                 }));
             }
             if let Some(native_fn) = self.funcs.natives.get(&qual_ns, selector) {
@@ -4446,11 +5058,14 @@ impl<'f> ExecContext<'f> {
                 .or_else(|| self.funcs.module_func_origins.get(&l1_key))
                 .cloned();
             return Ok(DispatchOutcome::Call(CallSpec {
-                func: FuncRef::Owned(Box::new(func)),
+                func: FuncRef::Owned(std::rc::Rc::new(func)),
                 target_binding: Some((None, prefix)),
                 origin_boundary: origin,
+                captures: Vec::new(),
+                is_lambda: false,
                 args: args.to_vec(),
                 arg_boundaries: Vec::new(),
+                arg_callables: Vec::new(),
             }));
         }
         if let Some(func) = self.funcs.module_funcs.get(&l1_key) {
@@ -4463,8 +5078,11 @@ impl<'f> ExecContext<'f> {
                 func: FuncRef::Borrowed(func),
                 target_binding: Some((None, prefix)),
                 origin_boundary: origin,
+                captures: Vec::new(),
+                is_lambda: false,
                 args: args.to_vec(),
                 arg_boundaries: Vec::new(),
+                arg_callables: Vec::new(),
             }));
         }
         if let Some(native_fn) = self.funcs.natives.get(&prefix, selector) {
@@ -4502,8 +5120,11 @@ impl<'f> ExecContext<'f> {
                 func: FuncRef::Borrowed(func),
                 target_binding: Some((alias, prefix)),
                 origin_boundary: origin,
+                captures: Vec::new(),
+                is_lambda: false,
                 args: args.to_vec(),
                 arg_boundaries: Vec::new(),
+                arg_callables: Vec::new(),
             }));
         }
 
@@ -4653,6 +5274,31 @@ impl<'f> ExecContext<'f> {
                 &self.frozen_paths,
                 &prefix,
             )),
+            "clone" if args.is_empty() => {
+                if is_non_clonable_builtin(&prefix) {
+                    return Err(RuntimeError::with_code(
+                        "contract.violation",
+                        format!("ContractViolation: '{prefix}' is not Clonable (ADR-020)"),
+                    ));
+                }
+                match self.memory.get(&prefix) {
+                    Some(Value::Void) => {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!("ContractViolation: void value at '{prefix}' is not Clonable (ADR-020)"),
+                        ));
+                    }
+                    Some(v) => v.clone(),
+                    None => {
+                        return Err(RuntimeError::with_code(
+                            "contract.violation",
+                            format!(
+                                "ContractViolation: boundary '{prefix}' cannot be cloned as a scalar expression; assign it with 'var copy = {prefix}:clone;' (ADR-012, ADR-020)"
+                            ),
+                        ));
+                    }
+                }
+            }
             "ir" => match self.funcs.ir_for_boundary(&prefix, &self.engine_id) {
                 Some(ir) => Value::str(format!("{ir}")),
                 None => {
@@ -4896,7 +5542,8 @@ pub(crate) fn verify_contract_against(
                             | "serialize"
                             | "freeze"
                             | "unfreeze"
-                            | "is_frozen",
+                            | "is_frozen"
+                            | "clone",
                         0
                     ) | ("delete" | "push" | "restore", 1)
                 );

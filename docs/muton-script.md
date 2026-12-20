@@ -326,6 +326,10 @@ var port = muton.env:get("PORT")
   - **オブジェクト宣言への直接付与**: `logger : Streamable { ... }` や `public user : UserSchema, Serializable { ... }` のようにバウンダリー定義自体に契約を付与できる。構築完了時に L1・L5 のみで即時検証し、実行中も必須フィールドの `:delete` や契約違反の型代入を `contract.violation` で即座に拒否する（`try` / `recover` 内では自動ロールバック）。
   - **ジェネリクス関数制約**: `func read<T : Countable> { ... }` では L1・L5 に加え、呼び出し側スコープの独立 `func<T>`（L2〜L4）による後付け拡張も充足対象として認める。
   - なお、未使用の型キーワード `accessor` は廃止され、通常の識別子として利用可能（`type_keyword` はプリミティブ 5 型に純化）。
+- **軽量ラムダ式と明示スナップショットキャプチャ（[ADR-020](design-decisions.md)）**:
+  - 構文: `func [cap1, opt.port](params) [: ret] { ... }`（キャプチャなしは `func (x) { ... }` または `func [](x) { ... }`）。
+  - 配置制約: **関数呼び出し・メッセージ呼び出しの引数位置にのみ**記述可能（変数代入・配列・戻り値・`ObjectGraph`・`public`・`:serialize`・gRPC/Wasm には保持しない）。名前付き `func` 識別子も同様に引数渡し・中継渡しできる。
+  - 分離規則: `[cap]` で明示した値・バウンダリーのみ生成時にスナップショット複製して取り込む（未キャプチャの外側変数は `name.undefined` で Fail-Fast）。ローカル再代入は外側へ伝搬せず、`return` はラムダ自身からのみ抜ける。
 
 ### 5.5 トランザクショナル動的エラー回復（`try` / `retry` / `recover` / `bail`）
 - `muton` は `throw exception` による大域ジャンプや例外型階層（`Throwable`）を持たない。通常スクリプト実行（非 REPL）において**唯一発生する自動ロールバック機構**であり、エラー発生時は必ず**ブロック実行前のクリーンな状態へロールバック**した上で、回復修飾子が付与されている場合のみ `recover` ブロックを実行する（詳細は [ADR-010](design-decisions.md)）：

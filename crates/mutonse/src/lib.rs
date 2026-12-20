@@ -5941,4 +5941,187 @@ try {
             "unexpected undefined func error display: {msg2}"
         );
     }
+
+    #[test]
+    fn v021_lambda_capture_and_clonable_adr020() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        // 1. Explicit value capture + local reassignment does not propagate back to outer var
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var a = 10;
+                var r = apply(func [a](x) {
+                    a = a + 100;
+                    return x + a;
+                }, 5);
+                stdout << r << "|" << a;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "115|10");
+
+        // 2. Uncaptured outer variable fails fast with name.undefined
+        let err = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var secret = 42;
+                try {
+                    var r = apply(func (x) { return x + secret; }, 1);
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(err.stdout, "name.undefined");
+
+        // 3. Boundary capture [opt] and member path capture [opt.port] + duplicate local name rejection
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                opt { var port = 8080; }
+                var r1 = apply(func [opt](x) {
+                    opt.port = 9999;
+                    return x + opt.port;
+                }, 1);
+                var r2 = apply(func [opt.port](x) {
+                    return x + port;
+                }, 2);
+                stdout << r1 << "|" << r2 << "|" << opt.port;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "10000|8082|8080");
+
+        let dup = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var port = 1;
+                opt { var port = 2; }
+                try {
+                    var r = apply(func [port, opt.port](x) { return x + port; }, 0);
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(dup.stdout, "name.collision");
+
+        // 4. Named `func` passing & callable relay (and lambda `return` does not return from caller)
+        let out = engine
+            .run_source(
+                r#"
+                func double(n) { return n * 2; }
+                func apply(f, x) { return f(x); }
+                func wrap(f, x) {
+                    var y = apply(f, x);
+                    return y + 1;
+                }
+                var r1 = apply(double, 10);
+                var r2 = wrap(double, 10);
+                var r3 = wrap(func (n) { return n + 5; }, 10);
+                stdout << r1 << "|" << r2 << "|" << r3;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "20|21|16");
+
+        // 5. Snapshot ordering: lambda captures value before subsequent block writes
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var base = 1;
+                { var r = apply(func [base](x) { return x + base; }, 10); stdout << r; }
+                { base = 50; }
+                stdout << "|" << base;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "11|50");
+
+        // 6. `muton.clonable`: `:clone` on primitives & boundaries (mutable copy from const/frozen)
+        let out = engine
+            .run_source(
+                r#"
+                import muton.clonable;
+                const DEFAULT_OPT {
+                    var port = 8080;
+                    var host = "localhost";
+                }
+                var opt = DEFAULT_OPT:clone;
+                opt.port = 9000;
+                opt:freeze;
+                var opt2 = opt:clone;
+                opt2.port = 7000;
+                var n = 42;
+                var n2 = n:clone;
+                n2 = 99;
+                stdout << DEFAULT_OPT.port << "|" << opt.port << "|" << opt2.port << "|" << n << "|" << n2;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "8080|9000|7000|42|99");
+
+        // 7. Direct boundary assignment without `:clone` fails fast with contract.violation
+        let out = engine
+            .run_source(
+                r#"
+                opt { var port = 8080; }
+                try {
+                    var copy = opt;
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "contract.violation");
+
+        // 8. Non-Clonable built-ins fail fast with contract.violation
+        for expr in ["stdin:clone", "stdout:clone", "stderr:clone", "muton.env:clone", "muton.fs:clone"] {
+            let src = format!(
+                "try {{ var x = {expr}; }} recover (e) {{ stdout << e.code; }}"
+            );
+            let out = engine.run_source(&src).unwrap();
+            assert_eq!(out.stdout, "contract.violation", "expr={expr}");
+        }
+
+        // 9. `Clonable` contract satisfaction via L5 `:clone`
+        let out = engine
+            .run_source(
+                r#"
+                import muton.clonable;
+                func check_clonable<T : Clonable>() { return true; }
+                cfg { var v = 1; }
+                stdout << cfg:check_clonable();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "true");
+
+        // 10. Direct scalar `:clone` on a boundary expression (not assignment) is rejected cleanly
+        let out = engine
+            .run_source(
+                r#"
+                import muton.clonable;
+                cfg { var v = 1; }
+                try {
+                    stdout << cfg:clone;
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "contract.violation");
+    }
 }

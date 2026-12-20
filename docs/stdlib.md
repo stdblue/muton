@@ -31,6 +31,14 @@
 - **組み込みメッセージ**: `:freeze`, `:unfreeze`, `:is_frozen`
 - **提供 `func<T : Freezable>`**: `toggle_freeze`
 
+### `muton.clonable`（[clonable.mtn](../std/muton/clonable.mtn)）
+オブジェクト／値のスナップショット複製契約を提供します（[ADR-012](design-decisions.md)・[ADR-020](design-decisions.md)）。
+
+- **契約**: `Clonable { func clone; }`
+- **組み込みメッセージ**: `:clone`（`const` / `frozen` なバウンダリーの複製は可変な新規バウンダリーを返す。`void`・`stdin`・`stdout`・`stderr`・`muton.stdio`・`muton.env`・`muton.fs` は `contract.violation` で拒否）
+- **提供 `func<T : Clonable>`**: `clone_of`
+- バウンダリーの直接代入（`var copy = obj;`）は拒否され、明示的な `:clone`（`var copy = obj:clone;`）が必要です。
+
 ### `muton.json`（[json.mtn](../std/muton/json.mtn)）
 `muton` の `{ ... }` を JSON リテラルと混同させないため、JSON 変換は独立ライブラリとして提供されます。また、外部 JSON の `null` 値はコア `null` を使わず `muton.json.NULL` に隔離されます（[ADR-011](design-decisions.md)）。
 

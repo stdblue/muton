@@ -912,4 +912,73 @@ q:restore("target/test.bin");
             "name.collision"
         );
     }
+
+    #[test]
+    fn v021_parse_and_ir_lambda_explicit_capture_adr020() {
+        // Accepted lambda forms in call / message argument positions
+        let prog = parse(
+            r#"
+            var a = 10;
+            opt { var port = 8080; }
+            var r = apply(func [a, opt.port](x) : integer { return x + a + port; }, 5);
+            var r2 = apply(func (x) { return x * 2; }, 5);
+            var r3 = apply(func [](x) { return x + 1; }, 5);
+            var r4 = obj:map(func [a](x) { return x + a; });
+            "#,
+        )
+        .unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s_lam");
+        // Block for `var r = apply(func [a, opt.port]...` must record captured paths as `[in]`
+        let apply_block = ir
+            .blocks
+            .iter()
+            .find(|b| b.init_vars.iter().any(|v| v.name == "r"))
+            .expect("expected block initializing r");
+        assert!(
+            apply_block
+                .inputs
+                .iter()
+                .any(|p| p == "mutonse.eng0.s_lam.a"),
+            "inputs={:?}",
+            apply_block.inputs
+        );
+        assert!(
+            apply_block
+                .inputs
+                .iter()
+                .any(|p| p == "mutonse.eng0.s_lam.opt.port"),
+            "inputs={:?}",
+            apply_block.inputs
+        );
+
+        // Lambda body side effects (calling a global func that mutates a boundary) merge into enclosing block
+        let prog_fx = parse(
+            r#"
+            counter { var n = 0; }
+            func bump() { counter.n += 1; }
+            func run_cb(f) { f(1); }
+            { run_cb(func [](x) { bump(); return x; }); }
+            { var after = counter.n; }
+            "#,
+        )
+        .unwrap();
+        let ir_fx = ir::lower_to_ir(&prog_fx, "eng0", "s_lam_fx");
+        assert!(
+            ir_fx.blocks[0]
+                .outputs
+                .contains(&"mutonse.eng0.s_lam_fx.counter.n".to_string()),
+            "block0 outputs={:?}",
+            ir_fx.blocks[0].outputs
+        );
+        assert!(
+            ir_fx.blocks[1].depends_on.contains(&0),
+            "block1 depends_on={:?}",
+            ir_fx.blocks[1].depends_on
+        );
+
+        // Rejected: lambda outside call/message argument positions
+        assert!(parse("var f = func (x) { return x; };").is_err());
+        assert!(parse("var arr = [func (x) { return x; }];").is_err());
+        assert!(parse("func f() { return func (x) { return x; }; }").is_err());
+    }
 }

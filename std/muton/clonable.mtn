@@ -1,0 +1,15 @@
+// muton standard cloning contract and library (`import muton.clonable;`)
+//
+// `Clonable` provides explicit snapshot copying via `:clone` (ADR-012, ADR-020).
+// Cloning a `const` or `frozen` boundary produces a new mutable boundary unless
+// explicitly declared `const` or followed by `:freeze`.
+// Non-clonable resources (`stdin`/`stdout`/`stderr`, `muton.env`, `muton.fs`, `Void`)
+// fail fast with `contract.violation`.
+
+public contract Clonable {
+    func clone;
+}
+
+public func clone_of<T : Clonable> {
+    return T:clone;
+}

@@ -1058,3 +1058,57 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 - **実装**: v0.1.4 の動作（`try` 内の `muton.fs:write` が残る）は本 ADR どおりで、コードの変更は不要。`stdout` の出力時点は #13 で別に直す。
 - **検証**: `tests/concept/rollback_external_fs.mtn` の期待値を「ロールバック後もファイルが残り、内容も書いたとおり」に変更した。KNOWN_ISSUES #8 は「仕様どおり」に移し、`tests/expected-failures.txt` から外した。
 - **書き方の指針**: 取り消したくない、または失敗時に残ると困る外部 I/O は、検証を `try` の中で済ませてから外で行う（llm/good-vs-bad.md 6.4）。
+
+---
+
+## ADR-020: 明示キャプチャ付き軽量ラムダ式（引数位置限定）と `Clonable`（`:clone`）の導入
+
+- **ステータス**: 確定（仕様・実装、`v0.2.1`、2026-12-20）
+- **対象マイルストーン**: `v0.2.1`（キャプチャの規約と構文・`Clonable` 導入）
+- **関連 Issue**: [#41](https://github.com/stdblue/muton/issues/41), [#17](https://github.com/stdblue/muton/issues/17)
+- **関連ドキュメント**: [roadmap.md](roadmap.md) Milestone 1.1、[grammar.ebnf](grammar.ebnf)、[muton-script.md](muton-script.md)、ADR-007、ADR-012、ADR-015 5.6、ADR-018
+
+### 1. 背景・課題（Context）
+
+`muton` は「リファレンスは存在しない。全てがメモリバウンダリー」の公理を核としており、`v0.2.2` の `muton.array` 高階操作（`map` / `filter` / `reduce` / `sort_by`）へ向けて、外側スコープの値を関数・高階操作へ持ち込む規約と構文を確定する必要があった。
+
+参照キャプチャや第一級クロージャ（変数・`ObjectGraph`・gRPC への保存や返却）を許すと、以下の問題が生じる。
+- エイリアシングによるデータ競合とロールバック完全性の崩壊。
+- `ObjectGraph`・`public`・Wasm/gRPC 境界へのクロージャ流出による寿命管理の破綻。
+- 暗黙キャプチャによる `[in]` 依存・`warding` / `strict var` ロック漏れ。
+
+### 2. 決定（Decision）
+
+#### 2.1. 構文（`func [cap1, cap2](params) { ... }`）
+- 既存 `func` 宣言と一貫した文法を採用する：
+  ```ebnf
+  capture_item := qualified_ident ;
+  capture_list := '[' ( capture_item ( ',' capture_item )* )? ']' ;
+  lambda_expr  := "func" capture_list? '(' param_list? ')' type_annotation? '{' statement* '}' ;
+  ```
+- キャプチャなしの場合は `func (x) { ... }` または `func [](x) { ... }` と記述する。
+- 仮引数・戻り値の型注釈（`: T`）は既存 `func` と同様に受理する。
+
+#### 2.2. 配置制限・寿命・名前付き `func` 渡しとの併用
+- **配置制限（引数位置限定）**: ラムダ式は関数・メッセージ呼び出しの**引数位置にのみ**記述できる。一般変数への代入、`return` 値、`ObjectGraph`、`public` 公開、`:serialize`、gRPC/Wasm 境界への持ち出しは禁止する（`ParseError` / `Value` 型非保持）。これにより ADR-015 5.6 の自動変数寿命規則と一致し、`ValueProto` ABI を汚染しない。
+- **名前付き `func` 名渡しの併用**: 引数位置では、ラムダ式に加えて既存の名前付き `func` 名（識別子）も同じ callable 枠で渡せる（例: `apply(double, 10)`）。
+- **仮引数 callable の呼び出し**: ユーザー定義 `func` の仮引数として受け取った callable は、本体内で `f(x)` として呼び出せる（別 `func` へのリレー渡しも可）。
+
+#### 2.3. キャプチャ意味論・依存解析・`return`
+- **明示キャプチャによる値スナップショット**: `[a, b]` に指定された外側変数およびメンバーパス（`[opt]`, `[opt.port]`）を、**ラムダ生成時点**に値コピー（バウンダリーは `BoundarySnapshot`）してローカルフレームへ束縛する。メンバーパス `[opt.port]` のローカル名は末尾名 `port`（同名衝突時は `name.collision`）。
+- **暗黙の外側変数アクセス禁止**: キャプチャリストに載っていない外側変数をラムダ式内から直接読み書きした場合は `name.undefined` で Fail-Fast する。
+- **ローカル再代入の許可**: ラムダ式内でキャプチャ変数に再代入できるが、元の外側変数には反映されない（戻したい場合は明示的な書き戻しを用いる）。
+- **`return` の意味（ADR-007）**: ラムダ式内の `return` はラムダ式自身の戻り値として扱う（非ローカル return は行わない）。
+- **Block IR 統合と外部副作用**: キャプチャした全パスをラムダ生成元ブロックの `[in]` 入力に含め、DAG 依存辺・`warding` / `unwarded`・`strict var`（ADR-018）と整合させる。ラムダ式内から呼んだ別 `func` や I/O（`stdout`, `muton.fs` 等）は許可し、呼び出し元ブロックの依存・副作用に合算する。
+
+#### 2.4. `Clonable`（`:clone`）と明示複製必須化（ADR-012 整合）
+- `std/muton/clonable.mtn` で `public contract Clonable { func clone; }` を定義する。
+- L5 組み込み `:clone`:
+  - プリミティブ 5 型および通常のメモリバウンダリーは複製可能。
+  - `const` / `frozen` なバウンダリーを複製しても、明示的な `const` なしで受けた結果は新しい**可変**バウンダリーとなる（不変にするなら `const` 宣言または複製後に `:freeze;`）。
+  - **非 `Clonable` の Fail-Fast**: `Void` および複製不能な組み込みリソース（`stdin` / `stdout` / `stderr` / `muton.stdio` / `muton.env` / `muton.fs`）に対する `:clone`、または非 `Clonable` な対象の代入は `contract.violation` で即時停止する。
+- **明示 `:clone` 必須**: 変数宣言・代入でバウンダリーを直接代入する書き方（`var opt = DEFAULT_OPT;`）は拒否し、**`var opt = DEFAULT_OPT:clone;` のように `:clone` を明示**させる（ADR-012）。
+
+### 3. スコープ外
+- `muton.time` の省略可能引数 11 関数の固定長統一（ADR-012）および [#15](https://github.com/stdblue/muton/issues/15)（`const` バウンダリー内メンバー規則）は別タスクで扱う。
+- `muton.array` の高階操作（`map` / `filter` / `reduce` / `sort_by`）は `v0.2.2`（[#42](https://github.com/stdblue/muton/issues/42)）で本 ADR の仕組みを利用して実装する。
