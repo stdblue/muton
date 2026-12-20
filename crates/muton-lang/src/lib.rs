@@ -980,5 +980,54 @@ q:restore("target/test.bin");
         assert!(parse("var f = func (x) { return x; };").is_err());
         assert!(parse("var arr = [func (x) { return x; }];").is_err());
         assert!(parse("func f() { return func (x) { return x; }; }").is_err());
+        // Rejected: shorthand arrow lambda (ADR-021)
+        assert!(parse("items >> muton.array:map((x) => x * 2);").is_err());
+        assert!(parse("items >> muton.array:map([](x) => { return x * 2; });").is_err());
+    }
+
+    #[test]
+    fn v022_ir_tracks_named_func_arg_and_muton_array_pipeline_adr021() {
+        let prog = parse(
+            r#"
+            import muton.array;
+            log { var count = 0; }
+            func record(x) { log.count += 1; return x * 2; }
+            var items = [1, 2, 3];
+            var limit = 2;
+            { var out = items >> muton.array:filter(func [limit](x) { return x >= limit; }) >> muton.array:map(record); }
+            { var total = log.count; }
+            "#,
+        )
+        .unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s_arr_fx");
+        let map_idx = ir
+            .blocks
+            .iter()
+            .position(|b| b.init_vars.iter().any(|v| v.name == "out"))
+            .expect("expected block initializing out");
+        let read_idx = ir
+            .blocks
+            .iter()
+            .position(|b| b.init_vars.iter().any(|v| v.name == "total"))
+            .expect("expected block initializing total");
+        assert!(
+            ir.blocks[map_idx]
+                .inputs
+                .contains(&"mutonse.eng0.s_arr_fx.limit".to_string()),
+            "inputs={:?}",
+            ir.blocks[map_idx].inputs
+        );
+        assert!(
+            ir.blocks[map_idx]
+                .outputs
+                .contains(&"mutonse.eng0.s_arr_fx.log.count".to_string()),
+            "outputs={:?}",
+            ir.blocks[map_idx].outputs
+        );
+        assert!(
+            ir.blocks[read_idx].depends_on.contains(&map_idx),
+            "depends_on={:?}",
+            ir.blocks[read_idx].depends_on
+        );
     }
 }

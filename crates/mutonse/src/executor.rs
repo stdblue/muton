@@ -3283,15 +3283,21 @@ impl<'f> ExecContext<'f> {
                                 self.resolve_message_target(target, qualifier.as_deref(), selector)
                             {
                                 if args.is_empty() {
-                                    match self.dispatch_message(
-                                        &target_path,
-                                        qualifier.as_deref(),
-                                        selector,
-                                        &[],
-                                    )? {
-                                        DispatchOutcome::Value(v) => val_stack.push(v),
-                                        DispatchOutcome::Call(spec) => {
-                                            self.push_call_frame(frames, spec)?;
+                                    if target_path == "muton.array" && qualifier.is_none() {
+                                        let val =
+                                            self.dispatch_muton_array(selector, &[], &[])?;
+                                        val_stack.push(val);
+                                    } else {
+                                        match self.dispatch_message(
+                                            &target_path,
+                                            qualifier.as_deref(),
+                                            selector,
+                                            &[],
+                                        )? {
+                                            DispatchOutcome::Value(v) => val_stack.push(v),
+                                            DispatchOutcome::Call(spec) => {
+                                                self.push_call_frame(frames, spec)?;
+                                            }
                                         }
                                     }
                                 } else {
@@ -4408,7 +4414,45 @@ impl<'f> ExecContext<'f> {
                                 boundaries: vec![None],
                                 callables: vec![None],
                             });
-                            frames.push(Frame::EvalExpr(first));
+                            if let Some(callable) = self.try_capture_callable(first.as_expr())? {
+                                val_stack.push(Value::Void);
+                                if let Some(Frame::MsgArgs {
+                                    boundaries,
+                                    callables,
+                                    ..
+                                }) = frames.last_mut()
+                                {
+                                    boundaries.push(None);
+                                    callables.push(Some(callable));
+                                }
+                            } else if let Some(snap) =
+                                self.try_capture_boundary_or_clone(first.as_expr())?
+                            {
+                                val_stack.push(Value::Void);
+                                if let Some(Frame::MsgArgs {
+                                    boundaries,
+                                    callables,
+                                    ..
+                                }) = frames.last_mut()
+                                {
+                                    boundaries.push(Some(snap));
+                                    callables.push(None);
+                                }
+                            } else {
+                                if let Some(Frame::MsgArgs {
+                                    boundaries,
+                                    callables,
+                                    ..
+                                }) = frames.last_mut()
+                                {
+                                    boundaries.push(None);
+                                    callables.push(None);
+                                }
+                                frames.push(Frame::EvalExpr(first));
+                            }
+                        } else if target_path == "muton.array" && qualifier.is_none() {
+                            let val = self.dispatch_muton_array(&selector, &values, &[None])?;
+                            val_stack.push(val);
                         } else {
                             match self.dispatch_message(
                                 &target_path,
@@ -4761,6 +4805,9 @@ impl<'f> ExecContext<'f> {
                             });
                             frames.push(Frame::EvalExpr(next));
                         }
+                    } else if target_path == "muton.array" && qualifier.is_none() {
+                        let val = self.dispatch_muton_array(&selector, &values, &callables)?;
+                        val_stack.push(val);
                     } else {
                         match self.dispatch_message(
                             &target_path,
@@ -5402,6 +5449,275 @@ impl<'f> ExecContext<'f> {
         None
     }
 
+    fn invoke_callable(
+        &mut self,
+        spec: &CallableSpec,
+        args: Vec<Value>,
+    ) -> Result<Value, RuntimeError> {
+        let len = args.len();
+        let call = CallSpec {
+            func: FuncRef::Owned(spec.func.clone()),
+            target_binding: None,
+            origin_boundary: spec.origin_boundary.clone(),
+            captures: spec.captures.clone(),
+            is_lambda: spec.is_lambda,
+            args,
+            arg_boundaries: vec![None; len],
+            arg_callables: vec![None; len],
+        };
+        self.run_call_spec(call)
+    }
+
+    /// Execute `muton.array` higher-order and indexed array operations (ADR-021).
+    /// Runs elements sequentially on the VM so side effects match `foreach` and
+    /// `bail` / `recover` / `>> recover` propagate directly.
+    fn dispatch_muton_array(
+        &mut self,
+        selector: &str,
+        values: &[Value],
+        callables: &[Option<CallableSpec>],
+    ) -> Result<Value, RuntimeError> {
+        let check_arity = |expected: usize| -> Result<(), RuntimeError> {
+            if values.len() != expected {
+                Err(RuntimeError::with_code(
+                    "call.arity_mismatch",
+                    format!(
+                        "muton.array:{selector} expects {expected} argument(s), got {}",
+                        values.len()
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let get_array = |idx: usize| -> Result<Arc<Vec<Value>>, RuntimeError> {
+            match values.get(idx) {
+                Some(Value::Array(arr)) => Ok(Arc::clone(arr)),
+                other => Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!(
+                        "muton.array:{selector}: argument {} must be array, got {other:?}",
+                        idx + 1
+                    ),
+                )),
+            }
+        };
+        let get_callable = |idx: usize| -> Result<&CallableSpec, RuntimeError> {
+            callables
+                .get(idx)
+                .and_then(|c| c.as_ref())
+                .ok_or_else(|| {
+                    RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "muton.array:{selector}: argument {} must be a callable (func expression or named func)",
+                            idx + 1
+                        ),
+                    )
+                })
+        };
+        let expect_bool_cb = |v: &Value| -> Result<bool, RuntimeError> {
+            match v {
+                Value::Bool(b) => Ok(*b),
+                other => Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!(
+                        "muton.array:{selector}: predicate must return bool, got {other:?} (implicit conversion is forbidden)"
+                    ),
+                )),
+            }
+        };
+
+        match selector {
+            "map" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
+                    let v = self.invoke_callable(&cb, vec![item.clone()])?;
+                    if matches!(v, Value::Void) {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            "muton.array:map: callback returned void (use muton.array:each for side effects)",
+                        ));
+                    }
+                    out.push(v);
+                }
+                Ok(Value::array(out))
+            }
+            "map_indexed" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let v = self.invoke_callable(&cb, vec![Value::Int(i as i64), item.clone()])?;
+                    if matches!(v, Value::Void) {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            "muton.array:map_indexed: callback returned void (use muton.array:each_indexed for side effects)",
+                        ));
+                    }
+                    out.push(v);
+                }
+                Ok(Value::array(out))
+            }
+            "filter" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                let mut out = Vec::new();
+                for item in arr.iter() {
+                    let keep = self.invoke_callable(&cb, vec![item.clone()])?;
+                    if expect_bool_cb(&keep)? {
+                        out.push(item.clone());
+                    }
+                }
+                Ok(Value::array(out))
+            }
+            "filter_indexed" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                let mut out = Vec::new();
+                for (i, item) in arr.iter().enumerate() {
+                    let keep =
+                        self.invoke_callable(&cb, vec![Value::Int(i as i64), item.clone()])?;
+                    if expect_bool_cb(&keep)? {
+                        out.push(item.clone());
+                    }
+                }
+                Ok(Value::array(out))
+            }
+            "reduce" => {
+                check_arity(3)?;
+                let arr = get_array(0)?;
+                let mut acc = values[1].clone();
+                let cb = get_callable(2)?.clone();
+                for item in arr.iter() {
+                    let next = self.invoke_callable(&cb, vec![acc, item.clone()])?;
+                    if matches!(next, Value::Void) {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            "muton.array:reduce: callback returned void",
+                        ));
+                    }
+                    acc = next;
+                }
+                Ok(acc)
+            }
+            "each" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                for item in arr.iter() {
+                    let _ = self.invoke_callable(&cb, vec![item.clone()])?;
+                }
+                Ok(Value::Array(arr))
+            }
+            "each_indexed" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                for (i, item) in arr.iter().enumerate() {
+                    let _ = self.invoke_callable(&cb, vec![Value::Int(i as i64), item.clone()])?;
+                }
+                Ok(Value::Array(arr))
+            }
+            "any" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                for item in arr.iter() {
+                    let res = self.invoke_callable(&cb, vec![item.clone()])?;
+                    if expect_bool_cb(&res)? {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            "all" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                for item in arr.iter() {
+                    let res = self.invoke_callable(&cb, vec![item.clone()])?;
+                    if !expect_bool_cb(&res)? {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            "find" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                for item in arr.iter() {
+                    let res = self.invoke_callable(&cb, vec![item.clone()])?;
+                    if expect_bool_cb(&res)? {
+                        return Ok(item.clone());
+                    }
+                }
+                Err(RuntimeError::with_code(
+                    "array.not_found",
+                    "muton.array:find: no element matched predicate",
+                ))
+            }
+            "reverse" => {
+                check_arity(1)?;
+                let arr = get_array(0)?;
+                let mut out: Vec<Value> = arr.iter().cloned().collect();
+                out.reverse();
+                Ok(Value::array(out))
+            }
+            "enumerate" => {
+                check_arity(1)?;
+                let arr = get_array(0)?;
+                let out: Vec<Value> = arr
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| Value::array(vec![Value::Int(i as i64), v.clone()]))
+                    .collect();
+                Ok(Value::array(out))
+            }
+            "sort" => {
+                check_arity(1)?;
+                let arr = get_array(0)?;
+                let mut keyed: Vec<(Value, Value)> = arr
+                    .iter()
+                    .map(|v| (v.clone(), v.clone()))
+                    .collect();
+                validate_sort_keys(&keyed)?;
+                keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
+                Ok(Value::array(keyed.into_iter().map(|(_, v)| v).collect()))
+            }
+            "sort_by" => {
+                check_arity(2)?;
+                let arr = get_array(0)?;
+                let cb = get_callable(1)?.clone();
+                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
+                    let key = self.invoke_callable(&cb, vec![item.clone()])?;
+                    if matches!(key, Value::Void) {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            "muton.array:sort_by: key function returned void",
+                        ));
+                    }
+                    keyed.push((key, item.clone()));
+                }
+                validate_sort_keys(&keyed)?;
+                keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
+                Ok(Value::array(keyed.into_iter().map(|(_, v)| v).collect()))
+            }
+            other => Err(RuntimeError::with_code(
+                "message.unknown",
+                format!("unknown message ':{other}' for 'muton.array'"),
+            )),
+        }
+    }
+
     fn verify_contract(
         &self,
         target_path: &str,
@@ -5415,6 +5731,68 @@ impl<'f> ExecContext<'f> {
             contract_path,
             true,
         )
+    }
+}
+
+fn validate_sort_keys(keyed: &[(Value, Value)]) -> Result<(), RuntimeError> {
+    let Some((first, _)) = keyed.first() else {
+        return Ok(());
+    };
+    enum KeyKind {
+        Num,
+        Str,
+        Bool,
+    }
+    let kind = match first {
+        Value::Int(_) => KeyKind::Num,
+        Value::Float(f) if !f.is_nan() => KeyKind::Num,
+        Value::Float(_) => {
+            return Err(RuntimeError::with_code(
+                "math.nan",
+                "muton.array sort cannot compare NaN keys",
+            ));
+        }
+        Value::String(_) => KeyKind::Str,
+        Value::Bool(_) => KeyKind::Bool,
+        other => {
+            return Err(RuntimeError::with_code(
+                "type.mismatch",
+                format!("muton.array sort key must be number, string, or bool, got {other:?}"),
+            ));
+        }
+    };
+    for (k, _) in keyed.iter().skip(1) {
+        match (&kind, k) {
+            (KeyKind::Num, Value::Int(_)) => {}
+            (KeyKind::Num, Value::Float(f)) if !f.is_nan() => {}
+            (KeyKind::Num, Value::Float(_)) => {
+                return Err(RuntimeError::with_code(
+                    "math.nan",
+                    "muton.array sort cannot compare NaN keys",
+                ));
+            }
+            (KeyKind::Str, Value::String(_)) => {}
+            (KeyKind::Bool, Value::Bool(_)) => {}
+            _ => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.array sort keys have incompatible types: {first:?} vs {k:?}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmp_validated_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).total_cmp(y),
+        (Value::Float(x), Value::Int(y)) => x.total_cmp(&(*y as f64)),
+        (Value::String(x), Value::String(y)) => x.as_str().cmp(y.as_str()),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => std::cmp::Ordering::Equal,
     }
 }
 

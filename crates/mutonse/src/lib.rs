@@ -2291,6 +2291,7 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.stdio"
             | "muton.fs"
             | "muton.str"
+            | "muton.array"
             | "muton.math"
             | "muton.time"
             | "muton.env"
@@ -6123,5 +6124,166 @@ try {
             )
             .unwrap();
         assert_eq!(out.stdout, "contract.violation");
+    }
+
+    #[test]
+    fn v022_muton_array_pipeline_indexed_and_str_format_adr021() {
+        let engine = Engine::new("local");
+
+        // 1. Pipeline parity with foreach: filter -> map -> sort_by -> reverse -> reduce (plus alias)
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array as arr;
+                import muton.str;
+                var rows = [["alice", 30], ["bob", 10], ["carol", 50], ["dave", 30]];
+                var min_score = 20;
+
+                // Pipeline version
+                var filtered = rows
+                    >> arr:filter(func [min_score](r) { return r[1] >= min_score; })
+                    >> arr:sort_by(func (r) { return r[1]; })
+                    >> arr:reverse;
+                var names = filtered >> arr:map(func (r) { return r[0]; });
+                var total = filtered >> arr:reduce(0, func (acc, r) { return acc + r[1]; });
+                var formatted = [names >> muton.str:join(","), total]
+                    >> muton.str:format("{0}={1:04d}");
+
+                // Equivalent foreach version
+                var fe_rows = [];
+                foreach (var r in rows) {
+                    if (r[1] >= min_score) {
+                        fe_rows:push(r);
+                    }
+                }
+                var fe_total = 0;
+                foreach (var r in fe_rows) {
+                    fe_total += r[1];
+                }
+                stdout << formatted << "|" << fe_total << "|" << (total == fe_total);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "carol,dave,alice=0110|110|true");
+
+        // 2. sort / any / all / find (hit & array.not_found with >> recover) / each
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                var xs = [3, 1, 4, 1, 5];
+                var sorted = xs >> muton.array:sort;
+                var has_five = xs >> muton.array:any(func (x) { return x == 5; });
+                var all_pos = xs >> muton.array:all(func (x) { return x > 0; });
+                var found = xs >> muton.array:find(func (x) { return x > 3; });
+                var missing = xs
+                    >> muton.array:find(func (x) { return x > 99; })
+                    >> recover (e) { return e.code; };
+                var seen = [];
+                var echoed = [10, 20] >> muton.array:each(func (x) { return x; });
+                stdout << sorted[0] << "," << sorted[4] << "|" << has_five << "|" << all_pos << "|" << found << "|" << missing << "|" << echoed:len;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "1,5|true|true|4|array.not_found|2");
+
+        // 3. Indexed ops: map_indexed / filter_indexed / each_indexed / enumerate
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                import muton.str;
+                acc { var sum = 0; }
+                func add_sum(n) { acc.sum += n; }
+                var labels = ["a", "b", "c", "d"]
+                    >> muton.array:filter_indexed(func (i, v) { return i % 2 == 0; })
+                    >> muton.array:map_indexed(func (i, v) { return [i, v] >> muton.str:format("{}:{}"); });
+                var pairs = ["x", "y"] >> muton.array:enumerate;
+                [10, 20, 30] >> muton.array:each_indexed(func (i, v) {
+                    add_sum(i * v);
+                });
+                stdout << (labels >> muton.str:join(",")) << "|" << pairs[1][0] << ":" << pairs[1][1] << "|" << acc.sum;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "0:a,1:c|1:y|80");
+
+        // 4. Side-effecting named `func` and lambda inside blocks stay sequentially equivalent
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                bank { var balance = 0; }
+                func deposit(n) { bank.balance += n; return n; }
+                { [1, 2, 3, 4] >> muton.array:map(deposit); }
+                { [5, 5] >> muton.array:each(func (x) { deposit(x); }); }
+                { var snap = bank.balance; stdout << snap; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "20");
+
+        // 5. bail inside callback rolls back state and propagates to try/recover & >> recover
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                state { var count = 0; }
+                func bump_state() { state.count += 1; }
+                try {
+                    [1, 2, 3] >> muton.array:map(func (x) {
+                        bump_state();
+                        if (x == 2) { bail 7, "stop"; }
+                        return x;
+                    });
+                } recover (e) {
+                    stdout << state.count << "|" << e.code << "|" << e.user_code;
+                }
+                var fb = [1, 2, 3]
+                    >> muton.array:map(func (x) {
+                        if (x == 2) { bail "boom"; }
+                        return x;
+                    })
+                    >> recover (e) { return 999; };
+                stdout << "|" << fb;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "0|user.bailed|7|999");
+
+        // 6. Strict type checks (ADR-011): non-bool predicate, void map callback, mixed sort keys
+        for src in [
+            r#"import muton.array; try { [1,2] >> muton.array:filter(func (x) { return x; }); } recover (e) { stdout << e.code; }"#,
+            r#"import muton.array; try { [1,2] >> muton.array:map(func (x) { var y = x; }); } recover (e) { stdout << e.code; }"#,
+            r#"import muton.array; try { [1, "a"] >> muton.array:sort; } recover (e) { stdout << e.code; }"#,
+        ] {
+            let out = engine.run_source(src).unwrap();
+            assert_eq!(out.stdout, "type.mismatch", "src={src}");
+        }
+
+        // 7. muton.str formatting: positional, sequential, escapes, format_num, pad_left, pad_right
+        let out = engine
+            .run_source(
+                r#"
+                import muton.str;
+                var a = ["muton", 3.14159] >> muton.str:format("{{ {0}: {1:.2f} }}");
+                var b = [7, "ok"] >> muton.str:format("{:03d}-{}");
+                var c = 255 >> muton.str:format_num("X");
+                var d = "42" >> muton.str:pad_left(5, "0");
+                var e = "hi" >> muton.str:pad_right(4, "_");
+                stdout << a << "|" << b << "|" << c << "|" << d << "|" << e;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "{ muton: 3.14 }|007-ok|FF|00042|hi__");
+
+        // Format errors fail fast
+        for src in [
+            r#"import muton.str; try { [1, 2] >> muton.str:format("{} {1}"); } recover (e) { stdout << e.code; }"#,
+            r#"import muton.str; try { [1] >> muton.str:format("{2}"); } recover (e) { stdout << e.code; }"#,
+        ] {
+            let out = engine.run_source(src).unwrap();
+            assert_eq!(out.stdout, "type.mismatch", "src={src}");
+        }
     }
 }

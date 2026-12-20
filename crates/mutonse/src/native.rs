@@ -665,6 +665,189 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
         };
         Ok(Value::str(muton_str::slice(start, end, s)))
     });
+
+    // Formatting (ADR-021): array-first fixed-arity `format(args_array, template)`
+    reg.register("muton.str", "pad_left", |args| {
+        if args.len() != 3 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:pad_left expects 3 arguments, got {}", args.len()),
+            ));
+        }
+        let s = expect_str_arg("muton.str:pad_left", args, 0)?;
+        let width = match args.get(1) {
+            Some(Value::Int(n)) => *n,
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:pad_left: argument 2 must be integer, got {other:?}"),
+                ))
+            }
+        };
+        let fill = expect_str_arg("muton.str:pad_left", args, 2)?;
+        muton_str::pad_left(s, width, fill)
+            .map(Value::str)
+            .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+    });
+    reg.register("muton.str", "pad_right", |args| {
+        if args.len() != 3 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:pad_right expects 3 arguments, got {}", args.len()),
+            ));
+        }
+        let s = expect_str_arg("muton.str:pad_right", args, 0)?;
+        let width = match args.get(1) {
+            Some(Value::Int(n)) => *n,
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:pad_right: argument 2 must be integer, got {other:?}"),
+                ))
+            }
+        };
+        let fill = expect_str_arg("muton.str:pad_right", args, 2)?;
+        muton_str::pad_right(s, width, fill)
+            .map(Value::str)
+            .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+    });
+    reg.register("muton.str", "format_num", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:format_num expects 2 arguments, got {}", args.len()),
+            ));
+        }
+        let spec = expect_str_arg("muton.str:format_num", args, 1)?;
+        format_value_with_spec(&args[0], spec).map(Value::str)
+    });
+    reg.register("muton.str", "format", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:format expects 2 arguments (args_array, template), got {}", args.len()),
+            ));
+        }
+        let items = match &args[0] {
+            Value::Array(arr) => arr.as_slice(),
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:format: argument 1 must be array, got {other:?}"),
+                ))
+            }
+        };
+        let template = expect_str_arg("muton.str:format", args, 1)?;
+        format_template(items, template).map(Value::str)
+    });
+}
+
+fn format_value_with_spec(val: &Value, spec: &str) -> Result<String, RuntimeError> {
+    if spec.is_empty() {
+        return Ok(val.to_string());
+    }
+    match val {
+        Value::Int(n) => {
+            if spec.contains('.') || spec.ends_with('f') || spec.ends_with('e') || spec.ends_with('E') {
+                muton_str::format_float(*n as f64, spec)
+                    .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+            } else {
+                muton_str::format_int(*n, spec)
+                    .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+            }
+        }
+        Value::Float(f) => muton_str::format_float(*f, spec)
+            .map_err(|e| RuntimeError::with_code("type.mismatch", e)),
+        other => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!("format specifier ':{spec}' requires numeric value, got {other:?}"),
+        )),
+    }
+}
+
+fn format_template(items: &[Value], template: &str) -> Result<String, RuntimeError> {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    let mut auto_idx: usize = 0;
+    let mut mode: Option<bool> = None; // Some(true) = positional, Some(false) = sequential
+
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            if chars.peek() == Some(&'{') {
+                chars.next();
+                out.push('{');
+                continue;
+            }
+            let mut inner = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '}' {
+                    closed = true;
+                    break;
+                }
+                inner.push(c);
+            }
+            if !closed {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    "muton.str:format: unmatched '{' in template",
+                ));
+            }
+            let (idx_part, spec_part) = match inner.split_once(':') {
+                Some((a, b)) => (a.trim(), b.trim()),
+                None => (inner.trim(), ""),
+            };
+            let idx = if idx_part.is_empty() {
+                if mode == Some(true) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        "muton.str:format: cannot mix sequential '{}' and positional '{0}' placeholders",
+                    ));
+                }
+                mode = Some(false);
+                let cur = auto_idx;
+                auto_idx += 1;
+                cur
+            } else {
+                if mode == Some(false) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        "muton.str:format: cannot mix sequential '{}' and positional '{0}' placeholders",
+                    ));
+                }
+                mode = Some(true);
+                idx_part.parse::<usize>().map_err(|_| {
+                    RuntimeError::with_code(
+                        "type.mismatch",
+                        format!("muton.str:format: invalid placeholder index '{idx_part}'"),
+                    )
+                })?
+            };
+            let val = items.get(idx).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "type.mismatch",
+                    format!(
+                        "muton.str:format: placeholder index {idx} out of range for array of length {}",
+                        items.len()
+                    ),
+                )
+            })?;
+            out.push_str(&format_value_with_spec(val, spec_part)?);
+        } else if ch == '}' {
+            if chars.peek() == Some(&'}') {
+                chars.next();
+                out.push('}');
+            } else {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    "muton.str:format: unmatched '}' in template",
+                ));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
 }
 
 // ----------------------------------------------------------------------------

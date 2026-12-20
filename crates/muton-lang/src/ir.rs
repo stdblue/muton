@@ -1479,6 +1479,23 @@ impl IrBuilder {
                 self.collect_expr_io(callee, local_names, reads, writes);
                 for arg in args {
                     self.collect_expr_io(arg, local_names, reads, writes);
+                    if let ExprKind::Ident(fn_name) = &arg.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(func) = self.script_funcs.get(fn_name).cloned() {
+                                let mut visited = BTreeSet::new();
+                                visited.insert(format!("fn:{fn_name}"));
+                                self.collect_func_body_io(
+                                    &func,
+                                    None,
+                                    None,
+                                    reads,
+                                    writes,
+                                    &mut visited,
+                                );
+                            }
+                        }
+                    }
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
                     if !local_names.contains(fn_name) {
@@ -1499,6 +1516,23 @@ impl IrBuilder {
                 self.collect_expr_io(target, local_names, reads, writes);
                 for arg in args {
                     self.collect_expr_io(arg, local_names, reads, writes);
+                    if let ExprKind::Ident(fn_name) = &arg.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(func) = self.script_funcs.get(fn_name).cloned() {
+                                let mut visited = BTreeSet::new();
+                                visited.insert(format!("fn:{fn_name}"));
+                                self.collect_func_body_io(
+                                    &func,
+                                    None,
+                                    None,
+                                    reads,
+                                    writes,
+                                    &mut visited,
+                                );
+                            }
+                        }
+                    }
                 }
                 if let Some(target_path) = self.resolve_lvalue(target, local_names) {
                     self.collect_message_effect(
@@ -2263,6 +2297,17 @@ impl IrBuilder {
                         writes,
                         visited,
                     );
+                    if let ExprKind::Ident(fn_name) = &a.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(f) = self.script_funcs.get(fn_name).cloned() {
+                                let key = format!("fn:{fn_name}");
+                                if visited.insert(key) {
+                                    self.collect_func_body_io(&f, None, None, reads, writes, visited);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
                     if !local_names.contains(fn_name) {
@@ -2291,6 +2336,17 @@ impl IrBuilder {
                         writes,
                         visited,
                     );
+                    if let ExprKind::Ident(fn_name) = &a.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(f) = self.script_funcs.get(fn_name).cloned() {
+                                let key = format!("fn:{fn_name}");
+                                if visited.insert(key) {
+                                    self.collect_func_body_io(&f, None, None, reads, writes, visited);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(tp) =
                     self.resolve_func_lvalue(target, module_scope, target_alias, local_names)
@@ -2938,7 +2994,7 @@ fn is_pure_readonly_message(
 ) -> bool {
     if matches!(
         target_path,
-        "muton.math" | "muton.str" | "muton.time" | "muton.env"
+        "muton.math" | "muton.str" | "muton.array" | "muton.time" | "muton.env"
     ) {
         return true;
     }

@@ -1112,3 +1112,59 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 ### 3. スコープ外
 - `muton.time` の省略可能引数 11 関数の固定長統一（ADR-012）および [#15](https://github.com/stdblue/muton/issues/15)（`const` バウンダリー内メンバー規則）は別タスクで扱う。
 - `muton.array` の高階操作（`map` / `filter` / `reduce` / `sort_by`）は `v0.2.2`（[#42](https://github.com/stdblue/muton/issues/42)）で本 ADR の仕組みを利用して実装する。
+
+---
+
+## ADR-021: `muton.array` 高階操作・添字走査・`muton.str` フォーマット・アロー省略構文の不採用（`v0.2.2`）
+
+- **状態**: 採用（2026-12-20）
+- **対象バージョン**: `v0.2.2`（Milestone 1.2 / [#42](https://github.com/stdblue/muton/issues/42)）
+- **関連**: ADR-007（明示 `return`・`>> recover`）、ADR-011（暗黙変換禁止）、ADR-012（固定長引数統一）、ADR-020（明示キャプチャ付き軽量ラムダ式）
+
+### 1. 背景・課題（Context）
+
+`>>` パイプラインを途切れさせずにコレクション変換・添字走査・文字列整形を書けるようにするため、`v0.2.2` の API 規約、契約の要否、および `func` を省略したアローラムダ構文（`[]() => {}` / `(x) => expr`）の採否を確定する必要があった。
+
+### 2. 決定（Decision）
+
+#### 2.1. 契約（`Streamable` 等）は追加・流用しない
+- 既存の `muton.streamable`（`Streamable { func write(val); }`）は `<<` / `>>` の書き出し・tee（副作用）向け契約であり、配列の純粋変換パイプラインとは責務が異なる。
+- 現行の `contract` 検証はメモリバウンダリー専用であり、`Value::Array` に直接付与できない。
+- そのため `v0.2.2` では `Streamable` の流用も新規契約（`Iterable` 等）の追加も行わず、`muton.array` を配列値（`Value::Array`）ベースの第 3 層ネイティブ関数群として提供する。
+
+#### 2.2. `muton.array` API（固定長引数・`>>` thread-first）
+すべての関数は対象配列を第 1 引数に取り、`arr >> muton.array:op(...)` の形で連鎖できる。コールバックは配列要素を先頭から順に 1 回ずつ評価し（並列マップは行わない）、`bail` / 型エラー / `recover` / `>> recover` を通常呼び出しと同様に伝搬させる。
+
+- **基本高階・変換操作**:
+  - `map(arr, f)` — 各要素へ `f(x)` を適用した新配列を返す（`Void` 返却は `type.mismatch`）
+  - `filter(arr, pred)` — `pred(x)` が `bool` の `true` を返す要素のみ抽出（非 `bool` は `type.mismatch`）
+  - `reduce(arr, init, f)` — 初期値 `init` から `f(acc, x)` で畳み込んだ結果を返す（ADR-012 により `init` 必須の 3 引数固定）
+  - `sort_by(arr, key_fn)` — `key_fn(x)` の比較キーで**昇順・安定ソート**した新配列を返す（`Int`/`Float` 数値昇格、`String` 同士、`Bool` 同士のみ許可、異種型混在は `type.mismatch`）
+  - `sort(arr)` — 要素自身を比較して昇順・安定ソートした新配列を返す
+  - `reverse(arr)` — 要素を逆順にした新配列を返す（`sort_by` と組み合わせて降順を表現）
+  - `each(arr, f)` — 各要素へ `f(x)` を適用し、元の配列 `arr` をそのまま返す（パイプライン途中の副作用フック向け）
+  - `any(arr, pred)` / `all(arr, pred)` — 短絡評価で真偽値を返す（非 `bool` は `type.mismatch`）
+  - `find(arr, pred)` — 条件を満たす最初の要素を返す。見つからない場合はコア `null` を持たないため（ADR-011）`array.not_found` で Fail-Fast（`try` / `recover` / `>> recover` と併用する）
+- **添字走査**:
+  - `map_indexed(arr, f)` — `f(i, x)`（`i : integer`）の結果を並べた新配列を返す
+  - `filter_indexed(arr, pred)` — `pred(i, x)` が `true` の要素のみ抽出
+  - `each_indexed(arr, f)` — `f(i, x)` を順に実行し、元の配列 `arr` をそのまま返す
+  - `enumerate(arr)` — `[[0, v0], [1, v1], ...]`（2 要素配列の配列）を返す
+
+#### 2.3. `muton.str` フォーマット（配列第 1 引数・固定長）
+可変長引数は ADR-012 に反するため、**配列を第 1 引数に取る固定長引数**に統一する。
+
+- `muton.str:format(args_array, template)` — `"{}"`（順番指定）および `"{0}"`（位置指定）を展開。最小書式指定（`{:.2f}`, `{:04d}` 等）および `{{` / `}}` エスケープに対応。範囲外インデックス・書式不一致は Fail-Fast。
+- `muton.str:pad_left(s, width, fill)` / `muton.str:pad_right(s, width, fill)` — 文字数基準で左/右埋めする。
+- `muton.str:format_num(val, spec)` — 単一数値を `".2f"` / `"04d"` 等の書式指定で文字列化する。
+
+#### 2.4. `func` 省略アローラムダ構文（`[]() => {}` / `(x) => expr`）の不採用
+検討の結果、**案 B（不採用・`func` 形式のみ維持）**とする。
+
+- **検討した構文（不採用案）**:
+  - `[]() => { return ...; }` や `(x) => expr` / `[cap](x) => expr`
+  - 字句上は `=>` が未使用で引数位置限定なら曖昧さなくパース可能であり、`=> expr` を `{ return expr; }` へ脱糖すればランタイム変更も不要だった。
+- **不採用の理由**:
+  1. **返り値の曖昧さを排除する**: `=> expr`（暗黙 return）と `=> { ... }`（明示 `return` 必須）が混在すると、どの記述が値を返すのかが直感的にぼやけ、`muton` の ADR-007（戻り値は常に明示的な `return expr;`）および「厳格な手抜き言語」の方針に反する。
+  2. **省略効果が小さい**: 暗黙 return を入れずに `[]() => { return ...; }` だけを許すと、削れるのは `func` の 4 文字だけで記述量はほとんど変わらない。
+  3. **構文を 1 通りに寄せる**: 人間・LLM の双方にとってラムダの書き方を `func [caps](params) [: ret] { ... }` の 1 種類に固定する方が、読み書き・診断・学習コストが一貫して低い。

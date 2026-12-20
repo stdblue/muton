@@ -82,7 +82,14 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 - **定数**: `EOF`（`""` — ストリーム終端判定用）
 - **単項**: `trim(s)`, `upper(s)`, `lower(s)`, `len(s)`, `lines(s)`
 - **検索・分割・結合**: `split(s, delim)`, `join(arr, delim)`, `contains(s, needle)`, `starts_with(s, pre)`, `ends_with(s, suf)`, `replace(s, from, to)`, `slice(s, start, end)`
+- **フォーマット（[ADR-021](design-decisions.md)）**: `format(args_array, template)`（配列第 1 引数・`{}` / `{0}` / `{:.2f}` / `{:04d}` / `{{` `}}`）, `format_num(val, spec)`, `pad_left(s, width, fill)`, `pad_right(s, width, fill)`
 - **正規表現（コンパイル済みキャッシュ）**: `match(s, pat)`, `replace_re(s, pat, rep)`, `split_re(s, pat)`, `find_all(s, pat)`, `captures(s, pat)`
+
+### `muton.array`（第 3 層ネイティブ高階操作 — [ADR-021](design-decisions.md)）
+`>>` パイプラインを途切れさせずに配列を変換する固定長引数の値ベース関数群です（対象配列が第 1 引数。`Streamable` 等の契約は不要）。渡したラムダ・名前付き `func` の副作用は呼び出し元ブロックの依存解析に合算され、`bail` / `recover` / `>> recover` がそのまま伝搬します。
+
+- **変換・集計**: `map(arr, f)`, `filter(arr, pred)`, `reduce(arr, init, f)`, `sort_by(arr, key_fn)`, `sort(arr)`, `reverse(arr)`, `each(arr, f)`, `any(arr, pred)`, `all(arr, pred)`, `find(arr, pred)`（未発見時は `array.not_found`）
+- **添字走査**: `map_indexed(arr, f)`, `filter_indexed(arr, pred)`, `each_indexed(arr, f)`, `enumerate(arr)`（`[[0, v0], [1, v1], ...]`）
 
 ### `muton.math`（`crates/muton-math` — 数値・統計・ベクトル）
 - **定数（大文字）**: `PI`, `E`, `TAU`

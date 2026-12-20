@@ -133,7 +133,7 @@ impl Parser {
         let (first, mut span) = self.expect_ident()?;
         let mut parts = vec![first];
         while self.eat(&TokenKind::Dot).is_some() {
-            let (next, next_span) = self.expect_ident()?;
+            let (next, next_span) = self.expect_func_name()?;
             span = span.merge(next_span);
             parts.push(next);
         }
@@ -1650,7 +1650,7 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.bump();
-                    let (field, field_span) = self.expect_ident()?;
+                    let (field, field_span) = self.expect_func_name()?;
                     let span = expr.span.merge(field_span);
                     expr = Expr {
                         kind: ExprKind::Member {
