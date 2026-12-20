@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体（[expected-failures.txt](expected-failures.txt) 基準）: ADR-022（#31 解消）と棚卸しの障害登録（#32〜#35）の時点で 167 件中 160 PASS / **既知 FAIL 7 件**（#20、#29、#30、#32〜#35）。v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / **既知 FAIL 3 件**（将来版 #20、JSON 拡充待ち #29、空のバウンダリーへの添字代入・func 内代入 #30）。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / **既知 FAIL 1 件**（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
+全体（[expected-failures.txt](expected-failures.txt) 基準）: ADR-022（#31 解消）と棚卸しの障害登録（#32〜#35）の時点で 171 件中 164 PASS / **既知 FAIL 7 件**（#20、#29、#30、#32〜#35）。v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / **既知 FAIL 3 件**（将来版 #20、JSON 拡充待ち #29、空のバウンダリーへの添字代入・func 内代入 #30）。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / **既知 FAIL 1 件**（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -122,7 +122,7 @@
 
 | # | 障害 | 再現スクリプト | 期待 | `5bd02b8` での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 31 | バウンダリー宣言の中の初期値が式（`var x = 2 * 3;`、`var x = base;`、`var s:string = "x" + "y";`）だと黙って整数 `0` になり、宣言の中の代入・`if`・`for`・`stdout <<` は黙って捨てられる。`a { var x = 0; } a { x = 5; }` の開き直しも同じ | `tests/functional/basic/boundary_decl_init_expr.mtn`<br>`tests/functional/basic/boundary_decl_statements.mtn`<br>`tests/concept/boundary_decl_source_order.mtn`<br>`tests/concept/boundary_decl_const_after_init.mtn`<br>`tests/functional/error_handling/boundary_decl_init_type_mismatch.mtn`<br>`tests/functional/concurrency/boundary_decl_parallel.mtn`<br>`tests/performance/boundary_decl_parallel.mtn` | 式を評価し、文を実行する（ADR-022、うぇね決定 2026-12-20） | `0` / 文が実行されない | 解消（ADR-022。宣言の中身を初期化 func に変換し、宣言の位置で 1 セルとして呼ぶ） |
+| 31 | バウンダリー宣言の中の初期値が式（`var x = 2 * 3;`、`var x = base;`、`var s:string = "x" + "y";`）だと黙って整数 `0` になり、宣言の中の代入・`if`・`for`・`stdout <<` は黙って捨てられる。`a { var x = 0; } a { x = 5; }` の開き直しも同じ | `tests/functional/basic/boundary_decl_init_expr.mtn`<br>`tests/functional/basic/boundary_decl_statements.mtn`<br>`tests/concept/boundary_decl_source_order.mtn`<br>`tests/concept/boundary_decl_const_after_init.mtn`<br>`tests/functional/error_handling/boundary_decl_init_type_mismatch.mtn`<br>`tests/functional/concurrency/boundary_decl_parallel.mtn`<br>`tests/performance/boundary_decl_parallel.mtn` | 式を評価し、文を実行する（ADR-022、うぇね決定 2026-12-20） | `0` / 文が実行されない | 解消（ADR-022。宣言の中身を初期化 func に変換し、宣言の位置で 1 セルとして呼ぶ。宣言より前の参照は実行前にエラー、ADR-022 2.6） |
 | 32 | 配列への `:count` が要素数ではなく `1` を返す。`muton.collection` の `size` も `1`。`:len` は正しい | `tests/functional/basic/array_count_message.mtn` | `3 3 3` | `1 3 1` | 毎回 |
 | 33 | バウンダリーの中の `func` から、同じバウンダリーの別の `func` を短い名前 `inc()` で呼ぶと `undefined function`。`c:inc;` と書けば通る。変数は 3 章の解決順どおり自分のメンバーを先に探すが、func の呼び出しには適用されていない | `tests/functional/basic/boundary_func_sibling_call.mtn` | `2` | `undefined function 'inc'` | 毎回（仕様の明記が必要: 許すか、`c:inc` だけにするか） |
 | 34 | `func` の中の名前付き `func` 宣言（`func inner(y) { ... }`）が、「lambda expressions are only allowed in call argument positions」という取り違えたエラー文になる | `tests/syntax/nested_func_decl_message.mtn` | 入れ子の func 宣言は書けない、という趣旨のエラー | ラムダの配置規則のエラー | 毎回 |

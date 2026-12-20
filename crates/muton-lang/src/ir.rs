@@ -53,6 +53,9 @@ pub struct IrModule {
     pub contracts: Vec<Vec<String>>,
     pub vars: Vec<IrVarDecl>,
     pub funcs: Vec<FuncDecl>,
+    /// Number of blocks lowered before this declaration (ADR-022 2.6): blocks with a smaller
+    /// id come earlier in source order and must not touch this boundary.
+    pub declared_at_block: usize,
 }
 
 impl IrModule {
@@ -561,6 +564,7 @@ impl IrBuilder {
             contracts: contracts.to_vec(),
             vars,
             funcs,
+            declared_at_block: self.blocks.len(),
         });
 
         for (n_vis, n_const, n_shared, n_kind, n_path, n_contracts, n_items) in nested_modules {

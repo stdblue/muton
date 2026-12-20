@@ -56,6 +56,10 @@ pub fn run_program_with_origin(
     let engine_prefix = format!("mutonse.{}.", ir.engine_id);
     let is_repl = ir.script_id == "repl";
 
+    // ADR-022 2.6: a boundary declared in this program must not be used by a block that comes
+    // before its declaration in source order. Checked before anything runs.
+    check_use_before_declaration(ir, funcs)?;
+
     // Pre-execution validation (Issue #23): shared-boundary name collision check.
     // Fails fast before registering any symbols or executing any block.
     let mut declared_syms: Vec<String> = Vec::new();
@@ -620,6 +624,58 @@ pub fn run_program_with_origin(
         attached_deletes: all_deleted,
         attached_freezes: all_freezes,
     })
+}
+
+/// ADR-022 2.6: reject blocks that touch a boundary declared later in the same program.
+fn check_use_before_declaration(
+    ir: &IrProgram,
+    funcs: &Arc<RwLock<FuncRegistry>>,
+) -> Result<(), RuntimeError> {
+    if ir.modules.is_empty() {
+        return Ok(());
+    }
+    let reg = funcs.read().expect("func registry poisoned");
+    // First declaration per boundary path; boundaries declared by an earlier run (REPL,
+    // another script) already exist and are not subject to this check.
+    let mut first_decl: BTreeMap<String, usize> = BTreeMap::new();
+    for m in &ir.modules {
+        let ns = m.full_name();
+        if reg.declared_boundaries.contains(&ns) {
+            continue;
+        }
+        let e = first_decl.entry(ns).or_insert(m.declared_at_block);
+        *e = (*e).min(m.declared_at_block);
+    }
+    drop(reg);
+    for (ns, decl_at) in &first_decl {
+        let ns_dot = format!("{ns}.");
+        for b in ir.blocks.iter().take(*decl_at) {
+            let touches = b
+                .inputs
+                .iter()
+                .chain(b.outputs.iter())
+                .chain(b.dynamic_bases.iter())
+                .any(|p| p == ns || p.starts_with(&ns_dot));
+            if touches {
+                let span = b.body.first().map(crate::executor::stmt_span_of);
+                let short = ns
+                    .strip_prefix(&format!("mutonse.{}.{}.", ir.engine_id, ir.script_id))
+                    .unwrap_or(ns);
+                let mut err = RuntimeError::with_code(
+                    "name.undefined",
+                    format!("boundary '{short}' is used before its declaration (ADR-022)"),
+                )
+                .with_hint(format!(
+                    "move the use of '{short}' after its declaration '{short} {{ ... }}', or move the declaration earlier"
+                ));
+                if let Some(sp) = span {
+                    err = err.with_span(sp);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Zero value used for a boundary member until its initializer runs (ADR-022).

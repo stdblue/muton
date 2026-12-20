@@ -6202,6 +6202,11 @@ fn is_stream_chain(expr: &Expr, stream_name: &str) -> bool {
     }
 }
 
+/// Source span of a statement (for pre-execution diagnostics).
+pub(crate) fn stmt_span_of(stmt: &Stmt) -> Span {
+    stmt_span(stmt)
+}
+
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::VarDecl(d) | Stmt::Define(d) => d.span,
