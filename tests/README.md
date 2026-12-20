@@ -14,7 +14,7 @@
 | `functional/error_handling/` | 機能試験：エラー処理、回復 | err の各フィールド、bail の 4 形式、関数境界を越える伝播、パイプライン recover | 9 PASS / 3 FAIL |
 | `syntax/` | 構文試験 | 廃止・制限した構文が構文エラーになること、有効な書き方が通ること（`muton_cli parse` で判定） | 19 PASS / 6 FAIL |
 | `performance/` | 性能試験 | 再帰・ループ・文字列連結・ブロック実行の速度。`.limit` は v0.1.3 実測の約 3 倍で、性能劣化（リグレッション）の検出用 | 6 PASS |
-| `compare/` | 他言語との性能比較 | 同じ処理を Python・Perl でも書き、まとんの実行時間が何倍かを測る。目標は **Python・Perl の 20 倍以内**（2026-12-20 決定）。ランナーは `tests/compare/run.sh`（`tests/run.sh` の対象外） | 目標未達（下記） |
+| `compare/` | 他言語との性能比較 | 同じ処理を Python・Perl でも書き、まとんの実行時間が何倍かを測る。目標は **Python・Perl の 20 倍以内**で、`v0.9.0` の完了条件（2026-12-20 決定）。ランナーは `tests/compare/run.sh`（`tests/run.sh` の対象外） | 目標未達（下記） |
 | `load/` | 負荷試験 | ブロック 2,000 個、独立バウンダリー 200 個、1,000 万回ループ、再帰 1 万段。`.limit` は達成目標 | 1 PASS / 3 FAIL |
 | `redundancy/` | 冗長性試験 | 障害時に状態が壊れないこと、障害後の継続、プロセスを落とさないこと、永続化の往復 | 3 PASS / 2 FAIL |
 | `regression/` | 回帰・互換性試験 | examples/ と仕様書のコード例、`//! muton:version` | 未着手 |
@@ -65,7 +65,7 @@ tests/ci-check.sh -n 3 concept functional syntax redundancy
 
 ## 他言語との性能比較（`compare/`）
 
-`performance/` の `.limit` は過去の自分との比較（劣化の検出）なので、絶対的な速さの目安になりません。そこで、同じ処理を Python・Perl で書いたものと実行時間を比べ、**倍率（まとんの時間 ÷ 相手の時間）が 20 倍以内**を目標にします。秒数ではなく倍率で見るのは、CI ランナーや手元の機械が変わっても比べられるようにするためです。Julia は JIT でネイティブコードにするため同じ土俵にならず、比較から外しました。
+`performance/` の `.limit` は過去の自分との比較（劣化の検出）なので、絶対的な速さの目安になりません。そこで、同じ処理を Python・Perl で書いたものと実行時間を比べ、**倍率（まとんの時間 ÷ 相手の時間）が 20 倍以内**を目標にします。この目標は [`v0.9.0`](../docs/roadmap.md) の完了条件です。秒数ではなく倍率で見るのは、CI ランナーや手元の機械が変わっても比べられるようにするためです。Julia は JIT でネイティブコードにするため同じ土俵にならず、比較から外しました。
 
 ```sh
 cargo build --release -p muton-cli
