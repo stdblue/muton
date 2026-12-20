@@ -123,6 +123,7 @@ pub fn run_program_with_origin(
         }
         for m in &ir.modules {
             let ns = m.full_name();
+            reg.declared_boundaries.insert(ns.clone());
             if m.is_shared {
                 if let Some(root) = m.path.first() {
                     reg.shared_roots.insert(root.clone());

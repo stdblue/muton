@@ -1,0 +1,8 @@
+// 目的: 空のバウンダリー `o { }` に、添字代入 `o["b"] = v` と func 内の `o.b = v` でもメンバーを追加できること（KNOWN_ISSUES #30）
+// 状態: FAIL (v0.2.3) — 直接の `o.b = v` は通るが、添字代入は `undefined object`、func 内は `undefined variable` で止まる。v0.2.0 から同じ。`o { var a = 1; }` のようにメンバーが 1 つでもあれば通る
+o { }
+p { }
+func set_p() { p.b = 5; }
+o["b"] = 3;
+set_p();
+stdout << o.b << " " << p.b << endl;

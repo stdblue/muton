@@ -1091,7 +1091,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 #### 2.2. 配置制限・寿命・名前付き `func` 渡しとの併用
 - **配置制限（引数位置限定）**: ラムダ式は関数・メッセージ呼び出しの**引数位置にのみ**記述できる。一般変数への代入、`return` 値、`ObjectGraph`、`public` 公開、`:serialize`、gRPC/Wasm 境界への持ち出しは禁止する（`ParseError` / `Value` 型非保持）。これにより ADR-015 5.6 の自動変数寿命規則と一致し、`ValueProto` ABI を汚染しない。
-- **名前付き `func` 名渡しの併用**: 引数位置では、ラムダ式に加えて既存の名前付き `func` 名（識別子）も同じ callable 枠で渡せる（例: `apply(double, 10)`）。
+- **名前付き `func` 名渡しの併用**: 引数位置では、ラムダ式に加えて既存の名前付き `func` 名（識別子）も同じ callable 枠で渡せる（例: `apply(double, 10)`）。バウンダリーの中の `func`（`log.bump`）は渡せない（ADR-021 2.5、うぇね決定 2026-12-20）。
 - **仮引数 callable の呼び出し**: ユーザー定義 `func` の仮引数として受け取った callable は、本体内で `f(x)` として呼び出せる（別 `func` へのリレー渡しも可）。
 
 #### 2.3. キャプチャ意味論・依存解析・`return`
@@ -1150,7 +1150,8 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   - `reduce(arr, init, f)` — 初期値 `init` から `f(acc, x)` で畳み込んだ結果を返す（ADR-012 により `init` 必須の 3 引数固定）
   - `sort_by(arr, key_fn)` — `key_fn(x)` の比較キーで**昇順・安定ソート**した新配列を返す（`Int`/`Float` 数値昇格、`String` 同士、`Bool` 同士のみ許可、異種型混在は `type.mismatch`）
   - `sort(arr)` — 要素自身を比較して昇順・安定ソートした新配列を返す
-  - `reverse(arr)` — 要素を逆順にした新配列を返す（`sort_by` と組み合わせて降順を表現）
+  - `sort_by_desc(arr, key_fn)` / `sort_desc(arr)` — 降順の**安定ソート**（同じキーの要素は元の順番を保つ）。比較できる型の規則は `sort_by` / `sort` と同じ（うぇね決定 2026-12-20、`v0.2.3` で追加）
+  - `reverse(arr)` — 要素を逆順にした新配列を返す。`sort_by` → `reverse` でも降順になるが、同じキーの要素の順番は元と逆になる。安定した降順が必要なら `sort_by_desc` / `sort_desc` を使う
   - `each(arr, f)` — 各要素へ `f(x)` を適用し、元の配列 `arr` をそのまま返す（パイプライン途中の副作用フック向け）
   - `any(arr, pred)` / `all(arr, pred)` — 短絡評価で真偽値を返す（非 `bool` は `type.mismatch`）
   - `find(arr, pred)` — 条件を満たす最初の要素を返す。見つからない場合はコア `null` を持たないため（ADR-011）`array.not_found` で Fail-Fast（`try` / `recover` / `>> recover` と併用する）
@@ -1164,6 +1165,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 可変長引数は ADR-012 に反するため、**配列を第 1 引数に取る固定長引数**に統一する。
 
 - `muton.str:format(args_array, template)` — `"{}"`（順番指定）および `"{0}"`（位置指定）を展開。最小書式指定（`{:.2f}`, `{:04d}` 等）および `{{` / `}}` エスケープに対応。範囲外インデックス・書式不一致は Fail-Fast。
+  - 同じテンプレートの中で `{}` と `{0}` を混ぜると Fail-Fast（`type.mismatch`、「cannot mix sequential '{}' and positional '{0}' placeholders」）。**Python の `str.format` と同じ挙動**で、Python も自動の番号付けと手動の番号付けの混在をエラーにする（Rust の `format!` は混在を許すが、まとんは厳格な側に揃える。うぇね決定 2026-12-20）。
 - `muton.str:pad_left(s, width, fill)` / `muton.str:pad_right(s, width, fill)` — 文字数基準で左/右埋めする。
 - `muton.str:format_num(val, spec)` — 単一数値を `".2f"` / `"04d"` 等の書式指定で文字列化する。
 
@@ -1177,3 +1179,18 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   1. **返り値の曖昧さを排除する**: `=> expr`（暗黙 return）と `=> { ... }`（明示 `return` 必須）が混在すると、どの記述が値を返すのかが直感的にぼやけ、`muton` の ADR-007（戻り値は常に明示的な `return expr;`）および「厳格な手抜き言語」の方針に反する。
   2. **省略効果が小さい**: 暗黙 return を入れずに `[]() => { return ...; }` だけを許すと、削れるのは `func` の 4 文字だけで記述量はほとんど変わらない。
   3. **構文を 1 通りに寄せる**: 人間・LLM の双方にとってラムダの書き方を `func [caps](params) [: ret] { ... }` の 1 種類に固定する方が、読み書き・診断・学習コストが一貫して低い。
+
+#### 2.5. バウンダリーの中の `func` は callable として渡さない
+- `log { func bump(x) { ... } }` の `log.bump` は、`apply(log.bump, 1)` や `xs >> muton.array:map(log.bump)` のように引数として渡せない。`name.undefined` で止まり、`err.hint` に回避策を示す（うぇね決定 2026-12-20）。
+- 理由: バウンダリーの `func` はメッセージ（`log:bump(x)`）として呼ぶもので、関数値として持ち出すとメッセージ送信と関数値の区別が曖昧になる。ADR-020 2.2 で渡せるのは名前付き `func` の識別子だけとしている。
+- ラムダの中から `log:bump(x)` を呼ぶこともできない。`log` はキャプチャしていない外側変数なので `name.undefined` になり、`[log]` でキャプチャするとスナップショットになるため書き込みは元の `log` に戻らない（ADR-020 2.3）。
+- 回避策: トップレベルに包む `func` を書いて渡す。`func bump_log(x) { return log:bump(x); }` → `xs >> muton.array:map(bump_log)`。書き込みは呼び出し元ブロックの `[out]` に入り、後続ブロックの依存も通常どおり取られる。
+
+#### 2.6. メンバー名には型キーワードを使える（宣言には使えない）
+- `muton.array` を参照できるようにするため、`.` の後ろには型キーワード（`integer` / `float` / `string` / `bool` / `array`）を書ける。これにより `o.string`、`o.array = [1];` のように、メンバー名として型キーワードを読み書きできる。JSON のキー `{"string": ...}` を `load_json` で読んだ値も `o.string` で読める（うぇね決定 2026-12-20）。
+- 一方、`var string = 1;` のような宣言（バウンダリーの中を含む）は、これまでどおり構文エラー。型キーワードは変数名・宣言名としては予約されたまま。
+
+#### 2.7. JSON 配列の中のオブジェクト（既知の制約）
+- `load_json` は、トップレベルとネストしたオブジェクトをバウンダリーのメンバーに展開するが、**配列の要素になっているオブジェクトは JSON 文字列のまま配列に入る**（`Value` に入れ子のマップを表す型が無いため）。`r.age` では読めず、`to_json` で書き戻すとエスケープされた文字列になる。
+- `v0.2.3` ではこの挙動を仕様として明記し、往復で形が変わる点を既知の障害 #29（`tests/KNOWN_ISSUES.md`）として記録する。対応は JSON 対応の拡充時にライブラリレベルで行う（うぇね決定 2026-12-20）。
+- 回避策: 要素ごとに `o.rows[0] >> r:load_json;` と読み直す。または、行を配列の配列（`[name, age, score]`）で表す。

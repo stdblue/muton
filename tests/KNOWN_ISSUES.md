@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体（[expected-failures.txt](expected-failures.txt) 基準）: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / **既知 FAIL 1 件**（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
+全体（[expected-failures.txt](expected-failures.txt) 基準）: v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / **既知 FAIL 3 件**（将来版 #20、JSON 拡充待ち #29、空のバウンダリーへの添字代入・func 内代入 #30）。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / **既知 FAIL 1 件**（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -106,6 +106,17 @@
 | 28 | func 内で短い名前で取り込んだスクリプト（自動変数）の func を呼ぶと、取り込み先の変数が見えない。呼び出し先から戻ると呼び出し元の取り込み済み func も消える | `tests/functional/basic/include_in_func_auto_var.mtn`<br>`tests/functional/basic/include_in_func_rollback.mtn` | `122 122` / `2`、`1` | `undefined variable '__arg.t.n'`（ブロック内・親を明示した名前の取り込みは正常） | 解消（呼び出し時に呼び出し元の取り込み名前空間を引き継ぎ、戻るときに書き戻す。`executor.rs` `push_call_frame` / `pop_call_frame`） |
 
 #28 の補足: 原因は、func 呼び出しのたびに呼び出し元の自動変数（`__arg.*`）を退避する処理が、取り込み名前空間 `__arg.<name>.*` も退避していたこと。取り込み先の func を呼ぶときだけ、その名前空間を呼び出し先から見えるまま残す。取り込み先の func の仮引数名が取り込み名と同じ場合は `name.collision` で止める。取り込み用のスクリプトは各フォルダーの `fixtures/` に置き、`tests/run.sh` は `fixtures/` を単独では実行しない。
+
+## v0.2.2 確認で見つかった障害（2026-12-20、develop `4b63d6b`）
+
+| # | 障害 | 再現スクリプト | 期待 | `4b63d6b` での結果 | 再現 |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 29 | JSON 配列の要素になっているオブジェクトが、JSON 文字列のまま配列に入る。`r.age` で読めず、`to_json` で書き戻すとエスケープされた文字列になり、JSON の形がエラーなしに変わる | `tests/functional/io_stdlib/json_array_of_objects.mtn` | 往復で `"rows":[{"age":30,"name":"a"}, ...]` のまま | `"rows":["{\"age\":30,\"name\":\"a\"}", ...]` | 毎回（未対応。うぇね判断 2026-12-20: いったん仕様として明記し、JSON 対応の拡充時にライブラリレベルで対応） |
+| 30 | 空のバウンダリー `o { }` に、添字代入 `o["b"] = v` と func 内の `o.b = v` でメンバーを追加できない（直接の `o.b = v` は v0.2.3 で修正済み） | `tests/functional/basic/empty_boundary_index_and_func_write.mtn` | `3 5` | 添字代入は `undefined object`、func 内は `undefined variable 'p.b'` | 毎回（v0.2.0 から同じ。メンバーが 1 つでもあれば通る） |
+
+#29 の補足: 原因は `crates/mutonse/src/native.rs` の `json_node_to_value` が、配列の要素の `JsonNode::Object` を `Value::str(JSON テキスト)` にしていること。`Value`（`value.rs`）には入れ子のマップを表す型が無い。トップレベルとネストしたオブジェクトは `o.meta.n` のようにメンバーへ展開されるので影響しない。回避策は、要素ごとに `o.rows[0] >> r:load_json;` と読み直すこと。v0.2.2 の完了条件「JSON 配列の絞り込み」の代表例（`tests/concept/array_pipeline_seq_equiv`）は、行を配列の配列で表している。
+
+#30 の補足: 直接の `o.b = v` は、v0.2.1 の「宣言していない名前への代入を禁止」（ADR-020 4-3）で空のバウンダリーを「存在しない」と判定して止まる退行になっていた。宣言されたバウンダリーを `FuncRegistry.declared_boundaries` に登録し、v0.2.3 で修正した（`tests/functional/basic/empty_boundary_member_add.mtn`）。添字代入と func 内の代入は v0.2.0 でも止まっており、別の経路で空のバウンダリーを見つけられていない。
 
 ## 優先度と対応版（2026-12-18 振り分け、master `0564c3e`）
 

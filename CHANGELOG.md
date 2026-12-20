@@ -55,9 +55,12 @@ v0.2.0 の上に、ロードマップの v0.2.1（キャプチャの規約と構
   - `{}`（順番）と `{0}`（位置）、最小の書式指定（`{:.2f}`、`{:04d}` など）、`{{` / `}}` のエスケープに対応します。範囲外の位置、書式と値の不一致、同じテンプレートでの `{}` と `{0}` の混在は止まります。
 
 #### 構文
-- `.` の後ろに型キーワード（`array` など）を書けるようにしました。`muton.array` を参照するためです。`var array = ...;` のような宣言は、これまでどおりできません。
+- `.` の後ろに型キーワード（`array` など）を書けるようにしました。`muton.array` を参照するためです。メンバー名としては `o.string`、`o.array = [1];` のように読み書きでき、JSON のキー `{"string": ...}` も `o.string` で読めます。`var string = ...;` のような宣言は、これまでどおりできません（ADR-021 2.6、うぇね決定 2026-12-20）。
 
 #### 仕様の決定（ADR-021）
+- `format` の中で `{}` と `{0}` を混ぜると止まります。Python の `str.format` と同じ挙動です（ADR-021 2.3、うぇね決定 2026-12-20）。
+- バウンダリーの中の `func`（`log.bump`）は、callable として渡せません。`name.undefined` で止まり、`err.hint` に回避策（トップレベルの `func` で包む）が出ます（ADR-021 2.5、うぇね決定 2026-12-20）。
+- JSON 配列の要素になっているオブジェクトは、JSON 文字列のまま配列に入ります。`to_json` で書き戻すと文字列になる点は既知の障害 #29 として記録し、JSON 対応の拡充時にライブラリで対応します（ADR-021 2.7、うぇね決定 2026-12-20）。
 - 配列の変換用に契約（`Streamable` の流用や `Iterable` などの新設）は追加しません。`muton.array` は配列値を受け取る関数群です。
 - `func` を省略したアロー構文のラムダ（`(x) => expr`、`[](x) => { ... }`）は採用しません。ラムダの書き方は `func [caps](params) [: T] { ... }` だけです。
 
@@ -67,6 +70,11 @@ v0.2.0 の上に、ロードマップの v0.2.1（キャプチャの規約と構
   - `tests/concept/array_callback_effect_order`: `map` / `each` / `filter` / `reduce` に渡した関数、ラムダから呼んだ関数、別の関数を経由して渡した関数がバウンダリーへ書き込んでも、後続ブロックがスクリプト順どおりの値を読む（Milestone 1.2 完了条件）。
   - `functional/basic/array_higher_order`、`functional/error_handling/array_callback_recover`、`functional/io_stdlib/str_format`。
   - `syntax/array_pipeline_ok`、`syntax/arrow_lambda_rejected`、`syntax/arrow_lambda_capture_rejected`。
+
+### 配列の降順ソートと不具合修正（v0.2.3）
+- **`muton.array:sort_desc(arr)` / `sort_by_desc(arr, key_fn)` を追加**（ADR-021 2.2、うぇね決定 2026-12-20）: 降順の安定ソートです。同じキーの要素は元の順番を保ちます。`sort_by` → `reverse` でも降順になりますが、同じキーの要素の順番が逆になります。
+- **空のバウンダリーにメンバーを追加できなかった退行を修正**: v0.2.1 の「宣言していない名前への代入を禁止」で、`o { }` の後の `o.b = 3;` / `var o.b = 3;` が `name.undefined` になっていました（v0.2.0 では通っていました）。宣言されたバウンダリーを実行前に登録するようにしました。空のバウンダリーへの添字代入 `o["b"] = 3;` と func 内の `o.b = 3;` は v0.2.0 から止まっており、既知の障害 #30 として記録しました。
+- 試験: `functional/basic/array_sort_desc`、`functional/basic/empty_boundary_member_add`、`functional/error_handling/array_boundary_func_arg` を追加しました。既知の障害の再現スクリプト `functional/io_stdlib/json_array_of_objects`（#29）と `functional/basic/empty_boundary_index_and_func_write`（#30）を、既知 FAIL として登録しました。
 
 ### 性能（v0.2.3）
 - **配列の添字読みと文字列の連結を、長さに比例しない時間にした**（うぇね決定 2026-12-20）。文字列と配列の中身を `Arc` で共有し、書き込むときだけ複製する（値レベルの書き込み時複製）。文字列の `+=` と、`e` が変数を書き換えない `x = x + e` はその場の追記として実行する。値渡し・ブロックのスナップショット・`try` のロールバックの意味は変えていない（[mutonse.md 2 章](docs/mutonse.md#2-オブジェクトグラフundoredocommit)）。
