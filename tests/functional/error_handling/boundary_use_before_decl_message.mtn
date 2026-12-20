@@ -1,0 +1,4 @@
+// 目的: 宣言より前のメッセージ送信と書き込みも止まること（ADR-022 2.6）
+// 状態: PASS
+{ counter:inc; }
+counter { var n = 0; func inc { n += 1; } }

@@ -53,6 +53,9 @@ pub struct IrModule {
     pub contracts: Vec<Vec<String>>,
     pub vars: Vec<IrVarDecl>,
     pub funcs: Vec<FuncDecl>,
+    /// Number of blocks lowered before this declaration (ADR-022 2.6): blocks with a smaller
+    /// id come earlier in source order and must not touch this boundary.
+    pub declared_at_block: usize,
 }
 
 impl IrModule {
@@ -201,8 +204,10 @@ pub fn lower_to_ir_with_warding(
     script_id: &str,
     file_warding: Option<SpaceKind>,
 ) -> IrProgram {
+    // ADR-022: statements and non-constant initializers inside boundary declarations run.
+    let program = crate::boundary_init::desugar_boundary_bodies(program);
     let mut builder = IrBuilder::new(engine_id.to_string(), script_id.to_string(), file_warding);
-    builder.lower_program(program);
+    builder.lower_program(&program);
     builder.finish()
 }
 
@@ -559,6 +564,7 @@ impl IrBuilder {
             contracts: contracts.to_vec(),
             vars,
             funcs,
+            declared_at_block: self.blocks.len(),
         });
 
         for (n_vis, n_const, n_shared, n_kind, n_path, n_contracts, n_items) in nested_modules {

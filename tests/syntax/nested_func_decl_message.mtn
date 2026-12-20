@@ -1,0 +1,6 @@
+// 目的: func の中の名前付き func 宣言は構文エラーになり、エラー文がラムダの規則と取り違えないこと
+// 状態: FAIL（KNOWN_ISSUES #34。develop 5bd02b8 で「lambda expressions are only allowed in call argument positions」）
+func outer(x) {
+    func inner(y) { return y + 1; }
+    return inner(x);
+}

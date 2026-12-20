@@ -1,0 +1,6 @@
+// 目的: 別々のバウンダリー宣言の中の文が並列に走ること（ADR-022）。逐次なら 0.8 秒以上かかる
+// 状態: PASS (ADR-022 実装時: 約 0.42 秒)
+import muton.time;
+a { var x = 0; muton.time:sleep_ms(400); x = 1; }
+b { var y = 0; muton.time:sleep_ms(400); y = 2; }
+stdout << a.x + b.y << endl;

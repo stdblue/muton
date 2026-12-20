@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体（[expected-failures.txt](expected-failures.txt) 基準）: v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / **既知 FAIL 3 件**（将来版 #20、JSON 拡充待ち #29、空のバウンダリーへの添字代入・func 内代入 #30）。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / **既知 FAIL 1 件**（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
+全体（[expected-failures.txt](expected-failures.txt) 基準）: ADR-022（#31 解消）と棚卸しの障害登録（#32〜#35）の時点で 171 件中 164 PASS / **既知 FAIL 7 件**（#20、#29、#30、#32〜#35）。v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / **既知 FAIL 3 件**（将来版 #20、JSON 拡充待ち #29、空のバウンダリーへの添字代入・func 内代入 #30）。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / **既知 FAIL 1 件**（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -117,6 +117,18 @@
 #29 の補足: 原因は `crates/mutonse/src/native.rs` の `json_node_to_value` が、配列の要素の `JsonNode::Object` を `Value::str(JSON テキスト)` にしていること。`Value`（`value.rs`）には入れ子のマップを表す型が無い。トップレベルとネストしたオブジェクトは `o.meta.n` のようにメンバーへ展開されるので影響しない。回避策は、要素ごとに `o.rows[0] >> r:load_json;` と読み直すこと。v0.2.2 の完了条件「JSON 配列の絞り込み」の代表例（`tests/concept/array_pipeline_seq_equiv`）は、行を配列の配列で表している。
 
 #30 の補足: 直接の `o.b = v` は、v0.2.1 の「宣言していない名前への代入を禁止」（ADR-020 4-3）で空のバウンダリーを「存在しない」と判定して止まる退行になっていた。宣言されたバウンダリーを `FuncRegistry.declared_boundaries` に登録し、v0.2.3 で修正した（`tests/functional/basic/empty_boundary_member_add.mtn`）。添字代入と func 内の代入は v0.2.0 でも止まっており、別の経路で空のバウンダリーを見つけられていない。
+
+## 言語機能の棚卸しで見つかった障害（2026-12-20、develop `5bd02b8`）
+
+| # | 障害 | 再現スクリプト | 期待 | `5bd02b8` での結果 | 再現 |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 31 | バウンダリー宣言の中の初期値が式（`var x = 2 * 3;`、`var x = base;`、`var s:string = "x" + "y";`）だと黙って整数 `0` になり、宣言の中の代入・`if`・`for`・`stdout <<` は黙って捨てられる。`a { var x = 0; } a { x = 5; }` の開き直しも同じ | `tests/functional/basic/boundary_decl_init_expr.mtn`<br>`tests/functional/basic/boundary_decl_statements.mtn`<br>`tests/concept/boundary_decl_source_order.mtn`<br>`tests/concept/boundary_decl_const_after_init.mtn`<br>`tests/functional/error_handling/boundary_decl_init_type_mismatch.mtn`<br>`tests/functional/concurrency/boundary_decl_parallel.mtn`<br>`tests/performance/boundary_decl_parallel.mtn` | 式を評価し、文を実行する（ADR-022、うぇね決定 2026-12-20） | `0` / 文が実行されない | 解消（ADR-022。宣言の中身を初期化 func に変換し、宣言の位置で 1 セルとして呼ぶ。宣言より前の参照は実行前にエラー、ADR-022 2.6） |
+| 32 | 配列への `:count` が要素数ではなく `1` を返す。`muton.collection` の `size` も `1`。`:len` は正しい | `tests/functional/basic/array_count_message.mtn` | `3 3 3` | `1 3 1` | 毎回 |
+| 33 | バウンダリーの中の `func` から、同じバウンダリーの別の `func` を短い名前 `inc()` で呼ぶと `undefined function`。`c:inc;` と書けば通る。変数は 3 章の解決順どおり自分のメンバーを先に探すが、func の呼び出しには適用されていない | `tests/functional/basic/boundary_func_sibling_call.mtn` | `2` | `undefined function 'inc'` | 毎回（仕様の明記が必要: 許すか、`c:inc` だけにするか） |
+| 34 | `func` の中の名前付き `func` 宣言（`func inner(y) { ... }`）が、「lambda expressions are only allowed in call argument positions」という取り違えたエラー文になる | `tests/syntax/nested_func_decl_message.mtn` | 入れ子の func 宣言は書けない、という趣旨のエラー | ラムダの配置規則のエラー | 毎回 |
+| 35 | 型を宣言したバウンダリーのメンバー（`a { var s:string = ""; }`）へ、宣言の外から別の型を代入できる（`a.s = 1;`、バウンダリーの func の中の `s = 1;`）。トップレベルの `var a:integer` は止まる | `tests/functional/basic/typed_boundary_member_write.mtn` | `type.mismatch` が 2 回 | どちらも通る | 毎回（v0.2.0 以前から。宣言の中の初期化だけは ADR-022 で検査する） |
+
+#31 の補足: 原因は 2 か所。`crates/mutonse/src/scheduler.rs` が初期値をリテラル・単項マイナス・配列リテラルしか評価せず、それ以外を `Value::Int(0)` にしていたこと。`crates/muton-lang/src/ir.rs` の `collect_module` が `var` 以外の文を `Item::Stmt(_) => {}` で捨てていたこと。`grammar.ebnf` の `module_decl` は `item*` で文を許していた。
 
 ## 優先度と対応版（2026-12-18 振り分け、master `0564c3e`）
 
