@@ -458,6 +458,28 @@ impl Resolver {
                     self.resolve_stmt(s, &mut r_scope)?;
                 }
             }
+            ExprKind::Lambda {
+                captures,
+                params,
+                body,
+                ..
+            } => {
+                for cap in captures.iter_mut() {
+                    *cap = scope.expand_chain(cap);
+                }
+                let mut l_scope = scope.child();
+                for cap in captures.iter() {
+                    if let Some(last) = cap.last() {
+                        l_scope.aliases.remove(last);
+                    }
+                }
+                for p in params.iter() {
+                    l_scope.aliases.remove(&p.name);
+                }
+                for s in body.iter_mut() {
+                    self.resolve_stmt(s, &mut l_scope)?;
+                }
+            }
         }
         Ok(())
     }

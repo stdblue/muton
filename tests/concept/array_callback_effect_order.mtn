@@ -1,0 +1,21 @@
+// 目的: muton.array に渡した関数がバウンダリーへ書き込むとき、その書き込みが呼び出し元ブロックの [out] に入り、後続ブロックがスクリプト順どおりにその結果を読むこと（roadmap Milestone 1.2 完了条件、ADR-021 2.2）
+// 状態: PASS (v0.2.2)
+// 補足: sleep_ms で書き込み側を遅らせ、依存を取りこぼすと後続ブロックが古い値を読むようにしている。並列実行で毎回この結果になることを -n 回で確かめる
+import muton.array;
+import muton.time;
+log { var count = 0; var sum = 0; }
+func record(x) { muton.time:sleep_ms(5); log.count += 1; log.sum += x; return x * 2; }
+func relay(xs, f) { return xs >> muton.array:map(f); }
+var items = [1, 2, 3, 4, 5];
+{ var a = items >> muton.array:map(record); }
+{ stdout << "map " << log.count << " " << log.sum << endl; }
+{ var b = items >> muton.array:map(func (x) { return record(x); }); }
+{ stdout << "lambda " << log.count << " " << log.sum << endl; }
+{ var c = relay(items, record); }
+{ stdout << "relay " << log.count << " " << log.sum << endl; }
+{ var d = items >> muton.array:each(record); }
+{ stdout << "each " << log.count << " " << log.sum << endl; }
+{ var e = items >> muton.array:filter(func (x) { record(x); return x > 2; }); }
+{ stdout << "filter " << log.count << " " << log.sum << endl; }
+{ var f = items >> muton.array:reduce(0, func (acc, x) { return acc + record(x); }); }
+{ stdout << "reduce " << log.count << " " << log.sum << endl; }

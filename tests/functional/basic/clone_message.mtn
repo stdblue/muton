@@ -1,0 +1,18 @@
+// 目的: :clone でプリミティブ・バウンダリーを複製でき、const / frozen からの複製は可変になること。バウンダリーの直接代入と複製不能な組み込みは contract.violation（ADR-012、ADR-020 2.4）
+// 状態: PASS (v0.2.1)
+import muton.clonable;
+const DEFAULT_OPT { var port = 8080; var host = "localhost"; }
+var opt = DEFAULT_OPT:clone;
+opt.port = 9000;
+opt:freeze;
+var opt2 = opt:clone;
+opt2.port = 7000;
+var n = 42;
+var n2 = n:clone;
+n2 = 99;
+stdout << DEFAULT_OPT.port << " " << opt.port << " " << opt2.port << " " << opt2.host << " " << n << " " << n2 << endl;
+try { var copy = opt2; } recover (e) { stdout << "direct " << e.code << endl; }
+try { var s = stdout:clone; } recover (e) { stdout << "stdout " << e.code << endl; }
+try { var f = muton.fs:clone; } recover (e) { stdout << "fs " << e.code << endl; }
+func check<T : Clonable>() { return true; }
+stdout << opt2:check() << endl;

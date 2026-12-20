@@ -220,5 +220,10 @@ postfix_op   := '[' expr ']'
               | '.' identifier
               | ':' selector_path ( '(' arg_list? ')' )? ;
 
-arg_list     := expr ( ',' expr )* ','? ;
+(* ADR-020: 明示キャプチャ付き軽量ラムダ式（呼び出し引数位置限定、値スナップショット渡し） *)
+capture_item := qualified_ident ;
+capture_list := '[' ( capture_item ( ',' capture_item )* )? ']' ;
+lambda_expr  := "func" capture_list? '(' param_list? ')' type_annotation? '{' statement* '}' ;
+
+arg_list     := ( lambda_expr | expr ) ( ',' ( lambda_expr | expr ) )* ','? ;
 primary_expr := identifier | literal | '(' expr ')' | '[' arg_list? ']' ;

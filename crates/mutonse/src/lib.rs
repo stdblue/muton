@@ -1576,7 +1576,7 @@ impl Engine {
                     };
                     let out = self.run_interactive(source).map_err(|e| e.to_string())?;
                     if !out.stdout.is_empty() {
-                        return Ok(Value::String(out.stdout));
+                        return Ok(Value::str(out.stdout));
                     }
                     if let Some((_, val)) = out.anonymous_result {
                         return Ok(val);
@@ -1609,7 +1609,7 @@ impl Engine {
                         kind,
                         muton_lang::uml::UmlFormat::Mermaid,
                     );
-                    return Ok(Value::String(diagram));
+                    return Ok(Value::str(diagram));
                 }
                 _ => {}
             }
@@ -2291,6 +2291,7 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.stdio"
             | "muton.fs"
             | "muton.str"
+            | "muton.array"
             | "muton.math"
             | "muton.time"
             | "muton.env"
@@ -2318,7 +2319,7 @@ fn parse_admin_message_call(body: &str) -> (String, Vec<Value>) {
                                 .and_then(|s| s.strip_suffix('"'))
                                 .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
                                 .unwrap_or(t);
-                            Value::String(unquoted.to_string())
+                            Value::str(unquoted.to_string())
                         })
                         .collect()
                 };
@@ -2335,7 +2336,7 @@ fn parse_admin_message_call(body: &str) -> (String, Vec<Value>) {
                 .and_then(|s| s.strip_suffix('"'))
                 .or_else(|| p.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
                 .unwrap_or(p);
-            Value::String(unquoted.to_string())
+            Value::str(unquoted.to_string())
         })
         .collect();
     (selector, args)
@@ -2601,9 +2602,9 @@ mod tests {
         let ls_out = engine.run_interactive("SampleA:ls;").unwrap();
         assert_eq!(
             ls_out.anonymous_result.map(|(_, v)| v),
-            Some(Value::Array(vec![
-                Value::String("mutonse.local.repl.SampleA.x".to_string()),
-                Value::String("mutonse.local.repl.SampleA.y".to_string()),
+            Some(Value::array(vec![
+                Value::str("mutonse.local.repl.SampleA.x".to_string()),
+                Value::str("mutonse.local.repl.SampleA.y".to_string()),
             ]))
         );
     }
@@ -2894,7 +2895,7 @@ mod tests {
         // Pre-encode a real Protobuf CallMessageResponse returning a String value
         let resp = pb::CallMessageResponse {
             ok: true,
-            result: Some(mesh::value_to_proto(&Value::String(
+            result: Some(mesh::value_to_proto(&Value::str(
                 "Hello from Wasm Protobuf!".to_string(),
             ))),
             error: String::new(),
@@ -3110,7 +3111,7 @@ mod tests {
         assert_eq!(engine2.read(&app_count_key), Some(Value::Int(42)));
         assert_eq!(
             engine2.read(&app_title_key),
-            Some(Value::String("hello muton".to_string()))
+            Some(Value::str("hello muton".to_string()))
         );
         assert_eq!(engine2.read(&vault_secret_key), Some(Value::Int(999)));
         assert_eq!(
@@ -3180,11 +3181,11 @@ mod tests {
         assert_eq!(out.stdout, "42,true,3.5,42,42");
         assert_eq!(
             engine.read("mutonse.local.script_1.FromTxt.name"),
-            Some(Value::String("Hello\nmuton".to_string()))
+            Some(Value::str("Hello\nmuton".to_string()))
         );
         assert_eq!(
             engine.read("mutonse.local.script_1.FromBin.name"),
-            Some(Value::String("Hello\nmuton".to_string()))
+            Some(Value::str("Hello\nmuton".to_string()))
         );
 
         // Verify the binary file actually starts with the MTNB\x01 binary magic
@@ -3244,7 +3245,7 @@ mod tests {
         assert!(engine.undo());
         assert_eq!(
             engine.read("mutonse.local.repl.User.role"),
-            Some(Value::String("admin".to_string()))
+            Some(Value::str("admin".to_string()))
         );
 
         // clear removes all keys and is_empty becomes true
@@ -3339,7 +3340,7 @@ mod tests {
         );
         assert_eq!(
             engine.read("mutonse.local.repl.CloneUser.name"),
-            Some(Value::String("Alice".to_string()))
+            Some(Value::str("Alice".to_string()))
         );
         assert_eq!(
             engine.read("mutonse.local.repl.CloneUser.age"),
@@ -3347,7 +3348,7 @@ mod tests {
         );
         assert_eq!(
             engine.read("mutonse.local.repl.CloneUser.profile.email"),
-            Some(Value::String("alice@example.com".to_string()))
+            Some(Value::str("alice@example.com".to_string()))
         );
 
         // External JSON string -> LoadJson -> Collection access
@@ -3425,7 +3426,7 @@ mod tests {
         );
         assert_eq!(
             engine.read("mutonse.local.repl.Account.status"),
-            Some(Value::String("recovered".to_string()))
+            Some(Value::str("recovered".to_string()))
         );
 
         // 2. `retry(3) { ... } recover (err) { ... }` stops after 1 attempt on non-retryable errors (ADR-010)
@@ -4247,7 +4248,7 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(node_b.read("SharedRoom.count"), Some(Value::Int(10)));
         assert_eq!(
             node_b.read("SharedRoom.topic"),
-            Some(Value::String("init".to_string()))
+            Some(Value::str("init".to_string()))
         );
 
         // Node A -> Node B live propagation
@@ -4262,7 +4263,7 @@ stdout << c << "|" << d << "|" << e << endl;
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert_eq!(
             node_a.read("SharedRoom.topic"),
-            Some(Value::String("updated_by_b".to_string()))
+            Some(Value::str("updated_by_b".to_string()))
         );
     }
 
@@ -4289,7 +4290,7 @@ stdout << c << "|" << d << "|" << e << endl;
         node_b.connect_peer(&ep_a).await.unwrap();
         assert_eq!(
             node_b.read("SharedState.temp"),
-            Some(Value::String("ephemeral".to_string()))
+            Some(Value::str("ephemeral".to_string()))
         );
 
         // 1. ETag CAS: stale expected_etag fails fast with CAS conflict
@@ -4298,7 +4299,7 @@ stdout << c << "|" << d << "|" << e << endl;
             ep_a.clone(),
             node_b.id.clone(),
             "SharedState.versioned".to_string(),
-            Some(Value::String("should_fail".to_string())),
+            Some(Value::str("should_fail".to_string())),
             node_b.tick_hlc(),
             current_etag ^ 0xDEAD,
             false,
@@ -4314,7 +4315,7 @@ stdout << c << "|" << d << "|" << e << endl;
             ep_a.clone(),
             node_b.id.clone(),
             "SharedState.versioned".to_string(),
-            Some(Value::String("v2".to_string())),
+            Some(Value::str("v2".to_string())),
             fresh_hlc,
             current_etag,
             false,
@@ -4324,7 +4325,7 @@ stdout << c << "|" << d << "|" << e << endl;
         .unwrap();
         assert_eq!(
             node_a.read("SharedState.versioned"),
-            Some(Value::String("v2".to_string()))
+            Some(Value::str("v2".to_string()))
         );
 
         // 2. HLC LWW: an older HLC update arriving late is safely ignored
@@ -4332,7 +4333,7 @@ stdout << c << "|" << d << "|" << e << endl;
             ep_a.clone(),
             "stale_peer".to_string(),
             "SharedState.versioned".to_string(),
-            Some(Value::String("ancient_value".to_string())),
+            Some(Value::str("ancient_value".to_string())),
             fresh_hlc.saturating_sub(1000),
             0,
             false,
@@ -4342,7 +4343,7 @@ stdout << c << "|" << d << "|" << e << endl;
         .unwrap();
         assert_eq!(
             node_a.read("SharedState.versioned"),
-            Some(Value::String("v2".to_string()))
+            Some(Value::str("v2".to_string()))
         );
 
         // 3. Delete propagation across `public shared`
@@ -4397,7 +4398,7 @@ stdout << c << "|" << d << "|" << e << endl;
             .unwrap();
         assert_eq!(
             node_b.read("SharedCfg.host"),
-            Some(Value::String("unlocked".to_string()))
+            Some(Value::str("unlocked".to_string()))
         );
 
         // 2. Service unregistration gossips to Node B
@@ -4516,7 +4517,7 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(out.stdout, "hello");
         assert_eq!(
             engine.read("mutonse.local.my.app.name.greeting"),
-            Some(Value::String("hello".to_string()))
+            Some(Value::str("hello".to_string()))
         );
 
         // 2. Version mismatch fails fast before execution
@@ -4564,7 +4565,7 @@ stdout << c << "|" << d << "|" << e << endl;
         assert_eq!(file_out.stdout, "café");
         assert_eq!(
             engine.read("mutonse.local.cafe.app.label"),
-            Some(Value::String("café".to_string()))
+            Some(Value::str("café".to_string()))
         );
 
         // 5. Unsupported encoding fails fast
@@ -5940,5 +5941,400 @@ try {
             msg2.contains("2:") && msg2.contains("nosuch") && !msg2.contains("Expr {"),
             "unexpected undefined func error display: {msg2}"
         );
+    }
+
+    #[test]
+    fn v021_lambda_capture_and_clonable_adr020() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        // 1. Explicit value capture + local reassignment does not propagate back to outer var
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var a = 10;
+                var r = apply(func [a](x) {
+                    a = a + 100;
+                    return x + a;
+                }, 5);
+                stdout << r << "|" << a;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "115|10");
+
+        // 2. Uncaptured outer variable fails fast with name.undefined
+        let err = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var secret = 42;
+                try {
+                    var r = apply(func (x) { return x + secret; }, 1);
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(err.stdout, "name.undefined");
+
+        // 3. Boundary capture [opt] and member path capture [opt.port] + duplicate local name rejection
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                opt { var port = 8080; }
+                var r1 = apply(func [opt](x) {
+                    opt.port = 9999;
+                    return x + opt.port;
+                }, 1);
+                var r2 = apply(func [opt.port](x) {
+                    return x + port;
+                }, 2);
+                stdout << r1 << "|" << r2 << "|" << opt.port;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "10000|8082|8080");
+
+        let dup = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var port = 1;
+                opt { var port = 2; }
+                try {
+                    var r = apply(func [port, opt.port](x) { return x + port; }, 0);
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(dup.stdout, "name.collision");
+
+        // 4. Named `func` passing & callable relay (and lambda `return` does not return from caller)
+        let out = engine
+            .run_source(
+                r#"
+                func double(n) { return n * 2; }
+                func apply(f, x) { return f(x); }
+                func wrap(f, x) {
+                    var y = apply(f, x);
+                    return y + 1;
+                }
+                var r1 = apply(double, 10);
+                var r2 = wrap(double, 10);
+                var r3 = wrap(func (n) { return n + 5; }, 10);
+                stdout << r1 << "|" << r2 << "|" << r3;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "20|21|16");
+
+        // 5. Snapshot ordering: lambda captures value before subsequent block writes
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var base = 1;
+                { var r = apply(func [base](x) { return x + base; }, 10); stdout << r; }
+                { base = 50; }
+                stdout << "|" << base;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "11|50");
+
+        // 6. `muton.clonable`: `:clone` on primitives & boundaries (mutable copy from const/frozen)
+        let out = engine
+            .run_source(
+                r#"
+                import muton.clonable;
+                const DEFAULT_OPT {
+                    var port = 8080;
+                    var host = "localhost";
+                }
+                var opt = DEFAULT_OPT:clone;
+                opt.port = 9000;
+                opt:freeze;
+                var opt2 = opt:clone;
+                opt2.port = 7000;
+                var n = 42;
+                var n2 = n:clone;
+                n2 = 99;
+                stdout << DEFAULT_OPT.port << "|" << opt.port << "|" << opt2.port << "|" << n << "|" << n2;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "8080|9000|7000|42|99");
+
+        // 7. Direct boundary assignment without `:clone` fails fast with contract.violation
+        let out = engine
+            .run_source(
+                r#"
+                opt { var port = 8080; }
+                try {
+                    var copy = opt;
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "contract.violation");
+
+        // 8. Non-Clonable built-ins fail fast with contract.violation
+        for expr in ["stdin:clone", "stdout:clone", "stderr:clone", "muton.env:clone", "muton.fs:clone"] {
+            let src = format!(
+                "try {{ var x = {expr}; }} recover (e) {{ stdout << e.code; }}"
+            );
+            let out = engine.run_source(&src).unwrap();
+            assert_eq!(out.stdout, "contract.violation", "expr={expr}");
+        }
+
+        // 9. `Clonable` contract satisfaction via L5 `:clone`
+        let out = engine
+            .run_source(
+                r#"
+                import muton.clonable;
+                func check_clonable<T : Clonable>() { return true; }
+                cfg { var v = 1; }
+                stdout << cfg:check_clonable();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "true");
+
+        // 10. Direct scalar `:clone` on a boundary expression (not assignment) is rejected cleanly
+        let out = engine
+            .run_source(
+                r#"
+                import muton.clonable;
+                cfg { var v = 1; }
+                try {
+                    stdout << cfg:clone;
+                } recover (e) {
+                    stdout << e.code;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "contract.violation");
+
+        // 11. Writes / message targets on uncaptured outer variables fail fast instead of
+        //     being silently dropped (ADR-020 2.3)
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                var top = 5;
+                box { var n = 0; var xs = [1]; }
+                try { apply(func [](x) { top = 9; return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { box.n = x; return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { box["n"] = x; return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { box.xs:push(x); return 0; }, 1); } recover (e) { stdout << e.code << ","; }
+                try { apply(func [](x) { return box.xs:len; }, 1); } recover (e) { stdout << e.code << ","; }
+                var ok = apply(func [box](x) { var z = x; z = z + 1; box.n = z; box.xs:push(z); return box.n + box.xs:len; }, 1);
+                stdout << top << "|" << box.n << "|" << box.xs:len << "|" << ok;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "name.undefined,name.undefined,name.undefined,name.undefined,name.undefined,5|0|1|4"
+        );
+
+        // 12. A callable parameter can be captured by name (ADR-020 4-1)
+        let out = engine
+            .run_source(
+                r#"
+                func apply(f, x) { return f(x); }
+                func outer(f) { return apply(func [f](x) { return f(x) + 1; }, 10); }
+                stdout << outer(func (v) { return v * 2; });
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "21");
+
+        // 13. Assignment never declares a variable (ADR-011, ADR-020 4-3)
+        let out = engine
+            .run_source(
+                r#"
+                var y = 1;
+                func set_y(v) { y = v; }
+                func make_local() { t = 3; return t; }
+                set_y(5);
+                try { make_local(); } recover (e) { stdout << e.code << ","; }
+                try { w = 5; } recover (e) { stdout << e.code << ","; }
+                stdout << y;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "name.undefined,name.undefined,5");
+    }
+
+    #[test]
+    fn v022_muton_array_pipeline_indexed_and_str_format_adr021() {
+        let engine = Engine::new("local");
+
+        // 1. Pipeline parity with foreach: filter -> map -> sort_by -> reverse -> reduce (plus alias)
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array as arr;
+                import muton.str;
+                var rows = [["alice", 30], ["bob", 10], ["carol", 50], ["dave", 30]];
+                var min_score = 20;
+
+                // Pipeline version
+                var filtered = rows
+                    >> arr:filter(func [min_score](r) { return r[1] >= min_score; })
+                    >> arr:sort_by(func (r) { return r[1]; })
+                    >> arr:reverse;
+                var names = filtered >> arr:map(func (r) { return r[0]; });
+                var total = filtered >> arr:reduce(0, func (acc, r) { return acc + r[1]; });
+                var formatted = [names >> muton.str:join(","), total]
+                    >> muton.str:format("{0}={1:04d}");
+
+                // Equivalent foreach version
+                var fe_rows = [];
+                foreach (var r in rows) {
+                    if (r[1] >= min_score) {
+                        fe_rows:push(r);
+                    }
+                }
+                var fe_total = 0;
+                foreach (var r in fe_rows) {
+                    fe_total += r[1];
+                }
+                stdout << formatted << "|" << fe_total << "|" << (total == fe_total);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "carol,dave,alice=0110|110|true");
+
+        // 2. sort / any / all / find (hit & array.not_found with >> recover) / each
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                var xs = [3, 1, 4, 1, 5];
+                var sorted = xs >> muton.array:sort;
+                var has_five = xs >> muton.array:any(func (x) { return x == 5; });
+                var all_pos = xs >> muton.array:all(func (x) { return x > 0; });
+                var found = xs >> muton.array:find(func (x) { return x > 3; });
+                var missing = xs
+                    >> muton.array:find(func (x) { return x > 99; })
+                    >> recover (e) { return e.code; };
+                var seen = [];
+                var echoed = [10, 20] >> muton.array:each(func (x) { return x; });
+                stdout << sorted[0] << "," << sorted[4] << "|" << has_five << "|" << all_pos << "|" << found << "|" << missing << "|" << echoed:len;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "1,5|true|true|4|array.not_found|2");
+
+        // 3. Indexed ops: map_indexed / filter_indexed / each_indexed / enumerate
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                import muton.str;
+                acc { var sum = 0; }
+                func add_sum(n) { acc.sum += n; }
+                var labels = ["a", "b", "c", "d"]
+                    >> muton.array:filter_indexed(func (i, v) { return i % 2 == 0; })
+                    >> muton.array:map_indexed(func (i, v) { return [i, v] >> muton.str:format("{}:{}"); });
+                var pairs = ["x", "y"] >> muton.array:enumerate;
+                [10, 20, 30] >> muton.array:each_indexed(func (i, v) {
+                    add_sum(i * v);
+                });
+                stdout << (labels >> muton.str:join(",")) << "|" << pairs[1][0] << ":" << pairs[1][1] << "|" << acc.sum;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "0:a,1:c|1:y|80");
+
+        // 4. Side-effecting named `func` and lambda inside blocks stay sequentially equivalent
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                bank { var balance = 0; }
+                func deposit(n) { bank.balance += n; return n; }
+                { [1, 2, 3, 4] >> muton.array:map(deposit); }
+                { [5, 5] >> muton.array:each(func (x) { deposit(x); }); }
+                { var snap = bank.balance; stdout << snap; }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "20");
+
+        // 5. bail inside callback rolls back state and propagates to try/recover & >> recover
+        let out = engine
+            .run_source(
+                r#"
+                import muton.array;
+                state { var count = 0; }
+                func bump_state() { state.count += 1; }
+                try {
+                    [1, 2, 3] >> muton.array:map(func (x) {
+                        bump_state();
+                        if (x == 2) { bail 7, "stop"; }
+                        return x;
+                    });
+                } recover (e) {
+                    stdout << state.count << "|" << e.code << "|" << e.user_code;
+                }
+                var fb = [1, 2, 3]
+                    >> muton.array:map(func (x) {
+                        if (x == 2) { bail "boom"; }
+                        return x;
+                    })
+                    >> recover (e) { return 999; };
+                stdout << "|" << fb;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "0|user.bailed|7|999");
+
+        // 6. Strict type checks (ADR-011): non-bool predicate, void map callback, mixed sort keys
+        for src in [
+            r#"import muton.array; try { [1,2] >> muton.array:filter(func (x) { return x; }); } recover (e) { stdout << e.code; }"#,
+            r#"import muton.array; try { [1,2] >> muton.array:map(func (x) { var y = x; }); } recover (e) { stdout << e.code; }"#,
+            r#"import muton.array; try { [1, "a"] >> muton.array:sort; } recover (e) { stdout << e.code; }"#,
+        ] {
+            let out = engine.run_source(src).unwrap();
+            assert_eq!(out.stdout, "type.mismatch", "src={src}");
+        }
+
+        // 7. muton.str formatting: positional, sequential, escapes, format_num, pad_left, pad_right
+        let out = engine
+            .run_source(
+                r#"
+                import muton.str;
+                var a = ["muton", 3.14159] >> muton.str:format("{{ {0}: {1:.2f} }}");
+                var b = [7, "ok"] >> muton.str:format("{:03d}-{}");
+                var c = 255 >> muton.str:format_num("X");
+                var d = "42" >> muton.str:pad_left(5, "0");
+                var e = "hi" >> muton.str:pad_right(4, "_");
+                stdout << a << "|" << b << "|" << c << "|" << d << "|" << e;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "{ muton: 3.14 }|007-ok|FF|00042|hi__");
+
+        // Format errors fail fast
+        for src in [
+            r#"import muton.str; try { [1, 2] >> muton.str:format("{} {1}"); } recover (e) { stdout << e.code; }"#,
+            r#"import muton.str; try { [1] >> muton.str:format("{2}"); } recover (e) { stdout << e.code; }"#,
+        ] {
+            let out = engine.run_source(src).unwrap();
+            assert_eq!(out.stdout, "type.mismatch", "src={src}");
+        }
     }
 }

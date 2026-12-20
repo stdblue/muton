@@ -130,6 +130,162 @@ pub fn captures(pattern: &str, text: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// Pad `s` on the left with `fill` until its Unicode char length reaches `width`.
+pub fn pad_left(s: &str, width: i64, fill: &str) -> Result<String, String> {
+    let fill_ch = fill
+        .chars()
+        .next()
+        .ok_or_else(|| "pad fill string must not be empty".to_string())?;
+    let target = width.max(0) as usize;
+    let cur = s.chars().count();
+    if cur >= target {
+        return Ok(s.to_string());
+    }
+    let mut out = String::with_capacity(s.len() + (target - cur) * fill_ch.len_utf8());
+    for _ in 0..(target - cur) {
+        out.push(fill_ch);
+    }
+    out.push_str(s);
+    Ok(out)
+}
+
+/// Pad `s` on the right with `fill` until its Unicode char length reaches `width`.
+pub fn pad_right(s: &str, width: i64, fill: &str) -> Result<String, String> {
+    let fill_ch = fill
+        .chars()
+        .next()
+        .ok_or_else(|| "pad fill string must not be empty".to_string())?;
+    let target = width.max(0) as usize;
+    let cur = s.chars().count();
+    if cur >= target {
+        return Ok(s.to_string());
+    }
+    let mut out = String::with_capacity(s.len() + (target - cur) * fill_ch.len_utf8());
+    out.push_str(s);
+    for _ in 0..(target - cur) {
+        out.push(fill_ch);
+    }
+    Ok(out)
+}
+
+/// Format an integer using a minimal format specifier (`d`, `04d`, `6d`, `x`, `X`, `04x`, `b`).
+pub fn format_int(val: i64, spec: &str) -> Result<String, String> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Ok(val.to_string());
+    }
+    let mut chars = s.chars().peekable();
+    let mut zero_pad = false;
+    if chars.peek() == Some(&'0') {
+        zero_pad = true;
+        chars.next();
+    }
+    let mut width_str = String::new();
+    while let Some(c) = chars.peek() {
+        if c.is_ascii_digit() {
+            width_str.push(*c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let width: usize = if width_str.is_empty() {
+        0
+    } else {
+        width_str
+            .parse()
+            .map_err(|_| format!("invalid integer format specifier '{spec}'"))?
+    };
+    let kind: String = chars.collect();
+    let raw = match kind.as_str() {
+        "" | "d" => format!("{val}"),
+        "x" => format!("{val:x}"),
+        "X" => format!("{val:X}"),
+        "b" => format!("{val:b}"),
+        _ => return Err(format!("unsupported integer format specifier '{spec}'")),
+    };
+    if width == 0 || raw.len() >= width {
+        return Ok(raw);
+    }
+    if zero_pad && matches!(kind.as_str(), "" | "d") && raw.starts_with('-') {
+        let zeros = "0".repeat(width - raw.len());
+        Ok(format!("-{zeros}{}", &raw[1..]))
+    } else if zero_pad {
+        Ok(format!("{}{}", "0".repeat(width - raw.len()), raw))
+    } else {
+        Ok(format!("{}{}", " ".repeat(width - raw.len()), raw))
+    }
+}
+
+/// Format a float using a minimal format specifier (`.2f`, `8.2f`, `08.2f`, `.3e`, `.3E`).
+pub fn format_float(val: f64, spec: &str) -> Result<String, String> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Ok(val.to_string());
+    }
+    let mut chars = s.chars().peekable();
+    let mut zero_pad = false;
+    if chars.peek() == Some(&'0') {
+        zero_pad = true;
+        chars.next();
+    }
+    let mut width_str = String::new();
+    while let Some(c) = chars.peek() {
+        if c.is_ascii_digit() {
+            width_str.push(*c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let width: usize = if width_str.is_empty() {
+        0
+    } else {
+        width_str
+            .parse()
+            .map_err(|_| format!("invalid float format specifier '{spec}'"))?
+    };
+    let prec: Option<usize> = if chars.peek() == Some(&'.') {
+        chars.next();
+        let mut prec_str = String::new();
+        while let Some(c) = chars.peek() {
+            if c.is_ascii_digit() {
+                prec_str.push(*c);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        Some(
+            prec_str
+                .parse()
+                .map_err(|_| format!("invalid float precision in specifier '{spec}'"))?,
+        )
+    } else {
+        None
+    };
+    let kind: String = chars.collect();
+    let raw = match (kind.as_str(), prec) {
+        ("" | "f", Some(p)) => format!("{val:.p$}"),
+        ("" | "f", None) => format!("{val}"),
+        ("e", Some(p)) => format!("{val:.p$e}"),
+        ("e", None) => format!("{val:e}"),
+        ("E", Some(p)) => format!("{val:.p$E}"),
+        ("E", None) => format!("{val:E}"),
+        _ => return Err(format!("unsupported float format specifier '{spec}'")),
+    };
+    if width == 0 || raw.len() >= width {
+        return Ok(raw);
+    }
+    if zero_pad && raw.starts_with('-') {
+        Ok(format!("-{}{}", "0".repeat(width - raw.len()), &raw[1..]))
+    } else if zero_pad {
+        Ok(format!("{}{}", "0".repeat(width - raw.len()), raw))
+    } else {
+        Ok(format!("{}{}", " ".repeat(width - raw.len()), raw))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +309,12 @@ mod tests {
             split_re(r"\s*,\s*", "a , b,  c").unwrap(),
             vec!["a", "b", "c"]
         );
+        assert_eq!(pad_left("42", 5, "0").unwrap(), "00042");
+        assert_eq!(pad_right("hi", 5, ".").unwrap(), "hi...");
+        assert_eq!(format_int(7, "04d").unwrap(), "0007");
+        assert_eq!(format_int(-7, "04d").unwrap(), "-007");
+        assert_eq!(format_int(255, "X").unwrap(), "FF");
+        assert_eq!(format_float(3.14159, ".2f").unwrap(), "3.14");
+        assert_eq!(format_float(3.1, "06.2f").unwrap(), "003.10");
     }
 }

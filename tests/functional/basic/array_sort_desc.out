@@ -1,0 +1,5 @@
+[[d, 3], [a, 2], [c, 2], [b, 1]]
+[[d, 3], [c, 2], [a, 2], [b, 1]]
+[3, 3, 2, 1.5] [c, b, a] []
+mixed type.mismatch
+void type.mismatch

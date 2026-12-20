@@ -1,0 +1,6 @@
+// 比較: 配列に 2 万要素を追加し、添字で全要素を読んで合計する
+var xs = [];
+for (var i = 0; i < 20000; i += 1) { xs:push(i); }
+var s = 0;
+for (var i = 0; i < 20000; i += 1) { s += xs[i]; }
+stdout << s << endl;

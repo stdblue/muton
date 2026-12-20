@@ -119,7 +119,7 @@ impl McpServer {
                     Some(s) => s,
                     None => return json_rpc_ok(id, tool_error("missing required string argument 'source'")),
                 };
-                self.call_muton_message("mutonse", "eval", vec![Value::String(source.to_string())])
+                self.call_muton_message("mutonse", "eval", vec![Value::str(source.to_string())])
                     .await
                     .map(|v| v.to_string())
             }
@@ -184,7 +184,7 @@ impl McpServer {
                 self.call_muton_message(
                     "mutonse",
                     "uml",
-                    vec![Value::String(source.to_string()), Value::String(kind.to_string())],
+                    vec![Value::str(source.to_string()), Value::str(kind.to_string())],
                 )
                 .await
                 .map(|v| v.to_string())
@@ -395,7 +395,7 @@ fn value_to_json(v: &Value) -> Json {
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(n) => Json::Int(*n),
         Value::Float(f) => Json::Float(*f),
-        Value::String(s) => Json::String(s.clone()),
+        Value::String(s) => Json::String(s.to_string()),
         Value::Array(items) => Json::Array(items.iter().map(value_to_json).collect()),
     }
 }
@@ -406,9 +406,9 @@ fn json_to_value(j: &Json) -> Value {
         Json::Bool(b) => Value::Bool(*b),
         Json::Int(n) => Value::Int(*n),
         Json::Float(f) => Value::Float(*f),
-        Json::String(s) => Value::String(s.clone()),
-        Json::Array(items) => Value::Array(items.iter().map(json_to_value).collect()),
-        Json::Object(_) => Value::String(j.to_json_string()),
+        Json::String(s) => Value::str(s.clone()),
+        Json::Array(items) => Value::array(items.iter().map(json_to_value).collect()),
+        Json::Object(_) => Value::str(j.to_json_string()),
     }
 }
 

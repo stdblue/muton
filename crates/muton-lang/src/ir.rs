@@ -1479,6 +1479,23 @@ impl IrBuilder {
                 self.collect_expr_io(callee, local_names, reads, writes);
                 for arg in args {
                     self.collect_expr_io(arg, local_names, reads, writes);
+                    if let ExprKind::Ident(fn_name) = &arg.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(func) = self.script_funcs.get(fn_name).cloned() {
+                                let mut visited = BTreeSet::new();
+                                visited.insert(format!("fn:{fn_name}"));
+                                self.collect_func_body_io(
+                                    &func,
+                                    None,
+                                    None,
+                                    reads,
+                                    writes,
+                                    &mut visited,
+                                );
+                            }
+                        }
+                    }
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
                     if !local_names.contains(fn_name) {
@@ -1499,6 +1516,23 @@ impl IrBuilder {
                 self.collect_expr_io(target, local_names, reads, writes);
                 for arg in args {
                     self.collect_expr_io(arg, local_names, reads, writes);
+                    if let ExprKind::Ident(fn_name) = &arg.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(func) = self.script_funcs.get(fn_name).cloned() {
+                                let mut visited = BTreeSet::new();
+                                visited.insert(format!("fn:{fn_name}"));
+                                self.collect_func_body_io(
+                                    &func,
+                                    None,
+                                    None,
+                                    reads,
+                                    writes,
+                                    &mut visited,
+                                );
+                            }
+                        }
+                    }
                 }
                 if let Some(target_path) = self.resolve_lvalue(target, local_names) {
                     self.collect_message_effect(
@@ -1529,6 +1563,29 @@ impl IrBuilder {
                 }
                 for s in recover_body {
                     self.collect_stmt_io(s, &r_locals, reads, writes);
+                }
+            }
+            ExprKind::Lambda {
+                captures,
+                params,
+                body,
+                ..
+            } => {
+                // Explicit captures are snapshot inputs to the enclosing block (ADR-020).
+                let mut l_locals = local_names.clone();
+                for cap in captures {
+                    if let Some(p) = self.resolve_ident_chain(cap, local_names) {
+                        reads.insert(p);
+                    }
+                    if let Some(last) = cap.last() {
+                        l_locals.insert(last.clone());
+                    }
+                }
+                for p in params {
+                    l_locals.insert(p.name.clone());
+                }
+                for s in body {
+                    self.collect_stmt_io(s, &l_locals, reads, writes);
                 }
             }
         }
@@ -2240,6 +2297,17 @@ impl IrBuilder {
                         writes,
                         visited,
                     );
+                    if let ExprKind::Ident(fn_name) = &a.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(f) = self.script_funcs.get(fn_name).cloned() {
+                                let key = format!("fn:{fn_name}");
+                                if visited.insert(key) {
+                                    self.collect_func_body_io(&f, None, None, reads, writes, visited);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
                     if !local_names.contains(fn_name) {
@@ -2268,6 +2336,17 @@ impl IrBuilder {
                         writes,
                         visited,
                     );
+                    if let ExprKind::Ident(fn_name) = &a.kind {
+                        if !local_names.contains(fn_name) && !self.script_vars.contains_key(fn_name)
+                        {
+                            if let Some(f) = self.script_funcs.get(fn_name).cloned() {
+                                let key = format!("fn:{fn_name}");
+                                if visited.insert(key) {
+                                    self.collect_func_body_io(&f, None, None, reads, writes, visited);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(tp) =
                     self.resolve_func_lvalue(target, module_scope, target_alias, local_names)
@@ -2320,6 +2399,43 @@ impl IrBuilder {
                         module_scope,
                         target_alias,
                         &mut rl,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                }
+            }
+            ExprKind::Lambda {
+                captures,
+                params,
+                body,
+                ..
+            } => {
+                let mut ll = local_names.clone();
+                for cap in captures {
+                    let cap_expr = path_to_expr(&cap.join("."), Span::new(0, 0, 0, 0));
+                    self.collect_func_expr_io(
+                        &cap_expr,
+                        module_scope,
+                        target_alias,
+                        local_names,
+                        reads,
+                        writes,
+                        visited,
+                    );
+                    if let Some(last) = cap.last() {
+                        ll.insert(last.clone());
+                    }
+                }
+                for p in params {
+                    ll.insert(p.name.clone());
+                }
+                for s in body {
+                    self.collect_func_stmt_io(
+                        s,
+                        module_scope,
+                        target_alias,
+                        &mut ll,
                         reads,
                         writes,
                         visited,
@@ -2662,6 +2778,11 @@ impl IrBuilder {
                     self.collect_dynamic_bases_stmt(s, local_names, out);
                 }
             }
+            ExprKind::Lambda { body, .. } => {
+                for s in body {
+                    self.collect_dynamic_bases_stmt(s, local_names, out);
+                }
+            }
             ExprKind::Literal(_) | ExprKind::Ident(_) => {}
         }
     }
@@ -2873,7 +2994,7 @@ fn is_pure_readonly_message(
 ) -> bool {
     if matches!(
         target_path,
-        "muton.math" | "muton.str" | "muton.time" | "muton.env"
+        "muton.math" | "muton.str" | "muton.array" | "muton.time" | "muton.env"
     ) {
         return true;
     }
@@ -3075,5 +3196,16 @@ pub fn format_expr(expr: &Expr) -> String {
             Some(ev) => format!("{} >> recover ({ev}) {{ ... }}", format_expr(expr)),
             None => format!("{} >> recover {{ ... }}", format_expr(expr)),
         },
+        ExprKind::Lambda {
+            captures, params, ..
+        } => {
+            let c: Vec<String> = captures.iter().map(|p| p.join(".")).collect();
+            let p: Vec<String> = params.iter().map(|fp| fp.name.clone()).collect();
+            if c.is_empty() {
+                format!("func ({}) {{ ... }}", p.join(", "))
+            } else {
+                format!("func [{}]({}) {{ ... }}", c.join(", "), p.join(", "))
+            }
+        }
     }
 }

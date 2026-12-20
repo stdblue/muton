@@ -7,7 +7,7 @@
 ## 最初に押さえること（他言語の癖で間違えやすい点）
 
 - `{ }` はスコープではなく **メモリバウンダリー**。名前の無い `{ ... }` は並列実行される処理単位、`名前 { ... }` は名前付きのメモリ空間（辞書・名前空間・ロック単位を兼ねる）。JSON リテラルでもない。
-- `class` / `object` / `module` / `let` / `null` / `throw` / `assert` / ラムダ / 三項演算子 / 文字列補間 / `++` `--` / 単項 `~` / C 風キャスト `(int)x` / デフォルト引数 / `elif` は **存在しない**。
+- `class` / `object` / `module` / `let` / `null` / `throw` / `assert` / アロー構文のラムダ（`(x) => x * 2`、ADR-021 で不採用。ラムダは `func [caps](x) { ... }` だけ） / 三項演算子 / 文字列補間 / `++` `--` / 単項 `~` / C 風キャスト `(int)x` / デフォルト引数 / `elif` は **存在しない**。
 - 暗黙の型変換は一切しない（Fail-Fast）。`"a" + 1` も `if (1)` も停止する。変換は `x:string` / `s:integer` のメッセージで明示する。
 - 変数宣言は初期値が必須（`var x;` は構文エラー）。初期化は `=` だけ（`var x << stdin;` は不可）。
 - ロック粒度の語は `warding`（既定・バウンダリー単位）と `unwarded`（変数単位）の 2 つだけ。
@@ -99,6 +99,10 @@ func shout<T : Named> { return muton.str:upper(T.name); }         // 契約で�
 - メッセージの解決順: L1 対象バウンダリー自身の func → L2/L3 現在のブロック・スクリプトの独立 func → L4 import したライブラリ（同名が複数あれば `AmbiguousMessage` で停止）→ L5 共通プリミティブ（`:count` `:keys` `:delete` `:serialize` `:restore` `:freeze` `:unfreeze` `:is_frozen` `:len` `:push`）。
 - 明示修飾: `user:muton.serializable.to_text`。`:` の直後の `.` は常に名前空間と解釈されるので、戻り値のフィールドは `obj:msg().field` と書く。
 - `bail` は func の境界を越えて伝わる。`return` は越えない。
+- ラムダ式（v0.2.1、ADR-020）: `apply(func [a, opt.port](x) { return x + a + port; }, 5)`。書けるのは呼び出しの引数位置だけで、変数・配列・戻り値には入れられない。`[...]` に書いた値だけを生成時のコピーとして取り込み、ラムダ内で書き換えても元は変わらない。キャプチャしていない外側変数は読んでも書いても `name.undefined`。名前付き func も `apply(double, 10)` で渡せる。仮引数で受けた関数は `func [f](x) { return f(x); }` で取り込める。セレクタ渡し（`xs:map(:len)`）は無い。
+- 配列の高階操作（v0.2.2、ADR-021）: `import muton.array;` して `xs >> muton.array:filter(func [lim](x) { return x >= lim; }) >> muton.array:map(double) >> muton.array:reduce(0, func (acc, x) { return acc + x; })`。対象配列が第 1 引数で、`>>` で連鎖できる。コールバックは先頭から順に 1 回ずつ呼ばれる。`filter` / `any` / `all` の述語は `bool` を返す（`1` などは `type.mismatch`）。`map` のコールバックが値を返さないと `type.mismatch`。`reduce` は初期値が必須。`find` で見つからないと `array.not_found`（`>> recover` と組み合わせる）。降順は `sort_by_desc` / `sort_desc`（安定。`sort_by` → `reverse` だと同じキーの順番が逆になる）。渡せるのはラムダとトップレベルの名前付き func だけで、バウンダリーの中の func（`log.bump`）は渡せない（`func bump_log(x) { return log:bump(x); }` で包む）。渡した func の書き込みは呼び出し元ブロックの依存に入る。
+- 代入は変数を作らない。宣言していない名前に `y = 3;` と書くと `name.undefined`（v0.2.1）。必ず `var y = 3;` で宣言する。
+- バウンダリーを別の変数へ入れるときは `var copy = opt:clone;`。`var copy = opt;` は `contract.violation`。
 
 ## バウンダリー（メモリ空間）
 
@@ -176,11 +180,14 @@ use very.long.path as short;            // 静的別名
 ## 標準ライブラリ早見
 
 - `muton.str`: `trim upper lower len lines split(s, d) join(arr, d) contains starts_with ends_with replace(s, from, to) slice(s, start, end) match replace_re split_re find_all captures`、定数 `EOF`。文字単位で扱う。
+- `muton.str` のフォーマット（v0.2.2、ADR-021）: `[name, 3.14159] >> muton.str:format("{}: {:.2f}")`。引数は配列で渡す（可変長引数は無い）。`{}`（順番）か `{0}`（位置）を使い、同じテンプレートで混ぜると停止（Python の `str.format` と同じ）。`{:04d}` `{:.2f}` と `{{` `}}` に対応。`format_num(v, ".2f")`、`pad_left(s, width, fill)`、`pad_right(s, width, fill)`。
+- `muton.array`: `map filter reduce(arr, init, f) sort_by(arr, key_fn) sort sort_by_desc sort_desc reverse each any all find map_indexed filter_indexed each_indexed enumerate`。`*_indexed` のコールバックは `f(i, x)`、`enumerate` は `[[0, v0], [1, v1], ...]`、`sort` / `sort_by` は昇順の安定ソート。
 - `muton.math`: `abs floor ceil round trunc sign sqrt pow min max clamp exp ln log10 sin cos ... gcd lcm factorial bit_not bit_and bit_or bit_xor sum mean median variance stddev min_all max_all dot`、定数 `PI E TAU`。
 - `muton.time`（UTC、固定長引数）: `now now_ms iso(ts) date(ts) parse_iso(s) make_date(y, m, d) make(y, m, d, h, mi, s) year month day hour minute second weekday weekday_name add_days add_hours add_secs diff_secs sleep_ms`。現在時刻は `muton.time:now >> muton.time:iso`。
 - `muton.fs`: `exists(path) read(path) write(path, content)`。
 - `muton.env`（読み取り専用）: `get get_or has keys cwd os arch args pid`、`muton.env["PATH"]`。
-- `muton.json`: `obj:to_json`、`json >> obj:load_json`、`muton.json.NULL`、`muton.json:or_else(v, 代替)`、`muton.json:is_null(v)`。
+- `muton.json`: `obj:to_json`、`json >> obj:load_json`、`muton.json.NULL`、`muton.json:or_else(v, 代替)`、`muton.json:is_null(v)`。配列の中のオブジェクトは JSON 文字列のまま入る（`o.rows[0].age` は不可。`o.rows[0] >> r:load_json;` で読み直す）。
+- メンバー名には型キーワードを使える（`o.string`、`o.array`。JSON のキーも読める）。`var string = 1;` のような宣言はできない。
 - `muton.serializable`: `obj:serialize` / `obj:serialize("binary")` / `obj:serialize("text", path)`、`obj:restore(data_or_path)`、`to_text to_binary save_text save_binary load`。
 - `muton.collection`、`muton.freezable`、`muton.streamable`: 上記の契約と補助関数。
 

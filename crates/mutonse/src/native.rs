@@ -67,7 +67,7 @@ fn register_fs_builtins(reg: &mut NativeRegistry) {
             };
             RuntimeError::with_code(code, format!("muton.fs:read('{path}') failed: {e}"))
         })?;
-        Ok(Value::String(content))
+        Ok(Value::str(content))
     });
 
     // muton.fs:write(path, content) -> bool
@@ -117,12 +117,12 @@ pub const JSON_NULL_SENTINEL: &str = "\u{0000}muton.json.NULL";
 fn register_json_builtins(reg: &mut NativeRegistry) {
     // muton.json:NULL -> isolated JSON null sentinel
     reg.register("muton.json", "NULL", |_args| {
-        Ok(Value::String(JSON_NULL_SENTINEL.to_string()))
+        Ok(Value::str(JSON_NULL_SENTINEL.to_string()))
     });
 
     // muton.json:is_null(val) -> bool
     reg.register("muton.json", "is_null", |args| {
-        let is_null = matches!(args.first(), Some(Value::String(s)) if s == JSON_NULL_SENTINEL);
+        let is_null = matches!(args.first(), Some(Value::String(s)) if s.as_str() == JSON_NULL_SENTINEL);
         Ok(Value::Bool(is_null))
     });
 
@@ -140,7 +140,7 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
                 "muton.json:or_else requires 2 arguments (val, fallback)",
             )
         })?;
-        if matches!(val, Value::String(s) if s == JSON_NULL_SENTINEL) {
+        if matches!(val, Value::String(s) if s.as_str() == JSON_NULL_SENTINEL) {
             Ok(fallback.clone())
         } else {
             Ok(val.clone())
@@ -154,7 +154,7 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
         let json_node = entries_to_json_node(&entries);
         let mut out = String::new();
         json_node.write_to(&mut out);
-        Ok(Value::String(out))
+        Ok(Value::str(out))
     });
 
     // muton.json:to_text(json_string) -> serialized_text (`MUTON_TEXT_V1`)
@@ -163,7 +163,7 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
         let node = parse_json_node(json_str).map_err(RuntimeError::new)?;
         let mut entries = Vec::new();
         flatten_json_node("", &node, &mut entries);
-        Ok(Value::String(serializer::encode_text(&entries)))
+        Ok(Value::str(serializer::encode_text(&entries)))
     });
 }
 
@@ -186,7 +186,7 @@ impl JsonNode {
     fn write_to(&self, out: &mut String) {
         match self {
             JsonNode::Scalar(Value::Void) => out.push_str("null"),
-            JsonNode::Scalar(Value::String(s)) if s == JSON_NULL_SENTINEL => out.push_str("null"),
+            JsonNode::Scalar(Value::String(s)) if s.as_str() == JSON_NULL_SENTINEL => out.push_str("null"),
             JsonNode::Scalar(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
             JsonNode::Scalar(Value::Int(n)) => out.push_str(&n.to_string()),
             JsonNode::Scalar(Value::Float(f)) => {
@@ -294,8 +294,8 @@ fn flatten_json_node(prefix: &str, node: &JsonNode, out: &mut Vec<(String, Value
         }
         JsonNode::Array(items) => {
             let key = if prefix.is_empty() { "." } else { prefix };
-            let vals = items.iter().map(json_node_to_value).collect();
-            out.push((key.to_string(), Value::Array(vals)));
+            let vals = items.iter().map(json_node_to_value).collect::<Vec<_>>();
+            out.push((key.to_string(), Value::array(vals)));
         }
         JsonNode::Scalar(v) => {
             let key = if prefix.is_empty() { "." } else { prefix };
@@ -307,11 +307,11 @@ fn flatten_json_node(prefix: &str, node: &JsonNode, out: &mut Vec<(String, Value
 fn json_node_to_value(node: &JsonNode) -> Value {
     match node {
         JsonNode::Scalar(v) => v.clone(),
-        JsonNode::Array(items) => Value::Array(items.iter().map(json_node_to_value).collect()),
+        JsonNode::Array(items) => Value::array(items.iter().map(json_node_to_value).collect()),
         JsonNode::Object(_) => {
             let mut s = String::new();
             node.write_to(&mut s);
-            Value::String(s)
+            Value::str(s)
         }
     }
 }
@@ -353,11 +353,11 @@ impl<'a> JsonParser<'a> {
         match self.peek() {
             Some(b'n') => self.expect_lit(
                 b"null",
-                JsonNode::Scalar(Value::String(JSON_NULL_SENTINEL.to_string())),
+                JsonNode::Scalar(Value::str(JSON_NULL_SENTINEL.to_string())),
             ),
             Some(b't') => self.expect_lit(b"true", JsonNode::Scalar(Value::Bool(true))),
             Some(b'f') => self.expect_lit(b"false", JsonNode::Scalar(Value::Bool(false))),
-            Some(b'"') => self.parse_string().map(|s| JsonNode::Scalar(Value::String(s))),
+            Some(b'"') => self.parse_string().map(|s| JsonNode::Scalar(Value::str(s))),
             Some(b'[') => self.parse_array(),
             Some(b'{') => self.parse_object(),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
@@ -528,20 +528,20 @@ impl<'a> JsonParser<'a> {
 
 fn register_str_builtins(reg: &mut NativeRegistry) {
     // Constant: muton.str:EOF -> "" (ADR-011 stream EOF sentinel)
-    reg.register("muton.str", "EOF", |_args| Ok(Value::String(String::new())));
+    reg.register("muton.str", "EOF", |_args| Ok(Value::str(String::new())));
 
     // 1-arg (text):
     reg.register("muton.str", "trim", |args| {
         let s = expect_str_arg("muton.str:trim", args, 0)?;
-        Ok(Value::String(muton_str::trim(s)))
+        Ok(Value::str(muton_str::trim(s)))
     });
     reg.register("muton.str", "upper", |args| {
         let s = expect_str_arg("muton.str:upper", args, 0)?;
-        Ok(Value::String(muton_str::upper(s)))
+        Ok(Value::str(muton_str::upper(s)))
     });
     reg.register("muton.str", "lower", |args| {
         let s = expect_str_arg("muton.str:lower", args, 0)?;
-        Ok(Value::String(muton_str::lower(s)))
+        Ok(Value::str(muton_str::lower(s)))
     });
     reg.register("muton.str", "len", |args| {
         let s = expect_str_arg("muton.str:len", args, 0)?;
@@ -549,8 +549,8 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
     });
     reg.register("muton.str", "lines", |args| {
         let s = expect_str_arg("muton.str:lines", args, 0)?;
-        Ok(Value::Array(
-            muton_str::lines(s).into_iter().map(Value::String).collect(),
+        Ok(Value::array(
+            muton_str::lines(s).into_iter().map(Value::str).collect(),
         ))
     });
 
@@ -558,10 +558,10 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.str", "split", |args| {
         let s = expect_str_arg("muton.str:split", args, 0)?;
         let delim = expect_str_arg("muton.str:split", args, 1)?;
-        Ok(Value::Array(
+        Ok(Value::array(
             muton_str::split(delim, s)
                 .into_iter()
-                .map(Value::String)
+                .map(Value::str)
                 .collect(),
         ))
     });
@@ -582,7 +582,7 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
             }
         };
         let delim = expect_str_arg("muton.str:join", args, 1)?;
-        Ok(Value::String(muton_str::join(delim, &items)))
+        Ok(Value::str(muton_str::join(delim, &items)))
     });
     reg.register("muton.str", "contains", |args| {
         let haystack = expect_str_arg("muton.str:contains", args, 0)?;
@@ -610,21 +610,21 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
         let s = expect_str_arg("muton.str:split_re", args, 0)?;
         let pat = expect_str_arg("muton.str:split_re", args, 1)?;
         muton_str::split_re(pat, s)
-            .map(|v| Value::Array(v.into_iter().map(Value::String).collect()))
+            .map(|v| Value::array(v.into_iter().map(Value::str).collect()))
             .map_err(RuntimeError::new)
     });
     reg.register("muton.str", "find_all", |args| {
         let s = expect_str_arg("muton.str:find_all", args, 0)?;
         let pat = expect_str_arg("muton.str:find_all", args, 1)?;
         muton_str::find_all(pat, s)
-            .map(|v| Value::Array(v.into_iter().map(Value::String).collect()))
+            .map(|v| Value::array(v.into_iter().map(Value::str).collect()))
             .map_err(RuntimeError::new)
     });
     reg.register("muton.str", "captures", |args| {
         let s = expect_str_arg("muton.str:captures", args, 0)?;
         let pat = expect_str_arg("muton.str:captures", args, 1)?;
         muton_str::captures(pat, s)
-            .map(|v| Value::Array(v.into_iter().map(Value::String).collect()))
+            .map(|v| Value::array(v.into_iter().map(Value::str).collect()))
             .map_err(RuntimeError::new)
     });
 
@@ -633,14 +633,14 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
         let s = expect_str_arg("muton.str:replace", args, 0)?;
         let from = expect_str_arg("muton.str:replace", args, 1)?;
         let to = expect_str_arg("muton.str:replace", args, 2)?;
-        Ok(Value::String(muton_str::replace(from, to, s)))
+        Ok(Value::str(muton_str::replace(from, to, s)))
     });
     reg.register("muton.str", "replace_re", |args| {
         let s = expect_str_arg("muton.str:replace_re", args, 0)?;
         let pat = expect_str_arg("muton.str:replace_re", args, 1)?;
         let rep = expect_str_arg("muton.str:replace_re", args, 2)?;
         muton_str::replace_re(pat, rep, s)
-            .map(Value::String)
+            .map(Value::str)
             .map_err(RuntimeError::new)
     });
     reg.register("muton.str", "slice", |args| {
@@ -663,8 +663,191 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
                 ))
             }
         };
-        Ok(Value::String(muton_str::slice(start, end, s)))
+        Ok(Value::str(muton_str::slice(start, end, s)))
     });
+
+    // Formatting (ADR-021): array-first fixed-arity `format(args_array, template)`
+    reg.register("muton.str", "pad_left", |args| {
+        if args.len() != 3 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:pad_left expects 3 arguments, got {}", args.len()),
+            ));
+        }
+        let s = expect_str_arg("muton.str:pad_left", args, 0)?;
+        let width = match args.get(1) {
+            Some(Value::Int(n)) => *n,
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:pad_left: argument 2 must be integer, got {other:?}"),
+                ))
+            }
+        };
+        let fill = expect_str_arg("muton.str:pad_left", args, 2)?;
+        muton_str::pad_left(s, width, fill)
+            .map(Value::str)
+            .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+    });
+    reg.register("muton.str", "pad_right", |args| {
+        if args.len() != 3 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:pad_right expects 3 arguments, got {}", args.len()),
+            ));
+        }
+        let s = expect_str_arg("muton.str:pad_right", args, 0)?;
+        let width = match args.get(1) {
+            Some(Value::Int(n)) => *n,
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:pad_right: argument 2 must be integer, got {other:?}"),
+                ))
+            }
+        };
+        let fill = expect_str_arg("muton.str:pad_right", args, 2)?;
+        muton_str::pad_right(s, width, fill)
+            .map(Value::str)
+            .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+    });
+    reg.register("muton.str", "format_num", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:format_num expects 2 arguments, got {}", args.len()),
+            ));
+        }
+        let spec = expect_str_arg("muton.str:format_num", args, 1)?;
+        format_value_with_spec(&args[0], spec).map(Value::str)
+    });
+    reg.register("muton.str", "format", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.str:format expects 2 arguments (args_array, template), got {}", args.len()),
+            ));
+        }
+        let items = match &args[0] {
+            Value::Array(arr) => arr.as_slice(),
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.str:format: argument 1 must be array, got {other:?}"),
+                ))
+            }
+        };
+        let template = expect_str_arg("muton.str:format", args, 1)?;
+        format_template(items, template).map(Value::str)
+    });
+}
+
+fn format_value_with_spec(val: &Value, spec: &str) -> Result<String, RuntimeError> {
+    if spec.is_empty() {
+        return Ok(val.to_string());
+    }
+    match val {
+        Value::Int(n) => {
+            if spec.contains('.') || spec.ends_with('f') || spec.ends_with('e') || spec.ends_with('E') {
+                muton_str::format_float(*n as f64, spec)
+                    .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+            } else {
+                muton_str::format_int(*n, spec)
+                    .map_err(|e| RuntimeError::with_code("type.mismatch", e))
+            }
+        }
+        Value::Float(f) => muton_str::format_float(*f, spec)
+            .map_err(|e| RuntimeError::with_code("type.mismatch", e)),
+        other => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!("format specifier ':{spec}' requires numeric value, got {other:?}"),
+        )),
+    }
+}
+
+fn format_template(items: &[Value], template: &str) -> Result<String, RuntimeError> {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    let mut auto_idx: usize = 0;
+    let mut mode: Option<bool> = None; // Some(true) = positional, Some(false) = sequential
+
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            if chars.peek() == Some(&'{') {
+                chars.next();
+                out.push('{');
+                continue;
+            }
+            let mut inner = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '}' {
+                    closed = true;
+                    break;
+                }
+                inner.push(c);
+            }
+            if !closed {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    "muton.str:format: unmatched '{' in template",
+                ));
+            }
+            let (idx_part, spec_part) = match inner.split_once(':') {
+                Some((a, b)) => (a.trim(), b.trim()),
+                None => (inner.trim(), ""),
+            };
+            let idx = if idx_part.is_empty() {
+                if mode == Some(true) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        "muton.str:format: cannot mix sequential '{}' and positional '{0}' placeholders",
+                    ));
+                }
+                mode = Some(false);
+                let cur = auto_idx;
+                auto_idx += 1;
+                cur
+            } else {
+                if mode == Some(false) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        "muton.str:format: cannot mix sequential '{}' and positional '{0}' placeholders",
+                    ));
+                }
+                mode = Some(true);
+                idx_part.parse::<usize>().map_err(|_| {
+                    RuntimeError::with_code(
+                        "type.mismatch",
+                        format!("muton.str:format: invalid placeholder index '{idx_part}'"),
+                    )
+                })?
+            };
+            let val = items.get(idx).ok_or_else(|| {
+                RuntimeError::with_code(
+                    "type.mismatch",
+                    format!(
+                        "muton.str:format: placeholder index {idx} out of range for array of length {}",
+                        items.len()
+                    ),
+                )
+            })?;
+            out.push_str(&format_value_with_spec(val, spec_part)?);
+        } else if ch == '}' {
+            if chars.peek() == Some(&'}') {
+                chars.next();
+                out.push('}');
+            } else {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    "muton.str:format: unmatched '}' in template",
+                ));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
 }
 
 // ----------------------------------------------------------------------------
@@ -1169,14 +1352,14 @@ fn register_time_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.time", "iso", |args| {
         let ts = require_ts_arg("muton.time:iso", args)?;
         let (y, m, d, h, mi, s, _) = civil_from_unix(ts);
-        Ok(Value::String(format!(
+        Ok(Value::str(format!(
             "{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"
         )))
     });
     reg.register("muton.time", "date", |args| {
         let ts = require_ts_arg("muton.time:date", args)?;
         let (y, m, d, _, _, _, _) = civil_from_unix(ts);
-        Ok(Value::String(format!("{y:04}-{m:02}-{d:02}")))
+        Ok(Value::str(format!("{y:04}-{m:02}-{d:02}")))
     });
     reg.register("muton.time", "year", |args| {
         let ts = require_ts_arg("muton.time:year", args)?;
@@ -1210,7 +1393,7 @@ fn register_time_builtins(reg: &mut NativeRegistry) {
         const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         let ts = require_ts_arg("muton.time:weekday_name", args)?;
         let idx = civil_from_unix(ts).6 as usize;
-        Ok(Value::String(NAMES[idx].to_string()))
+        Ok(Value::str(NAMES[idx].to_string()))
     });
     reg.register("muton.time", "make_date", |args| {
         if args.len() != 3 {
@@ -1292,7 +1475,7 @@ fn register_time_builtins(reg: &mut NativeRegistry) {
 fn register_env_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.env", "get", |args| {
         let key = expect_str_arg("muton.env:get", args, 0)?;
-        std::env::var(key).map(Value::String).map_err(|_| {
+        std::env::var(key).map(Value::str).map_err(|_| {
             RuntimeError::with_code(
                 "env.not_found",
                 format!("environment variable '{key}' is not set"),
@@ -1302,7 +1485,7 @@ fn register_env_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.env", "get_or", |args| {
         let key = expect_str_arg("muton.env:get_or", args, 0)?;
         let fallback = expect_str_arg("muton.env:get_or", args, 1)?;
-        Ok(Value::String(
+        Ok(Value::str(
             std::env::var(key).unwrap_or_else(|_| fallback.to_string()),
         ))
     });
@@ -1313,24 +1496,24 @@ fn register_env_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.env", "keys", |_| {
         let mut keys: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
         keys.sort();
-        Ok(Value::Array(keys.into_iter().map(Value::String).collect()))
+        Ok(Value::array(keys.into_iter().map(Value::str).collect()))
     });
     reg.register("muton.env", "cwd", |_| {
         std::env::current_dir()
-            .map(|p| Value::String(p.to_string_lossy().into_owned()))
+            .map(|p| Value::str(p.to_string_lossy().into_owned()))
             .map_err(|e| {
                 RuntimeError::with_code("io.error", format!("muton.env:cwd failed: {e}"))
             })
     });
     reg.register("muton.env", "os", |_| {
-        Ok(Value::String(std::env::consts::OS.to_string()))
+        Ok(Value::str(std::env::consts::OS.to_string()))
     });
     reg.register("muton.env", "arch", |_| {
-        Ok(Value::String(std::env::consts::ARCH.to_string()))
+        Ok(Value::str(std::env::consts::ARCH.to_string()))
     });
     reg.register("muton.env", "args", |_| {
-        Ok(Value::Array(
-            std::env::args().map(Value::String).collect(),
+        Ok(Value::array(
+            std::env::args().map(Value::str).collect(),
         ))
     });
     reg.register("muton.env", "pid", |_| {

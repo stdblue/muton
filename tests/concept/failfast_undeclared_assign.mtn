@@ -1,0 +1,13 @@
+// 目的: 宣言していない名前への var なし代入は変数を作らず name.undefined で止まること。外側に実在する変数・既存バウンダリーへの代入は通ること（ADR-011、ADR-020 4-3、うぇね決定 2026-12-20）
+// 状態: PASS (v0.2.1)
+var y = 1;
+o { var a = 1; }
+func set_y(v) { y = v; }
+func make_local() { t = 3; return t; }
+set_y(5);
+o.b = 2;
+stdout << y << " " << o.b << endl;
+try { make_local(); } recover (e) { stdout << "func " << e.code << endl; }
+try { { z = 5; } } recover (e) { stdout << "block " << e.code << endl; }
+try { w = 5; } recover (e) { stdout << "top " << e.code << endl; }
+try { nobox.k = 1; } recover (e) { stdout << "member " << e.code << endl; }

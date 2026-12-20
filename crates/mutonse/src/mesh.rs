@@ -55,7 +55,7 @@ pub fn value_to_proto(v: &Value) -> pb::ValueProto {
     let kind = match v {
         Value::Int(n) => pb::value_proto::Kind::IntVal(*n),
         Value::Float(f) => pb::value_proto::Kind::FloatVal(*f),
-        Value::String(s) => pb::value_proto::Kind::StringVal(s.clone()),
+        Value::String(s) => pb::value_proto::Kind::StringVal(s.to_string()),
         Value::Bool(b) => pb::value_proto::Kind::BoolVal(*b),
         // ADR-011: ValueProto.null_val is reserved exclusively for internal Void representation
         Value::Void => pb::value_proto::Kind::NullVal(true),
@@ -70,11 +70,11 @@ pub fn proto_to_value(p: &pb::ValueProto) -> Value {
     match &p.kind {
         Some(pb::value_proto::Kind::IntVal(n)) => Value::Int(*n),
         Some(pb::value_proto::Kind::FloatVal(f)) => Value::Float(*f),
-        Some(pb::value_proto::Kind::StringVal(s)) => Value::String(s.clone()),
+        Some(pb::value_proto::Kind::StringVal(s)) => Value::str(s.clone()),
         Some(pb::value_proto::Kind::BoolVal(b)) => Value::Bool(*b),
         Some(pb::value_proto::Kind::NullVal(_)) | None => Value::Void,
         Some(pb::value_proto::Kind::ArrayVal(list)) => {
-            Value::Array(list.items.iter().map(proto_to_value).collect())
+            Value::array(list.items.iter().map(proto_to_value).collect())
         }
     }
 }

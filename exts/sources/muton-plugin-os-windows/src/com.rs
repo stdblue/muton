@@ -250,18 +250,18 @@ mod imp {
         if (vt & VT_ARRAY) != 0 {
             let psa = unsafe { var.Anonymous.Anonymous.Anonymous.parray };
             if psa.is_null() {
-                return Ok(Value::Array(Vec::new()));
+                return Ok(Value::array(Vec::new()));
             }
             let dim = unsafe { SafeArrayGetDim(psa) };
             if dim != 1 {
-                return Ok(Value::String(format!("<SAFEARRAY dim={dim}>")));
+                return Ok(Value::str(format!("<SAFEARRAY dim={dim}>")));
             }
             let mut lb: i32 = 0;
             let mut ub: i32 = -1;
             let hr1 = unsafe { SafeArrayGetLBound(psa, 1, &mut lb) };
             let hr2 = unsafe { SafeArrayGetUBound(psa, 1, &mut ub) };
             if hr1 < 0 || hr2 < 0 || ub < lb {
-                return Ok(Value::Array(Vec::new()));
+                return Ok(Value::array(Vec::new()));
             }
             let elem_vt = vt & !VT_ARRAY;
             let mut items = Vec::with_capacity((ub - lb + 1) as usize);
@@ -277,7 +277,7 @@ mod imp {
                             if !bstr.is_null() {
                                 unsafe { SysFreeString(bstr) };
                             }
-                            items.push(Value::String(s));
+                            items.push(Value::str(s));
                         }
                     }
                     VT_I4 => {
@@ -308,11 +308,11 @@ mod imp {
                         }
                     }
                     _ => {
-                        items.push(Value::String(format!("<SAFEARRAY elem vt={elem_vt}>")));
+                        items.push(Value::str(format!("<SAFEARRAY elem vt={elem_vt}>")));
                     }
                 }
             }
-            return Ok(Value::Array(items));
+            return Ok(Value::array(items));
         }
 
         match vt {
@@ -347,7 +347,7 @@ mod imp {
             VT_R8 => Ok(Value::Float(unsafe {
                 var.Anonymous.Anonymous.Anonymous.dblVal
             })),
-            VT_BSTR => Ok(Value::String(unsafe {
+            VT_BSTR => Ok(Value::str(unsafe {
                 bstr_to_string(var.Anonymous.Anonymous.Anonymous.bstrVal)
             })),
             VT_DISPATCH => {
@@ -366,7 +366,7 @@ mod imp {
                         disp: ptr,
                     },
                 );
-                Ok(Value::String(format!("com:{id}")))
+                Ok(Value::str(format!("com:{id}")))
             }
             VT_UNKNOWN => {
                 let raw = unsafe { var.Anonymous.Anonymous.Anonymous.punkVal };
@@ -387,12 +387,12 @@ mod imp {
                             disp: ComPtr(disp_raw),
                         },
                     );
-                    Ok(Value::String(format!("com:{id}")))
+                    Ok(Value::str(format!("com:{id}")))
                 } else {
-                    Ok(Value::String(format!("<IUnknown:{raw:?}>")))
+                    Ok(Value::str(format!("<IUnknown:{raw:?}>")))
                 }
             }
-            other => Ok(Value::String(format!("<VARIANT vt={other}>"))),
+            other => Ok(Value::str(format!("<VARIANT vt={other}>"))),
         }
     }
 
@@ -543,8 +543,8 @@ mod imp {
             connect_id,
             DISPATCH_METHOD,
             &[
-                Value::String(".".to_string()),
-                Value::String(namespace.to_string()),
+                Value::str(".".to_string()),
+                Value::str(namespace.to_string()),
             ],
             table,
             "SWbemLocator.ConnectServer",
@@ -561,7 +561,7 @@ mod imp {
             &services,
             exec_id,
             DISPATCH_METHOD,
-            &[Value::String(wql.to_string())],
+            &[Value::str(wql.to_string())],
             table,
             "SWbemServices.ExecQuery",
         )?;
@@ -619,7 +619,7 @@ mod imp {
                 let name_var =
                     disp_invoke(&prop, name_id, DISPATCH_PROPERTYGET, &[], table, "SWbemProperty.Name")?;
                 let name = match variant_to_value(&name_var.0, table, next_id, "wmi.prop")? {
-                    Value::String(s) => s,
+                    Value::String(s) => s.to_string(),
                     other => other.to_string(),
                 };
 
@@ -635,10 +635,10 @@ mod imp {
                 let val = variant_to_value(&val_var.0, table, next_id, "wmi.val")?;
                 fields.push(format!("{}:{}", json_escape(&name), value_to_json(&val)));
             }
-            rows.push(Value::String(format!("{{{}}}", fields.join(","))));
+            rows.push(Value::str(format!("{{{}}}", fields.join(","))));
         }
 
-        Ok(Value::Array(rows))
+        Ok(Value::array(rows))
     }
 
     struct ComEntry {
@@ -721,7 +721,7 @@ mod imp {
                 let id = *next_id;
                 *next_id += 1;
                 table.insert(id, ComEntry { prog_id, disp });
-                Ok(Value::String(format!("com:{id}")))
+                Ok(Value::str(format!("com:{id}")))
             }
             ComCommand::Get { handle_id, prop } => {
                 let entry = table
@@ -789,13 +789,13 @@ mod imp {
                 let items = table
                     .iter()
                     .map(|(id, entry)| {
-                        Value::String(format!(
+                        Value::str(format!(
                             "{{\"handle\":\"com:{id}\",\"prog_id\":{}}}",
                             json_escape(&entry.prog_id)
                         ))
                     })
                     .collect();
-                Ok(Value::Array(items))
+                Ok(Value::array(items))
             }
             ComCommand::WmiQuery { wql, namespace } => {
                 run_wmi_query(&wql, &namespace, table, next_id)

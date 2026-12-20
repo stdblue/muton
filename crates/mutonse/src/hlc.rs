@@ -133,7 +133,7 @@ pub fn compute_etag(value: Option<&Value>, is_frozen: bool) -> u64 {
             Value::Array(items) => {
                 feed(h, &[5]);
                 feed(h, &(items.len() as u64).to_le_bytes());
-                for item in items {
+                for item in items.iter() {
                     feed_val(h, item);
                 }
             }

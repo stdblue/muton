@@ -1,0 +1,58 @@
+// 目的: JSON 配列の絞り込み・集計・並べ替えを `>>` と muton.array だけで書いた結果が、foreach で書いた同じ処理と一致すること（roadmap Milestone 1.2 完了条件、ADR-021）
+// 状態: PASS (v0.2.2)
+// 補足: JSON 配列の中のオブジェクトは配列要素としては JSON 文字列のまま入るため、行は配列の配列 [name, age, score] で表す
+import muton.array;
+import muton.json;
+src { }
+"{\"rows\":[[\"a\",30,70],[\"b\",17,90],[\"c\",45,55],[\"d\",22,88],[\"e\",19,88],[\"f\",15,60]],\"nums\":[5,3,8,1,9,2]}" >> src:load_json;
+var rows = src.rows;
+var nums = src.nums;
+var min_age = 18;
+
+// >> 版
+var p_names = rows
+    >> muton.array:filter(func [min_age](r) { return r[1] >= min_age; })
+    >> muton.array:sort_by(func (r) { return r[2]; })
+    >> muton.array:map(func (r) { return r[0]; });
+var p_total = rows
+    >> muton.array:filter(func [min_age](r) { return r[1] >= min_age; })
+    >> muton.array:reduce(0, func (acc, r) { return acc + r[2]; });
+var p_evens = nums >> muton.array:filter(func (x) { return x % 2 == 0; }) >> muton.array:sort >> muton.array:map(func (x) { return x * 10; });
+
+// foreach 版（同じ処理を手で書く。sort_by は安定な挿入ソート）
+var adults = [];
+foreach (r in rows) { if (r[1] >= min_age) { adults:push(r); } }
+var sorted = [];
+foreach (r in adults) {
+    var next = [];
+    var placed = false;
+    foreach (s in sorted) {
+        if (!placed && r[2] < s[2]) { next:push(r); placed = true; }
+        next:push(s);
+    }
+    if (!placed) { next:push(r); }
+    sorted = next;
+}
+var f_names = [];
+foreach (r in sorted) { f_names:push(r[0]); }
+var f_total = 0;
+foreach (r in adults) { f_total += r[2]; }
+var evens = [];
+foreach (x in nums) { if (x % 2 == 0) { evens:push(x); } }
+var es = [];
+foreach (x in evens) {
+    var next = [];
+    var placed = false;
+    foreach (s in es) {
+        if (!placed && x < s) { next:push(x); placed = true; }
+        next:push(s);
+    }
+    if (!placed) { next:push(x); }
+    es = next;
+}
+var f_evens = [];
+foreach (x in es) { f_evens:push(x * 10); }
+
+stdout << p_names << " " << p_total << " " << p_evens << endl;
+stdout << f_names << " " << f_total << " " << f_evens << endl;
+stdout << (p_names:string == f_names:string) << " " << (p_total == f_total) << " " << (p_evens:string == f_evens:string) << endl;

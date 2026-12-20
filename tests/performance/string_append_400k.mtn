@@ -1,0 +1,7 @@
+// 目的: 文字列の追記（+= と s = s + e）が回数に比例する時間で済むこと（v0.2.3 で二乗時間を解消）
+// 状態: PASS (v0.2.3: 0.5 秒。v0.2.0 では 20 万回の s = s + "x" だけで 1.65 秒)
+import muton.str;
+var s = "";
+var t = "";
+for (var i = 0; i < 200000; i += 1) { s += "x"; t = t + "y"; }
+stdout << muton.str:len(s) << " " << muton.str:len(t) << endl;

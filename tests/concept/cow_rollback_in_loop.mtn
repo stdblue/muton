@@ -1,0 +1,18 @@
+// 目的: ループ内でその場追記（:push・+=・x = x + e）しても、try の失敗で開始前の状態に完全に戻ること
+// 状態: PASS (v0.2.3)
+var xs = [0];
+var s = "s";
+var k = "k";
+try {
+    for (var i = 1; i < 50; i += 1) {
+        xs:push(i);
+        s += "x";
+        k = k + "y";
+    }
+    bail "undo";
+} recover (e) { }
+stdout << xs:len << " " << s << " " << k << endl;
+for (var i = 0; i < 3; i += 1) {
+    try { s += "z"; xs:push(i); if (i == 1) { bail "skip"; } } recover (e) { }
+}
+stdout << xs:len << " " << s << endl;

@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn long_values_are_truncated_unless_l() {
         let long = "a".repeat(100);
-        let s = snap(&[("t", Value::String(format!("line1\n{long}")))]);
+        let s = snap(&[("t", Value::str(format!("line1\n{long}")))]);
         let out = render_ls(&s, &LsOptions::default(), vis);
         assert!(out.starts_with("  t = line1\\naaaa"), "{out}");
         assert!(out.contains("... (+47 chars)"), "{out}");

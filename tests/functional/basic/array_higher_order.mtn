@@ -1,0 +1,22 @@
+// 目的: muton.array の高階操作・添字走査が ADR-021 2.2 どおりの結果を返し、元の配列を変えないこと
+// 状態: PASS (v0.2.2)
+import muton.array;
+func double(x) { return x * 2; }
+var xs = [3, 1, 4, 1, 5];
+var base = 10;
+stdout << (xs >> muton.array:map(double)) << endl;
+stdout << (xs >> muton.array:map(func [base](x) { return x + base; })) << endl;
+stdout << (xs >> muton.array:filter(func (x) { return x > 2; })) << endl;
+stdout << (xs >> muton.array:reduce(0, func (acc, x) { return acc + x; })) << endl;
+stdout << (xs >> muton.array:sort) << " " << ([2, 1.5, 3] >> muton.array:sort) << " " << (["b", "c", "a"] >> muton.array:sort) << endl;
+stdout << ([[1, "a"], [0, "b"], [1, "c"], [0, "d"]] >> muton.array:sort_by(func (r) { return r[0]; })) << endl;
+stdout << (xs >> muton.array:reverse) << endl;
+stdout << (xs >> muton.array:any(func (x) { return x == 4; })) << " " << (xs >> muton.array:all(func (x) { return x > 0; })) << " " << (xs >> muton.array:all(func (x) { return x > 1; })) << endl;
+stdout << (xs >> muton.array:find(func (x) { return x > 3; })) << endl;
+stdout << (xs >> muton.array:map_indexed(func (i, x) { return i * x; })) << endl;
+stdout << (xs >> muton.array:filter_indexed(func (i, x) { return i % 2 == 0; })) << endl;
+stdout << (xs >> muton.array:enumerate) << endl;
+stdout << (xs >> muton.array:each(double)) << " " << (xs >> muton.array:each_indexed(func (i, x) { return i; })) << endl;
+stdout << ([] >> muton.array:map(double)) << " " << ([] >> muton.array:reduce(7, func (a, x) { return a + x; })) << " " << ([] >> muton.array:any(func (x) { return true; })) << " " << ([] >> muton.array:all(func (x) { return false; })) << endl;
+stdout << muton.array:map(xs, double) << endl;
+stdout << xs << endl;

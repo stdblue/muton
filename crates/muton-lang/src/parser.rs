@@ -109,6 +109,11 @@ impl Parser {
                 self.bump();
                 Ok(("shared".to_string(), tok.span))
             }
+            TokenKind::KwFunc => Err(ParseError {
+                message: "lambda expressions are only allowed in call argument positions (ADR-020)"
+                    .to_string(),
+                span: tok.span,
+            }),
             _ => Err(ParseError {
                 message: format!("expected identifier, found '{}'", tok.kind),
                 span: tok.span,
@@ -128,7 +133,7 @@ impl Parser {
         let (first, mut span) = self.expect_ident()?;
         let mut parts = vec![first];
         while self.eat(&TokenKind::Dot).is_some() {
-            let (next, next_span) = self.expect_ident()?;
+            let (next, next_span) = self.expect_func_name()?;
             span = span.merge(next_span);
             parts.push(next);
         }
@@ -1625,12 +1630,12 @@ impl Parser {
                     self.bump();
                     let mut args = Vec::new();
                     if !self.check(&TokenKind::RParen) {
-                        args.push(self.parse_expr()?);
+                        args.push(self.parse_call_arg()?);
                         while self.eat(&TokenKind::Comma).is_some() {
                             if self.check(&TokenKind::RParen) {
                                 break;
                             }
-                            args.push(self.parse_expr()?);
+                            args.push(self.parse_call_arg()?);
                         }
                     }
                     let close = self.expect(&TokenKind::RParen)?;
@@ -1645,7 +1650,7 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.bump();
-                    let (field, field_span) = self.expect_ident()?;
+                    let (field, field_span) = self.expect_func_name()?;
                     let span = expr.span.merge(field_span);
                     expr = Expr {
                         kind: ExprKind::Member {
@@ -1707,18 +1712,76 @@ impl Parser {
         let mut args = Vec::new();
         if self.eat(&TokenKind::LParen).is_some() {
             if !self.check(&TokenKind::RParen) {
-                args.push(self.parse_expr()?);
+                args.push(self.parse_call_arg()?);
                 while self.eat(&TokenKind::Comma).is_some() {
                     if self.check(&TokenKind::RParen) {
                         break;
                     }
-                    args.push(self.parse_expr()?);
+                    args.push(self.parse_call_arg()?);
                 }
             }
             let close = self.expect(&TokenKind::RParen)?;
             end_span = close.span;
         }
         Ok((qualifier, selector, args, end_span))
+    }
+
+    /// Parse a call/message argument, allowing lightweight lambda expressions
+    /// (`func [caps](params) [: ret] { ... }`) only in argument positions (ADR-020).
+    fn parse_call_arg(&mut self) -> Result<Expr, ParseError> {
+        if self.check(&TokenKind::KwFunc) {
+            self.parse_lambda_expr()
+        } else {
+            self.parse_expr()
+        }
+    }
+
+    fn parse_lambda_expr(&mut self) -> Result<Expr, ParseError> {
+        let kw = self.expect(&TokenKind::KwFunc)?;
+        let mut captures = Vec::new();
+        if self.eat(&TokenKind::LBracket).is_some() {
+            if !self.check(&TokenKind::RBracket) {
+                captures.push(self.parse_qualified_ident()?.0);
+                while self.eat(&TokenKind::Comma).is_some() {
+                    if self.check(&TokenKind::RBracket) {
+                        break;
+                    }
+                    captures.push(self.parse_qualified_ident()?.0);
+                }
+            }
+            self.expect(&TokenKind::RBracket)?;
+        }
+        self.expect(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            params.push(self.parse_func_param()?);
+            while self.eat(&TokenKind::Comma).is_some() {
+                if self.check(&TokenKind::RParen) {
+                    break;
+                }
+                params.push(self.parse_func_param()?);
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        let return_type = if self.eat(&TokenKind::Colon).is_some() {
+            Some(self.parse_type_name()?.0)
+        } else {
+            None
+        };
+        let prev_ret = self.in_returnable_depth;
+        self.in_returnable_depth = 1;
+        let body_res = self.parse_brace_stmts();
+        self.in_returnable_depth = prev_ret;
+        let (body, body_span) = body_res?;
+        Ok(Expr {
+            kind: ExprKind::Lambda {
+                captures,
+                params,
+                return_type,
+                body,
+            },
+            span: kw.span.merge(body_span),
+        })
     }
 
     fn parse_primary_expr(&mut self) -> Result<Expr, ParseError> {
@@ -1791,6 +1854,11 @@ impl Parser {
                     span: open.span.merge(close.span),
                 })
             }
+            TokenKind::KwFunc => Err(ParseError {
+                message: "lambda expressions are only allowed in call argument positions (ADR-020)"
+                    .to_string(),
+                span: tok.span,
+            }),
             _ => Err(ParseError {
                 message: format!("expected expression, found '{}'", tok.kind),
                 span: tok.span,

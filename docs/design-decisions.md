@@ -448,8 +448,8 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 ## ADR-012: 関数のデフォルト引数の不採用とオプションオブジェクト（`contract` ＋ `Clonable` / `Dictionary`）への統一
 
-- **ステータス**: 確定（固定長引数原則および `muton.time` 固定長統一を適用／`Clonable`・バウンダリー引数渡しは `v0.2.0` で実装予定）
-- **対象マイルストーン**: `v0.2.0`（言語コア構文・`Clonable` 導入・標準ライブラリ整備）
+- **ステータス**: 確定（固定長引数原則および `muton.time` 固定長統一を適用／バウンダリー引数渡しは `v0.2.0` で適用／`Clonable`（`:clone`）は `v0.2.1` で実装済み（[ADR-020](#adr-020-明示キャプチャ付き軽量ラムダ式引数位置限定と-clonableclone-の導入) 2.4、2026-12-20）。2026-12-19 にキャプチャの規約と合わせて `v0.2.1` へ移した）
+- **対象マイルストーン**: `v0.2.0`（言語コア構文・標準ライブラリ整備）、`v0.2.1`（`Clonable` 導入）
 - **関連 Issue**: [#17](https://github.com/stdblue/muton/issues/17)
 - **関連ドキュメント**: [muton-script.md](muton-script.md), [grammar.ebnf](grammar.ebnf), [stdlib.md](stdlib.md), ADR-005, ADR-008, ADR-011
 
@@ -478,7 +478,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 
 - **受け取り側での構造検証（`contract` による型安全化）**:
   - 仮引数の型注釈に `contract` 名を指定（`func connect(opt: ConnectOption)`）することで、必須フィールドの有無と型を入り口で厳格に検証する（不一致時は即 Fail-Fast）。
-- **呼び出し側での差分生成（`v0.2.0` `Clonable` によるプロトタイプ複製）**:
+- **呼び出し側での差分生成（`v0.2.1` `Clonable` によるプロトタイプ複製）**:
   - 基準となる設定バウンダリーを `:clone` で複製し、変更したいフィールドだけを上書きして渡すことで、どのオブジェクトがコピー・転送されるかをコード上に 100% 明示する。
   - **`:clone` の可変性規約**: 複製元が `const` または `frozen` であっても、明示的な `const` なしで複製した結果（`var opt = DEFAULT_OPT:clone;`）は**新しい可変バウンダリー**として生成する。不変にしたい場合は `const` 宣言または複製後に `opt:freeze;` を用いる。
 - **任意オプションの補完（`muton.collection` の `Dictionary` 操作）**:
@@ -526,7 +526,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   - コア文法と Block IR・プラグイン ABI が固定長引数のまま保たれ、暗黙のデータ転送や隠れたロック依存が発生しない。
   - 「引数が多いときはオプション用バウンダリー（オブジェクト）にまとめる」という設計パターンが定着し、`contract` による入力検証や UML オブジェクト図での可視化とも自然に連動する。
 - **注意点・今後の設計課題**:
-  - オプションオブジェクトの快適な記述体験（プロトタイプ複製）を支えるため、`v0.2.0` での `contract Clonable`（`:clone`）の実装優先度が高い。
+  - オプションオブジェクトの快適な記述体験（プロトタイプ複製）を支える `contract Clonable`（`:clone`）は `v0.2.1` で実装した（ADR-020 2.4）。バウンダリーの直接代入は禁止し、`:clone` の明示を必須にした。
   - [stdlib.md](stdlib.md) に記載されている一部ネイティブ関数の省略可能引数表記について、`v0.2.0`〜`v1.0.0` の API 整理フェーズで別名メッセージへ統一する方針を反映する必要がある。
 
 ---
@@ -1058,3 +1058,139 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 - **実装**: v0.1.4 の動作（`try` 内の `muton.fs:write` が残る）は本 ADR どおりで、コードの変更は不要。`stdout` の出力時点は #13 で別に直す。
 - **検証**: `tests/concept/rollback_external_fs.mtn` の期待値を「ロールバック後もファイルが残り、内容も書いたとおり」に変更した。KNOWN_ISSUES #8 は「仕様どおり」に移し、`tests/expected-failures.txt` から外した。
 - **書き方の指針**: 取り消したくない、または失敗時に残ると困る外部 I/O は、検証を `try` の中で済ませてから外で行う（llm/good-vs-bad.md 6.4）。
+
+---
+
+## ADR-020: 明示キャプチャ付き軽量ラムダ式（引数位置限定）と `Clonable`（`:clone`）の導入
+
+- **ステータス**: 確定（仕様・実装、`v0.2.1`、2026-12-20）
+- **対象マイルストーン**: `v0.2.1`（キャプチャの規約と構文・`Clonable` 導入）
+- **関連 Issue**: [#41](https://github.com/stdblue/muton/issues/41), [#17](https://github.com/stdblue/muton/issues/17)
+- **関連ドキュメント**: [roadmap.md](roadmap.md) Milestone 1.1、[grammar.ebnf](grammar.ebnf)、[muton-script.md](muton-script.md)、ADR-007、ADR-012、ADR-015 5.6、ADR-018
+
+### 1. 背景・課題（Context）
+
+`muton` は「リファレンスは存在しない。全てがメモリバウンダリー」の公理を核としており、`v0.2.2` の `muton.array` 高階操作（`map` / `filter` / `reduce` / `sort_by`）へ向けて、外側スコープの値を関数・高階操作へ持ち込む規約と構文を確定する必要があった。
+
+参照キャプチャや第一級クロージャ（変数・`ObjectGraph`・gRPC への保存や返却）を許すと、以下の問題が生じる。
+- エイリアシングによるデータ競合とロールバック完全性の崩壊。
+- `ObjectGraph`・`public`・Wasm/gRPC 境界へのクロージャ流出による寿命管理の破綻。
+- 暗黙キャプチャによる `[in]` 依存・`warding` / `strict var` ロック漏れ。
+
+### 2. 決定（Decision）
+
+#### 2.1. 構文（`func [cap1, cap2](params) { ... }`）
+- 既存 `func` 宣言と一貫した文法を採用する：
+  ```ebnf
+  capture_item := qualified_ident ;
+  capture_list := '[' ( capture_item ( ',' capture_item )* )? ']' ;
+  lambda_expr  := "func" capture_list? '(' param_list? ')' type_annotation? '{' statement* '}' ;
+  ```
+- キャプチャなしの場合は `func (x) { ... }` または `func [](x) { ... }` と記述する。
+- 仮引数・戻り値の型注釈（`: T`）は既存 `func` と同様に受理する。
+
+#### 2.2. 配置制限・寿命・名前付き `func` 渡しとの併用
+- **配置制限（引数位置限定）**: ラムダ式は関数・メッセージ呼び出しの**引数位置にのみ**記述できる。一般変数への代入、`return` 値、`ObjectGraph`、`public` 公開、`:serialize`、gRPC/Wasm 境界への持ち出しは禁止する（`ParseError` / `Value` 型非保持）。これにより ADR-015 5.6 の自動変数寿命規則と一致し、`ValueProto` ABI を汚染しない。
+- **名前付き `func` 名渡しの併用**: 引数位置では、ラムダ式に加えて既存の名前付き `func` 名（識別子）も同じ callable 枠で渡せる（例: `apply(double, 10)`）。バウンダリーの中の `func`（`log.bump`）は渡せない（ADR-021 2.5、うぇね決定 2026-12-20）。
+- **仮引数 callable の呼び出し**: ユーザー定義 `func` の仮引数として受け取った callable は、本体内で `f(x)` として呼び出せる（別 `func` へのリレー渡しも可）。
+
+#### 2.3. キャプチャ意味論・依存解析・`return`
+- **明示キャプチャによる値スナップショット**: `[a, b]` に指定された外側変数およびメンバーパス（`[opt]`, `[opt.port]`）を、**ラムダ生成時点**に値コピー（バウンダリーは `BoundarySnapshot`）してローカルフレームへ束縛する。メンバーパス `[opt.port]` のローカル名は末尾名 `port`（同名衝突時は `name.collision`）。
+- **暗黙の外側変数アクセス禁止**: キャプチャリストに載っていない外側変数をラムダ式内から直接読み書きした場合は `name.undefined` で Fail-Fast する。読み取り・代入（`x = …`、`a.b = …`、`a["k"] = …`、複合代入）・メッセージの対象（`a.xs:push(…)`、`a.xs:len` など）のいずれも対象で、書き込みが黙って消えることはない。ラムダ式から呼んだ名前付き `func` は通常どおり外側変数を読み書きできる。
+- **ローカル再代入の許可**: ラムダ式内でキャプチャ変数に再代入できるが、元の外側変数には反映されない（戻したい場合は明示的な書き戻しを用いる）。
+- **`return` の意味（ADR-007）**: ラムダ式内の `return` はラムダ式自身の戻り値として扱う（非ローカル return は行わない）。
+- **Block IR 統合と外部副作用**: キャプチャした全パスをラムダ生成元ブロックの `[in]` 入力に含め、DAG 依存辺・`warding` / `unwarded`・`strict var`（ADR-018）と整合させる。ラムダ式内から呼んだ別 `func` や I/O（`stdout`, `muton.fs` 等）は許可し、呼び出し元ブロックの依存・副作用に合算する。
+
+#### 2.4. `Clonable`（`:clone`）と明示複製必須化（ADR-012 整合）
+- `std/muton/clonable.mtn` で `public contract Clonable { func clone; }` を定義する。
+- L5 組み込み `:clone`:
+  - プリミティブ 5 型および通常のメモリバウンダリーは複製可能。
+  - `const` / `frozen` なバウンダリーを複製しても、明示的な `const` なしで受けた結果は新しい**可変**バウンダリーとなる（不変にするなら `const` 宣言または複製後に `:freeze;`）。
+  - **非 `Clonable` の Fail-Fast**: `Void` および複製不能な組み込みリソース（`stdin` / `stdout` / `stderr` / `muton.stdio` / `muton.env` / `muton.fs`）に対する `:clone`、または非 `Clonable` な対象の代入は `contract.violation` で即時停止する。
+- **明示 `:clone` 必須**: 変数宣言・代入でバウンダリーを直接代入する書き方（`var opt = DEFAULT_OPT;`）は拒否し、**`var opt = DEFAULT_OPT:clone;` のように `:clone` を明示**させる（ADR-012）。
+
+### 3. スコープ外
+- `muton.time` の省略可能引数 11 関数の固定長統一（ADR-012）および [#15](https://github.com/stdblue/muton/issues/15)（`const` バウンダリー内メンバー規則）は別タスクで扱う。
+- `muton.array` の高階操作（`map` / `filter` / `reduce` / `sort_by`）は `v0.2.2`（[#42](https://github.com/stdblue/muton/issues/42)）で本 ADR の仕組みを利用して実装する。
+
+### 4. 追加決定と未決事項
+1. **仮引数で受けた callable のキャプチャ — 許可（うぇね決定 2026-12-20）**: `func outer(f) { return apply(func [f](x) { return f(x) + 1; }, 0); }` のように、囲む `func`（またはラムダ）の仮引数で受けた callable を `[f]` でキャプチャできる。callable は `Value` にならず（2.2）、キャプチャしたラムダの呼び出しの間だけ有効で、ラムダ内でも変数・戻り値・バウンダリーへは持ち出せない（`var g = f;` は `name.undefined`）。同じ名前の二重キャプチャは `name.collision`。`v0.2.2` で高階操作を `func` で包む用途を想定する。
+2. **メッセージセレクタ渡し — 不採用（うぇね決定 2026-12-20）**: roadmap Milestone 1.1 で候補に挙げた「既存のメッセージセレクタを指定する方式」（例: `xs:map(:len)`）は採らない。ラムダ式 `func (x) { return x:len; }` で同じことが書けるため、構文を増やさない。
+3. **未定義の名前への `var` なし代入 — `name.undefined` にする（うぇね決定 2026-12-20、`v0.2.1`）**: どこにも宣言されていない名前に `var` なしで代入すると、これまではエラーにならず変数が暗黙に作られていた（`func f() { y = 3; }`、`{ z = 5; }`、トップレベルの `w = 5;`）。作られた `y` は Block IR では `mutonse.<engine>.<script>.y` への書き込みとして依存が組まれる一方、実行時は名前空間外の短い名前 `y` に書かれ、トップレベルからは見えず別の `func` からは見えるという食い違いがあった。ADR-011（宣言は `var` で初期化必須）に合わせ、代入は変数を宣言しないものとし、宣言されていない名前への代入は `name.undefined` で止める。`a.b = v` は既存のバウンダリー `a` へのメンバー追加として従来どおり許し、`a` 自体が無ければ `name.undefined`。外側に実在する変数を `func` やブロックから書き換える動作は変わらない。ラムダ内の規則（2.3）はこの規則の上に、キャプチャ外の外側変数も対象にしたもの。破壊的変更。
+
+### 5. 実装・試験
+- 実装: develop `6da4104`（パーサー・Block IR・実行器・`std/muton/clonable.mtn`）。PR #46 で、未キャプチャ変数への書き込み・メッセージ対象を `name.undefined` にする修正を加えた。
+- 試験: `tests/concept/capture_*`（5 件）、`tests/functional/basic/lambda_forms`・`clone_message`、`tests/functional/concurrency/capture_strict_and_unwarded`、`tests/syntax/lambda_*`（4 件）。Rust 単体テストは `muton-lang` の `v021_parse_and_ir_lambda_explicit_capture_adr020` と `mutonse` の `v021_lambda_capture_and_clonable_adr020`。
+
+---
+
+## ADR-021: `muton.array` 高階操作・添字走査・`muton.str` フォーマット・アロー省略構文の不採用（`v0.2.2`）
+
+- **状態**: 採用（2026-12-20）
+- **対象バージョン**: `v0.2.2`（Milestone 1.2 / [#42](https://github.com/stdblue/muton/issues/42)）
+- **関連**: ADR-007（明示 `return`・`>> recover`）、ADR-011（暗黙変換禁止）、ADR-012（固定長引数統一）、ADR-020（明示キャプチャ付き軽量ラムダ式）
+
+### 1. 背景・課題（Context）
+
+`>>` パイプラインを途切れさせずにコレクション変換・添字走査・文字列整形を書けるようにするため、`v0.2.2` の API 規約、契約の要否、および `func` を省略したアローラムダ構文（`[]() => {}` / `(x) => expr`）の採否を確定する必要があった。
+
+### 2. 決定（Decision）
+
+#### 2.1. 契約（`Streamable` 等）は追加・流用しない
+- 既存の `muton.streamable`（`Streamable { func write(val); }`）は `<<` / `>>` の書き出し・tee（副作用）向け契約であり、配列の純粋変換パイプラインとは責務が異なる。
+- 現行の `contract` 検証はメモリバウンダリー専用であり、`Value::Array` に直接付与できない。
+- そのため `v0.2.2` では `Streamable` の流用も新規契約（`Iterable` 等）の追加も行わず、`muton.array` を配列値（`Value::Array`）ベースの第 3 層ネイティブ関数群として提供する。
+
+#### 2.2. `muton.array` API（固定長引数・`>>` thread-first）
+すべての関数は対象配列を第 1 引数に取り、`arr >> muton.array:op(...)` の形で連鎖できる。コールバックは配列要素を先頭から順に 1 回ずつ評価し（並列マップは行わない）、`bail` / 型エラー / `recover` / `>> recover` を通常呼び出しと同様に伝搬させる。
+
+- **基本高階・変換操作**:
+  - `map(arr, f)` — 各要素へ `f(x)` を適用した新配列を返す（`Void` 返却は `type.mismatch`）
+  - `filter(arr, pred)` — `pred(x)` が `bool` の `true` を返す要素のみ抽出（非 `bool` は `type.mismatch`）
+  - `reduce(arr, init, f)` — 初期値 `init` から `f(acc, x)` で畳み込んだ結果を返す（ADR-012 により `init` 必須の 3 引数固定）
+  - `sort_by(arr, key_fn)` — `key_fn(x)` の比較キーで**昇順・安定ソート**した新配列を返す（`Int`/`Float` 数値昇格、`String` 同士、`Bool` 同士のみ許可、異種型混在は `type.mismatch`）
+  - `sort(arr)` — 要素自身を比較して昇順・安定ソートした新配列を返す
+  - `sort_by_desc(arr, key_fn)` / `sort_desc(arr)` — 降順の**安定ソート**（同じキーの要素は元の順番を保つ）。比較できる型の規則は `sort_by` / `sort` と同じ（うぇね決定 2026-12-20、`v0.2.3` で追加）
+  - `reverse(arr)` — 要素を逆順にした新配列を返す。`sort_by` → `reverse` でも降順になるが、同じキーの要素の順番は元と逆になる。安定した降順が必要なら `sort_by_desc` / `sort_desc` を使う
+  - `each(arr, f)` — 各要素へ `f(x)` を適用し、元の配列 `arr` をそのまま返す（パイプライン途中の副作用フック向け）
+  - `any(arr, pred)` / `all(arr, pred)` — 短絡評価で真偽値を返す（非 `bool` は `type.mismatch`）
+  - `find(arr, pred)` — 条件を満たす最初の要素を返す。見つからない場合はコア `null` を持たないため（ADR-011）`array.not_found` で Fail-Fast（`try` / `recover` / `>> recover` と併用する）
+- **添字走査**:
+  - `map_indexed(arr, f)` — `f(i, x)`（`i : integer`）の結果を並べた新配列を返す
+  - `filter_indexed(arr, pred)` — `pred(i, x)` が `true` の要素のみ抽出
+  - `each_indexed(arr, f)` — `f(i, x)` を順に実行し、元の配列 `arr` をそのまま返す
+  - `enumerate(arr)` — `[[0, v0], [1, v1], ...]`（2 要素配列の配列）を返す
+
+#### 2.3. `muton.str` フォーマット（配列第 1 引数・固定長）
+可変長引数は ADR-012 に反するため、**配列を第 1 引数に取る固定長引数**に統一する。
+
+- `muton.str:format(args_array, template)` — `"{}"`（順番指定）および `"{0}"`（位置指定）を展開。最小書式指定（`{:.2f}`, `{:04d}` 等）および `{{` / `}}` エスケープに対応。範囲外インデックス・書式不一致は Fail-Fast。
+  - 同じテンプレートの中で `{}` と `{0}` を混ぜると Fail-Fast（`type.mismatch`、「cannot mix sequential '{}' and positional '{0}' placeholders」）。**Python の `str.format` と同じ挙動**で、Python も自動の番号付けと手動の番号付けの混在をエラーにする（Rust の `format!` は混在を許すが、まとんは厳格な側に揃える。うぇね決定 2026-12-20）。
+- `muton.str:pad_left(s, width, fill)` / `muton.str:pad_right(s, width, fill)` — 文字数基準で左/右埋めする。
+- `muton.str:format_num(val, spec)` — 単一数値を `".2f"` / `"04d"` 等の書式指定で文字列化する。
+
+#### 2.4. `func` 省略アローラムダ構文（`[]() => {}` / `(x) => expr`）の不採用
+検討の結果、**案 B（不採用・`func` 形式のみ維持）**とする。
+
+- **検討した構文（不採用案）**:
+  - `[]() => { return ...; }` や `(x) => expr` / `[cap](x) => expr`
+  - 字句上は `=>` が未使用で引数位置限定なら曖昧さなくパース可能であり、`=> expr` を `{ return expr; }` へ脱糖すればランタイム変更も不要だった。
+- **不採用の理由**:
+  1. **返り値の曖昧さを排除する**: `=> expr`（暗黙 return）と `=> { ... }`（明示 `return` 必須）が混在すると、どの記述が値を返すのかが直感的にぼやけ、`muton` の ADR-007（戻り値は常に明示的な `return expr;`）および「厳格な手抜き言語」の方針に反する。
+  2. **省略効果が小さい**: 暗黙 return を入れずに `[]() => { return ...; }` だけを許すと、削れるのは `func` の 4 文字だけで記述量はほとんど変わらない。
+  3. **構文を 1 通りに寄せる**: 人間・LLM の双方にとってラムダの書き方を `func [caps](params) [: ret] { ... }` の 1 種類に固定する方が、読み書き・診断・学習コストが一貫して低い。
+
+#### 2.5. バウンダリーの中の `func` は callable として渡さない
+- `log { func bump(x) { ... } }` の `log.bump` は、`apply(log.bump, 1)` や `xs >> muton.array:map(log.bump)` のように引数として渡せない。`name.undefined` で止まり、`err.hint` に回避策を示す（うぇね決定 2026-12-20）。
+- 理由: バウンダリーの `func` はメッセージ（`log:bump(x)`）として呼ぶもので、関数値として持ち出すとメッセージ送信と関数値の区別が曖昧になる。ADR-020 2.2 で渡せるのは名前付き `func` の識別子だけとしている。
+- ラムダの中から `log:bump(x)` を呼ぶこともできない。`log` はキャプチャしていない外側変数なので `name.undefined` になり、`[log]` でキャプチャするとスナップショットになるため書き込みは元の `log` に戻らない（ADR-020 2.3）。
+- 回避策: トップレベルに包む `func` を書いて渡す。`func bump_log(x) { return log:bump(x); }` → `xs >> muton.array:map(bump_log)`。書き込みは呼び出し元ブロックの `[out]` に入り、後続ブロックの依存も通常どおり取られる。
+
+#### 2.6. メンバー名には型キーワードを使える（宣言には使えない）
+- `muton.array` を参照できるようにするため、`.` の後ろには型キーワード（`integer` / `float` / `string` / `bool` / `array`）を書ける。これにより `o.string`、`o.array = [1];` のように、メンバー名として型キーワードを読み書きできる。JSON のキー `{"string": ...}` を `load_json` で読んだ値も `o.string` で読める（うぇね決定 2026-12-20）。
+- 一方、`var string = 1;` のような宣言（バウンダリーの中を含む）は、これまでどおり構文エラー。型キーワードは変数名・宣言名としては予約されたまま。
+
+#### 2.7. JSON 配列の中のオブジェクト（既知の制約）
+- `load_json` は、トップレベルとネストしたオブジェクトをバウンダリーのメンバーに展開するが、**配列の要素になっているオブジェクトは JSON 文字列のまま配列に入る**（`Value` に入れ子のマップを表す型が無いため）。`r.age` では読めず、`to_json` で書き戻すとエスケープされた文字列になる。
+- `v0.2.3` ではこの挙動を仕様として明記し、往復で形が変わる点を既知の障害 #29（`tests/KNOWN_ISSUES.md`）として記録する。対応は JSON 対応の拡充時にライブラリレベルで行う（うぇね決定 2026-12-20）。
+- 回避策: 要素ごとに `o.rows[0] >> r:load_json;` と読み直す。または、行を配列の配列（`[name, age, score]`）で表す。

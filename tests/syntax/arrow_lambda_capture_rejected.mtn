@@ -1,0 +1,4 @@
+// 目的: キャプチャ付きアロー構文 `[](x) => { ... }` も構文エラーになること（ADR-021 2.4、不採用）
+// 状態: PASS (v0.2.2)
+import muton.array;
+var ys = [1, 2] >> muton.array:map([](x) => { return x * 2; });

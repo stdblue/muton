@@ -338,4 +338,12 @@ pub enum ExprKind {
         err_var: Option<String>,
         recover_body: Vec<Stmt>,
     },
+    /// Lightweight lambda expression with explicit snapshot captures (ADR-020).
+    /// Allowed only in call argument positions.
+    Lambda {
+        captures: Vec<Vec<String>>,
+        params: Vec<FuncParam>,
+        return_type: Option<Vec<String>>,
+        body: Vec<Stmt>,
+    },
 }

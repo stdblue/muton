@@ -31,6 +31,14 @@
 - **組み込みメッセージ**: `:freeze`, `:unfreeze`, `:is_frozen`
 - **提供 `func<T : Freezable>`**: `toggle_freeze`
 
+### `muton.clonable`（[clonable.mtn](../std/muton/clonable.mtn)）
+オブジェクト／値のスナップショット複製契約を提供します（[ADR-012](design-decisions.md)・[ADR-020](design-decisions.md)）。
+
+- **契約**: `Clonable { func clone; }`
+- **組み込みメッセージ**: `:clone`（`const` / `frozen` なバウンダリーの複製は可変な新規バウンダリーを返す。`void`・`stdin`・`stdout`・`stderr`・`muton.stdio`・`muton.env`・`muton.fs` は `contract.violation` で拒否）
+- **提供 `func<T : Clonable>`**: `clone_of`
+- バウンダリーの直接代入（`var copy = obj;`）は拒否され、明示的な `:clone`（`var copy = obj:clone;`）が必要です。
+
 ### `muton.json`（[json.mtn](../std/muton/json.mtn)）
 `muton` の `{ ... }` を JSON リテラルと混同させないため、JSON 変換は独立ライブラリとして提供されます。また、外部 JSON の `null` 値はコア `null` を使わず `muton.json.NULL` に隔離されます（[ADR-011](design-decisions.md)）。
 
@@ -39,6 +47,7 @@
   - `to_json`: ネストしたオブジェクト空間を JSON 文字列へ変換
   - `load_json(json_str)`: 外部 JSON 文字列をオブジェクト空間へ展開（`>>` パイプライン対応）
   - `muton.json:or_else(val, fallback)` / `muton.json:is_null(val)`: JSON `null` を非 NULL のプリミティブ値へ明示変換・判定
+- **既知の制約（ADR-021 2.7、KNOWN_ISSUES #29）**: 配列の要素になっているオブジェクトは、JSON 文字列のまま配列に入ります（`o.rows[0].age` は読めず、`to_json` で書き戻すと文字列になります）。要素ごとに `o.rows[0] >> r:load_json;` と読み直してください。JSON 対応の拡充時にライブラリで対応する予定です。
 
 ### `muton.streamable`（[streamable.mtn](../std/muton/streamable.mtn)）
 任意のオブジェクト空間をストリーム演算子（`<<` / `>>`）の受け手として扱うための標準契約を提供します。
@@ -74,7 +83,15 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 - **定数**: `EOF`（`""` — ストリーム終端判定用）
 - **単項**: `trim(s)`, `upper(s)`, `lower(s)`, `len(s)`, `lines(s)`
 - **検索・分割・結合**: `split(s, delim)`, `join(arr, delim)`, `contains(s, needle)`, `starts_with(s, pre)`, `ends_with(s, suf)`, `replace(s, from, to)`, `slice(s, start, end)`
+- **フォーマット（[ADR-021](design-decisions.md)）**: `format(args_array, template)`（配列第 1 引数・`{}` / `{0}` / `{:.2f}` / `{:04d}` / `{{` `}}`。`{}` と `{0}` の混在は Python の `str.format` と同じくエラー）, `format_num(val, spec)`, `pad_left(s, width, fill)`, `pad_right(s, width, fill)`
 - **正規表現（コンパイル済みキャッシュ）**: `match(s, pat)`, `replace_re(s, pat, rep)`, `split_re(s, pat)`, `find_all(s, pat)`, `captures(s, pat)`
+
+### `muton.array`（第 3 層ネイティブ高階操作 — [ADR-021](design-decisions.md)）
+`>>` パイプラインを途切れさせずに配列を変換する固定長引数の値ベース関数群です（対象配列が第 1 引数。`Streamable` 等の契約は不要）。渡したラムダ・名前付き `func` の副作用は呼び出し元ブロックの依存解析に合算され、`bail` / `recover` / `>> recover` がそのまま伝搬します。
+
+- **変換・集計**: `map(arr, f)`, `filter(arr, pred)`, `reduce(arr, init, f)`, `sort_by(arr, key_fn)`, `sort(arr)`, `sort_by_desc(arr, key_fn)`, `sort_desc(arr)`（いずれも安定ソート。`sort_by` → `reverse` の降順は同じキーの順番が逆になる）, `reverse(arr)`, `each(arr, f)`, `any(arr, pred)`, `all(arr, pred)`, `find(arr, pred)`（未発見時は `array.not_found`）
+- **渡せる関数**: ラムダ式とトップレベルの名前付き `func`。バウンダリーの中の `func`（`log.bump`）は渡せない。`func bump_log(x) { return log:bump(x); }` のように包んで渡す（ADR-021 2.5）。
+- **添字走査**: `map_indexed(arr, f)`, `filter_indexed(arr, pred)`, `each_indexed(arr, f)`, `enumerate(arr)`（`[[0, v0], [1, v1], ...]`）
 
 ### `muton.math`（`crates/muton-math` — 数値・統計・ベクトル）
 - **定数（大文字）**: `PI`, `E`, `TAU`
