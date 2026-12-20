@@ -192,7 +192,7 @@ pub fn run_program_with_origin(
                                 v.init_literal.as_ref().map(|lit| match lit {
                                     Literal::Int(n) => Value::Int(*n),
                                     Literal::Float(f) => Value::Float(*f),
-                                    Literal::String(s) => Value::String(s.clone()),
+                                    Literal::String(s) => Value::str(s.clone()),
                                     Literal::Bool(b) => Value::Bool(*b),
                                 })
                             });
@@ -567,7 +567,7 @@ fn eval_const_init_expr(expr: &Expr) -> Option<Value> {
     match &expr.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(Value::Int(*n)),
         ExprKind::Literal(Literal::Float(f)) => Some(Value::Float(*f)),
-        ExprKind::Literal(Literal::String(s)) => Some(Value::String(s.clone())),
+        ExprKind::Literal(Literal::String(s)) => Some(Value::str(s.clone())),
         ExprKind::Literal(Literal::Bool(b)) => Some(Value::Bool(*b)),
         ExprKind::Unary {
             op: UnaryOp::Plus,
@@ -586,7 +586,7 @@ fn eval_const_init_expr(expr: &Expr) -> Option<Value> {
             for e in elems {
                 vals.push(eval_const_init_expr(e)?);
             }
-            Some(Value::Array(vals))
+            Some(Value::array(vals))
         }
         _ => None,
     }

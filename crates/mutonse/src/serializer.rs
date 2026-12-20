@@ -169,17 +169,17 @@ pub fn serialize_object(
     let (format, file_path) = parse_serialize_args(args)?;
 
     match (format, file_path) {
-        (SerializeFormat::Text, None) => Ok(Value::String(encode_text(&entries))),
-        (SerializeFormat::Binary, None) => Ok(Value::String(encode_binary_hex(prefix, &entries))),
+        (SerializeFormat::Text, None) => Ok(Value::str(encode_text(&entries))),
+        (SerializeFormat::Binary, None) => Ok(Value::str(encode_binary_hex(prefix, &entries))),
         (SerializeFormat::Text, Some(path)) => {
             let text = encode_text(&entries);
             write_file_checked(&path, text.as_bytes())?;
-            Ok(Value::String(path))
+            Ok(Value::str(path))
         }
         (SerializeFormat::Binary, Some(path)) => {
             let bytes = encode_binary(prefix, &entries);
             write_file_checked(&path, &bytes)?;
-            Ok(Value::String(path))
+            Ok(Value::str(path))
         }
     }
 }
@@ -264,7 +264,7 @@ fn parse_serialize_args(args: &[Value]) -> Result<(SerializeFormat, Option<Strin
         },
         [Value::String(fmt_str), Value::String(path)] => {
             let fmt = parse_format_name(fmt_str)?;
-            Ok((fmt, Some(path.clone())))
+            Ok((fmt, Some(path.to_string())))
         }
         _ => Err(
             "serialize expects (), (\"text\"|\"binary\"), (\"path\"), or (\"text\"|\"binary\", \"path\")"
@@ -275,10 +275,10 @@ fn parse_serialize_args(args: &[Value]) -> Result<(SerializeFormat, Option<Strin
 
 fn parse_restore_args(args: &[Value]) -> Result<(Option<SerializeFormat>, String), String> {
     match args {
-        [Value::String(src)] => Ok((None, src.clone())),
+        [Value::String(src)] => Ok((None, src.to_string())),
         [Value::String(fmt_str), Value::String(src)] => {
             let fmt = parse_format_name(fmt_str)?;
-            Ok((Some(fmt), src.clone()))
+            Ok((Some(fmt), src.to_string()))
         }
         _ => Err(
             "restore expects (data_or_path) or (\"text\"|\"binary\", data_or_path)".to_string(),
@@ -423,7 +423,7 @@ impl<'a> TextCursor<'a> {
                 let b = bytes[self.pos];
                 if b == b'"' {
                     self.pos += 1;
-                    return Ok(Value::String(out));
+                    return Ok(Value::str(out));
                 }
                 if b == b'\\' {
                     self.pos += 1;
@@ -453,7 +453,7 @@ impl<'a> TextCursor<'a> {
             self.skip_ws();
             if self.rest().starts_with(']') {
                 self.pos += 1;
-                return Ok(Value::Array(items));
+                return Ok(Value::array(items));
             }
             loop {
                 items.push(self.parse_value()?);
@@ -462,7 +462,7 @@ impl<'a> TextCursor<'a> {
                     self.pos += 1;
                 } else if self.rest().starts_with(']') {
                     self.pos += 1;
-                    return Ok(Value::Array(items));
+                    return Ok(Value::array(items));
                 } else {
                     return Err(format!("expected ',' or ']' in array near '{}'", self.rest()));
                 }

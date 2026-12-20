@@ -1,18 +1,37 @@
 use std::fmt;
+use std::sync::Arc;
 
+/// Runtime value.
+///
+/// Strings and arrays are held behind `Arc` and shared between copies
+/// (value-level copy-on-write, v0.2.3). Cloning a `Value` is O(1) for them.
+/// The only way to change shared contents is `Arc::make_mut`, which copies the
+/// contents first when anything else (another variable, a block snapshot, a
+/// `try` rollback snapshot, the history) still holds them. Value semantics
+/// (no reference aliasing) is therefore kept by construction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
     Float(f64),
-    String(String),
+    String(Arc<String>),
     Bool(bool),
-    Array(Vec<Value>),
+    Array(Arc<Vec<Value>>),
     /// Internal-only unit/void result for statements and functions with no return value.
     /// Not a user-visible core type or literal (ADR-011).
     Void,
 }
 
 impl Value {
+    /// Build a string value.
+    pub fn str(s: impl Into<String>) -> Value {
+        Value::String(Arc::new(s.into()))
+    }
+
+    /// Build an array value.
+    pub fn array(items: Vec<Value>) -> Value {
+        Value::Array(Arc::new(items))
+    }
+
     pub fn is_truthy(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
@@ -60,7 +79,7 @@ impl Value {
             },
             "string" => match self {
                 Value::Void => Err("cannot convert void to string".to_string()),
-                other => Ok(Value::String(other.to_string())),
+                other => Ok(Value::str(other.to_string())),
             },
             "bool" => match self {
                 Value::Bool(b) => Ok(Value::Bool(*b)),

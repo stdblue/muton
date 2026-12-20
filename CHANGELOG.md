@@ -5,6 +5,12 @@
 
 ## 未リリース
 
+### 性能（v0.2.3 予定）
+- **配列の添字読みと文字列の連結を、長さに比例しない時間にした**（うぇね決定 2026-12-20）。文字列と配列の中身を `Arc` で共有し、書き込むときだけ複製する（値レベルの書き込み時複製）。文字列の `+=` と、`e` が変数を書き換えない `x = x + e` はその場の追記として実行する。値渡し・ブロックのスナップショット・`try` のロールバックの意味は変えていない（[mutonse.md 2 章](docs/mutonse.md#2-オブジェクトグラフundoredocommit)）。
+  - 同じ機械での比較（変更前の develop `4ae58c0` → 変更後）: `array_index_20k` 2.97 秒 → 0.091 秒（対 Perl 297 倍 → 10.8 倍、目標内）、`string_concat_200k` 1.67 秒 → 0.37 秒（対 Perl 113 倍 → 21.8 倍）。`fib30`・`loop_9m` は変わらない。
+  - 試験: 保証テスト `tests/concept/cow_no_alias`・`cow_rollback_in_loop`・`cow_block_snapshot`、性能試験 `tests/performance/array_index_40k`・`string_append_400k` を追加。
+  - 埋め込み側への影響: `mutonse::Value::String` は `Arc<String>`、`Value::Array` は `Arc<Vec<Value>>` を持つ。値の作成には `Value::str(..)` / `Value::array(..)` を使う（同梱のプラグインは対応済み）。
+
 ### 試験
 - **Python・Perl との性能比較を追加**（`tests/compare/`、うぇね決定 2026-12-20）。同じ処理を 3 言語で書き、まとんの時間 ÷ 相手の時間が **20 倍以内**を目標にし、ロードマップに新設した `v0.9.0`（性能目標の達成）の完了条件とする。`tests/compare/run.sh` で実行し、CI の性能・負荷ジョブで参考実行する。develop `a24c404` では 4 処理すべて目標未達（`fib30` 対 Python 60 倍、`loop_9m` 対 Perl 58 倍、`array_index_20k` 対 Perl 369 倍など）。配列の添字読みは配列の長さに比例して遅くなる。
 

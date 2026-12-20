@@ -1,0 +1,18 @@
+// 目的: 配列・文字列を共有して持っても（v0.2.3 値レベル CoW）、片方への書き込みが他方に見えないこと
+// 状態: PASS (v0.2.3)
+func grow(xs, s) {
+    xs:push(99);
+    s += "!";
+    return xs:len;
+}
+var a = [1, 2, 3];
+var b = a;
+b:push(4);
+var s = "ab";
+var t = s;
+t += "c";
+var u = s;
+u = u + "d";
+var n = grow(a, s);
+stdout << a:len << " " << b:len << " " << n << endl;
+stdout << s << " " << t << " " << u << endl;

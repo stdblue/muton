@@ -66,7 +66,7 @@ fn handle_get(args: &[Value]) -> Result<Value, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("curl:Get failed: {}", stderr.trim()));
     }
-    Ok(Value::String(
+    Ok(Value::str(
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
 }
@@ -85,7 +85,7 @@ fn handle_post(args: &[Value]) -> Result<Value, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("curl:Post failed: {}", stderr.trim()));
     }
-    Ok(Value::String(
+    Ok(Value::str(
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
 }
