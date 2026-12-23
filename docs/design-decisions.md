@@ -1200,7 +1200,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 ## ADR-022: バウンダリー宣言の中の式と文を実行する
 
 - **状態**: 採用（2026-12-20、うぇね決定）
-- **対象バージョン**: `v0.2.4`（予定）
+- **対象バージョン**: `v0.2.4`
 - **関連**: ADR-011（非 `null` 保証と初期化必須）、ADR-014（ブロック IR）、ADR-015（ファイルバウンダリーと取り込み）、ADR-016（契約）、ADR-018（`strict var`）、[KNOWN_ISSUES #31](../tests/KNOWN_ISSUES.md)
 
 ### 1. 背景・課題（Context）
