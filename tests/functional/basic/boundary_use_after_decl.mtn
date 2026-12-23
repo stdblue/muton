@@ -1,0 +1,8 @@
+// 目的: 宣言より前に定義した func でも、呼ぶのが宣言の後なら使えること。開き直しの前後の参照も通ること（ADR-022 2.6）
+// 状態: PASS
+func read_x { return a.x; }
+stdout << "start" << endl;
+a { var x = 1; }
+stdout << read_x() << endl;
+a { x += 1; }
+stdout << read_x() << endl;

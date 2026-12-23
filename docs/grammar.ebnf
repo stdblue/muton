@@ -93,6 +93,8 @@ space_keyword := "warding" | "unwarded" ;
 contract_list := qualified_ident ( ',' qualified_ident )* ;
 
 (* オブジェクト（メモリバウンダリー）宣言: 構築完了時および実行中の契約検証に対応 *)
+(* ADR-022（2026-12-20）: module_decl の item* に書いた文と var / const の初期値の式は実行する。
+   中身は宣言を書いた位置の 1 セルとして、そのバウンダリーのメンバーを短い名前で解決して書いた順に実行する *)
 module_decl := visibility? "const"? space_keyword? qualified_ident ( ':' contract_list )? '{' item* '}' ;
 
 func_name       := identifier | type_keyword ;

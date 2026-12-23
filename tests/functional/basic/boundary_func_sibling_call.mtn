@@ -1,0 +1,9 @@
+// 目的: バウンダリーの中の func から、同じバウンダリーの別の func を短い名前で呼べること（muton-script.md 3 章の解決順）
+// 状態: FAIL（KNOWN_ISSUES #33。develop 5bd02b8 で undefined function 'inc'。c:inc なら通る）
+c {
+    var n = 0;
+    func inc { n += 1; }
+    func inc2 { inc(); inc(); }
+}
+c:inc2;
+stdout << c.n << endl;

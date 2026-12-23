@@ -1,0 +1,6 @@
+// 目的: 型を宣言したバウンダリーのメンバーへ、宣言の外から別の型を代入すると止まること（ADR-011・muton-script.md 4.1）
+// 状態: FAIL（KNOWN_ISSUES #35。develop 5bd02b8 では a.s = 1 が通り、a.s が 1 になる。宣言の中の初期化は ADR-022 で検査する）
+a { var s:string = ""; func set_num { s = 1; } }
+try { a.s = 1; } recover (e) { stdout << e.code << endl; }
+try { a:set_num; } recover (e) { stdout << e.code << endl; }
+stdout << a.s:len << endl;

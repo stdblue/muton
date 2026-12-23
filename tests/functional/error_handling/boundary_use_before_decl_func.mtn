@@ -1,0 +1,5 @@
+// 目的: 宣言より前に、そのバウンダリーへ書く func を呼んだり、メッセージを送ったりすると止まること（ADR-022 2.6）
+// 状態: PASS
+func bump { counter.n += 1; }
+bump();
+counter { var n = 0; func inc { n += 1; } }

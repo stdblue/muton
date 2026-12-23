@@ -65,6 +65,12 @@ pub struct FuncRegistry {
     /// Fields protected by contracts attached to object declarations (ADR-016):
     /// `full_field_path -> optional required type name` (cannot be `:delete`d; writes checked against type).
     pub contract_protected_fields: BTreeMap<String, Option<String>>,
+    /// ADR-022: `const` paths whose marking is deferred until the boundary's synthesized
+    /// initializer func (`__boundary_init_<n>`) returns: `(module_path, init_func) -> paths`.
+    pub boundary_init_consts: HashMap<(String, String), Vec<String>>,
+    /// ADR-022: declared types of boundary members (`var s:string = ...`), checked while the
+    /// boundary initializer runs: `(module_path, init_func) -> [(member_path, type)]`.
+    pub boundary_init_types: HashMap<(String, String), Vec<(String, String)>>,
 }
 
 impl FuncRegistry {
@@ -483,6 +489,8 @@ struct SavedCallState {
     prev_last_expr_value: Option<Value>,
     prev_eof_hit: bool,
     prev_span: Option<Span>,
+    /// ADR-022: const paths promoted when this boundary initializer call returns.
+    boundary_init_consts: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -2448,6 +2456,17 @@ impl<'f> ExecContext<'f> {
             None => (None, None),
         };
 
+        // ADR-022: a synthesized boundary initializer may write the boundary's deferred
+        // `const` members once, and must respect the members' declared types.
+        let mut boundary_init_consts = Vec::new();
+        if let Some(scope) = module_scope.as_ref() {
+            let fname = &spec.func.as_decl().name;
+            if fname.starts_with(muton_lang::boundary_init::BOUNDARY_INIT_PREFIX) {
+                boundary_init_consts =
+                    self.enter_boundary_init(scope, fname, &mut child_type_constraints);
+            }
+        }
+
         let saved = Box::new(SavedCallState {
             prev_args,
             shared_include_ns,
@@ -2484,6 +2503,7 @@ impl<'f> ExecContext<'f> {
             prev_last_expr_value: self.last_expr_value.take(),
             prev_eof_hit: self.eof_hit,
             prev_span: self.current_span,
+            boundary_init_consts,
         });
 
         self.in_func = true;
@@ -2610,6 +2630,40 @@ impl<'f> ExecContext<'f> {
         self.eof_hit = saved.prev_eof_hit;
         self.current_span = saved.prev_span;
         self.call_depth = self.call_depth.saturating_sub(1);
+        if !saved.boundary_init_consts.is_empty() {
+            self.leave_boundary_init(saved.boundary_init_consts);
+        }
+    }
+
+    /// ADR-022: deferred `const` paths and declared member types for a boundary initializer.
+    #[cold]
+    #[inline(never)]
+    fn enter_boundary_init(
+        &self,
+        scope: &str,
+        fname: &str,
+        child_type_constraints: &mut HashMap<String, String>,
+    ) -> Vec<String> {
+        let key = (scope.to_string(), fname.to_string());
+        if let Some(types) = self.funcs.boundary_init_types.get(&key) {
+            for (p, t) in types {
+                child_type_constraints.insert(p.clone(), t.clone());
+            }
+        }
+        self.funcs
+            .boundary_init_consts
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// ADR-022: promote the boundary's deferred `const` paths once its initializer returns.
+    #[cold]
+    #[inline(never)]
+    fn leave_boundary_init(&mut self, paths: Vec<String>) {
+        for p in paths {
+            self.const_paths.insert(p);
+        }
     }
 
     fn bind_recover_scope<'a>(
@@ -5991,6 +6045,29 @@ pub(crate) fn verify_contract_against(
     contract_path: &[String],
     allow_extensions: bool,
 ) -> Result<(), RuntimeError> {
+    verify_contract_against_deferred(
+        funcs,
+        memory,
+        const_paths,
+        &BTreeSet::new(),
+        target_path,
+        contract_path,
+        allow_extensions,
+    )
+}
+
+/// Same as [`verify_contract_against`], but fields in `deferred_init` (members whose
+/// initializer runs later in the boundary initializer, ADR-022) are not type-checked and are
+/// treated as `const` when listed in `const_paths` or deferred as const by the caller.
+pub(crate) fn verify_contract_against_deferred(
+    funcs: &FuncRegistry,
+    memory: &BTreeMap<String, Value>,
+    const_paths: &BTreeSet<String>,
+    deferred_init: &BTreeSet<String>,
+    target_path: &str,
+    contract_path: &[String],
+    allow_extensions: bool,
+) -> Result<(), RuntimeError> {
     let contract_name = contract_path.join(".");
     let contract = funcs.contracts.get(&contract_name).ok_or_else(|| {
         RuntimeError::with_code(
@@ -6037,7 +6114,7 @@ pub(crate) fn verify_contract_against(
                 }
                 if let Some(hint) = type_hint {
                     let expected = hint.join(".");
-                    if !value_matches_type(val, &expected) {
+                    if !deferred_init.contains(&full_field) && !value_matches_type(val, &expected) {
                         return Err(RuntimeError::with_code(
                             "contract.violation",
                             format!(
@@ -6123,6 +6200,11 @@ fn is_stream_chain(expr: &Expr, stream_name: &str) -> bool {
         } => is_stream_chain(left, stream_name),
         _ => false,
     }
+}
+
+/// Source span of a statement (for pre-execution diagnostics).
+pub(crate) fn stmt_span_of(stmt: &Stmt) -> Span {
+    stmt_span(stmt)
 }
 
 fn stmt_span(stmt: &Stmt) -> Span {
