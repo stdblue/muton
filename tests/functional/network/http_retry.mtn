@@ -1,0 +1,30 @@
+// 目的: retry(3) が通信の失敗では 3 回まで送り、bail と不正な応答では 1 回で止まること（ADR-023）
+// 状態: PASS (v0.3.1)
+import muton.http;
+import muton.str;
+
+var port = stdin:read_line >> muton.str:trim;
+var base = "http://127.0.0.1:" + port;
+
+func send(name) {
+    retry(3) {
+        var r = muton.http:post(base + "/" + name, "x", 5000);
+        stdout << name << ": " << r << "\n";
+    } recover (e) {
+        stdout << name << ": " << e.code << " attempts=" << e.attempts << "\n";
+    }
+    stdout << "  received=" << muton.http:get(base + "/hits/" + name, 5000) << "\n";
+}
+
+send("flaky");     // 3 回目で成功
+send("close");     // 結果不明でも再送する
+send("500");       // 相手が失敗を返しても再送する
+send("garbage");   // 不正な応答は 1 回
+
+retry(3) {
+    muton.http:post(base + "/ok", "x", 5000);
+    bail 7, "stop";
+} recover (e) {
+    stdout << "bail: " << e.user_code << " attempts=" << e.attempts << "\n";
+}
+stdout << "  received=" << muton.http:get(base + "/hits/ok", 5000) << "\n";

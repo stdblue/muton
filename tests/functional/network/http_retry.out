@@ -1,0 +1,10 @@
+flaky: ok
+  received=3
+close: net.response_lost attempts=3
+  received=3
+500: http.status attempts=3
+  received=3
+garbage: net.protocol_error attempts=1
+  received=1
+bail: 7 attempts=1
+  received=1

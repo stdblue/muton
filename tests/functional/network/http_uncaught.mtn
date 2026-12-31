@@ -1,0 +1,12 @@
+// 目的: 捕まえない通信の失敗が、その {} の変更だけを捨て、無関係な {} を止めないこと（ADR-023・ADR-025）
+// 状態: PASS (v0.3.1)
+import muton.http;
+import muton.str;
+
+var port = stdin:read_line >> muton.str:trim;
+a { var x = 0; }
+b { var x = 0; }
+
+{ a.x = 1; muton.http:post("http://127.0.0.1:" + port + "/close", "x", 5000); }
+{ b.x = 1; }
+{ stdout << "b=" << b.x << "\n"; }

@@ -1330,7 +1330,7 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 - `muton.http` は、呼び出しごとに指定する `timeout_ms` を合計時間のまま使う。少しずつ送り続ける相手にも必ず期限が効く。
 
 ### 3. スコープ外
-- 拡張トラックの CSV / TOML / YAML コーデックは別 PR（`v0.3.1` 以降）で実装する。
+- 拡張トラックの CSV / TOML / YAML コーデックは `v0.4.0` で実装する（2026-12-31 に `v0.3.0` から移した）。
 - 複数エンジンの起動・再起動を伴う要求 ID の耐久確定（二重確定防止）は `v0.7.0` で検証する。
 
 ## ADR-024: 通信の期限をスクリプトから指定する `muton.net:within`
