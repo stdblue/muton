@@ -118,7 +118,7 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 - **リクエスト**: `get(url, timeout_ms)`, `post(url, body, timeout_ms)`, `status(url, timeout_ms)`, `request(method, url, body, timeout_ms)`
 - **結果判定補助**: `is_unknown_outcome(err_code)`（`"net.timeout"`, `"net.response_lost"`, `"net.cancelled"` で `true`）
 - **期限**: `timeout_ms` は接続から本文の受信完了までの合計時間。`muton.net:within` の中では、残り時間と短いほうが使われる
-- **エラー分類**: 未到達 `net.unreachable`・接続タイムアウト `net.connect_timeout`（`retryable: true`）／ 送信後タイムアウト `net.timeout`・応答途絶 `net.response_lost`（`retryable: true`、結果不明）・キャンセル `net.cancelled`（`retryable: false`、結果不明）／ 非 `2xx` 応答 `http.status`・gRPC `ok: false` `remote.error`（`retryable: false`、確定失敗）
+- **エラー分類**: 未到達 `net.unreachable`・接続タイムアウト `net.connect_timeout`（`retryable: true`）／ 送信後タイムアウト `net.timeout`・応答途絶 `net.response_lost`（`retryable: true`、結果不明）・キャンセル `net.cancelled`（`retryable: false`、結果不明）／ 非 `2xx` 応答 `http.status`・gRPC `ok: false` `remote.error`（`retryable: true`、確定失敗）
 
 ### `muton.net`（通信の期限 — [ADR-024](design-decisions.md)、`v0.3.1`）
 - **`within(ms, f)`**: 引数のない関数 `f` を実行して、その戻り値を返す。`f` の実行中に行う通信（gRPC プラグイン・リモートの呼び出しと `muton.http`）は、合わせて `ms` ミリ秒以内に終わらなければ `net.timeout`（接続前なら `net.connect_timeout`）で止まる。

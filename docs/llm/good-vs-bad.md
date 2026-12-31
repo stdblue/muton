@@ -589,8 +589,9 @@ if (ok) {
 ### 6.5 複数の通信を 1 つの retry にまとめる
 
 ```muton
-// pay と notify は、それぞれ通信を 1 回行う func とする
 // ⚠️ AVOID: notify が失敗すると、成功済みの pay も再送される。recover も通信ごとに条件分けが要る
+func pay() { return "R-1"; }              // 実際には muton.http:post などの通信
+func notify(receipt) { return receipt; }  // 同上
 retry(3) {
     var receipt = pay();
     notify(receipt);
@@ -599,6 +600,8 @@ retry(3) {
 
 ```muton
 // ✅ GOOD: 通信ごとに retry を分け、recover はその通信の失敗だけを扱う
+func pay() { return "R-1"; }              // 実際には muton.http:post などの通信
+func notify(receipt) { return receipt; }  // 同上
 var receipt = "";
 retry(3) { receipt = pay(); } recover (err) { bail 1, "pay: " + err.code; }
 retry(3) { notify(receipt); } recover (err) { stdout << "notify: " << err.code << endl; }

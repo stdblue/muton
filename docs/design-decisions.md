@@ -1290,12 +1290,14 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 | `net.response_lost` | **`true`** | **結果不明** | リクエスト送信後の切断・リセット・本文途中終了（相手側実行済みの可能性あり） |
 | `net.cancelled` | **`false`** | **結果不明** | 開始後にキャンセル（送信後は相手側実行済みの可能性あり） |
 | `net.protocol_error` | `false` | 確定失敗（ローカル/規約） | 不正 URL・未対応スキーム（`https://` は `v0.8.0` 予定）・不正 HTTP 応答 |
-| `http.status` | `false` | 確定失敗（相手処理） | 完全な HTTP 応答を受信し、ステータスが非 `2xx`（`4xx` / `5xx`） |
-| `remote.error` | `false` | 確定失敗（相手処理） | gRPC ピア／プラグインが `ok: false` を返却 |
+| `http.status` | **`true`** | 確定失敗（相手処理） | 完全な HTTP 応答を受信し、ステータスが非 `2xx`（`4xx` / `5xx`） |
+| `remote.error` | **`true`** | 確定失敗（相手処理） | gRPC ピア／プラグインが `ok: false` を返却 |
 
 - **応答待ち中の `net.timeout` と `net.response_lost` も `retryable = true` とする（うぇね決定 2026-12-31、当初の `false` から変更）**: `retry(3)` は書いたとおり 3 回動く。相手側が処理を終えていても再送するので、**同じ処理が二重に実行されることがある**。二重に実行されて困る通信は、書き手が次のように防ぐ。
   - `retry` に入れず、`try` / `recover` で受けて `muton.http:is_unknown_outcome(e.code)` で結果不明かどうかを判定し、相手の状態を確かめてから再送を決める。
   - 要求 ID を送るなど、相手側で重複を判別できる通信にしたうえで `retry` を使う。
+- **相手が失敗を返した場合（`http.status`・`remote.error`）も `retryable = true` とする（うぇね決定 2026-12-31）**: `503` のような一時的な失敗から回復できる。`404` のように繰り返しても直らない失敗も、書いたとおり `N` 回送る。
+  - 相手側の `muton` で起きた `bail` や型エラーも、呼び出し元には `remote.error` として届くので、再試行の対象になる。`err.user_code` は `-1` で、相手側のコードや種類は `err.message` の文字列にしか残らない。手元で起きた `bail`・型・計算・契約のエラーは中断を命じるものなので、これまでどおり 1 回で止まる。
 - **`net.cancelled` は `retryable = false` のまま**: キャンセルは意図した中断なので、`retry(N)` で自動的にやり直さない。
 - **「結果不明」の `err.hint`**: `"outcome unknown: the server may have executed the request, so sending it again may repeat it"` を付与する。
 - `muton.http:is_unknown_outcome(code)` で `net.timeout` / `net.response_lost` / `net.cancelled` を判定できる。
@@ -1317,8 +1319,8 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   - RPC 送信後の通信路の障害（`Status` に `source()` がある）と、相手が返した `Unavailable` → `net.response_lost`（`retryable: true`）。呼び出し中に相手のプロセスが落ちると、tonic は `Unavailable` ではなく `Unknown`（`transport error`）などを返す。コードだけでは相手が返したエラーと区別できないので、tonic が通信エラーから作った `Status` にだけ付く `source()` で判定する
   - `DeadlineExceeded`、または任意の上限の超過 → `net.timeout`（`retryable: true`）
   - `Cancelled`（相手が返したもの）→ `net.cancelled`（`retryable: false`）
-  - その他 RPC ステータスエラー → `net.protocol_error` または `remote.error`（`retryable: false`）
-  - 応答 `ok: false` → `remote.error`（`retryable: false`）
+  - その他 RPC ステータスエラー → `remote.error`（`retryable: true`）
+  - 応答 `ok: false` → `remote.error`（`retryable: true`）
 - **待ち方（うぇね決定 2026-12-31）**: 相手が生きている間は待ち、合計時間の期限は既定で設けない。長い処理を途中で打ち切らずに、停止した相手を見つけるため。
   - **生存確認**: 応答を待つ間、10 秒ごとに同じ接続で標準のヘルスチェック（`grpc.health.v1.Health/Check`）を呼ぶ。20 秒以内に何らかの応答があれば生きていると見なす。未実装のプラグインが返す `UNIMPLEMENTED` も応答なので、プラグイン側の対応は要らない。応答がなければ `net.response_lost`（結果不明）。
   - **HTTP/2 の PING を使わない理由**: gRPC サーバーは、呼び出し中に 5 分より短い間隔で PING が続くと、既定では接続を切る。標準設定の Python（grpcio）サーバーに 10 秒間隔で送ると、40 秒で `Too many pings` として切断された。

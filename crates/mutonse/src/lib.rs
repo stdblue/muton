@@ -6446,7 +6446,7 @@ try {
             .unwrap();
         assert_eq!(out.stdout, "hello|hi!");
 
-        // 2. Definite remote failure: HTTP 404 / 500 -> http.status (non-retryable, NOT unknown outcome)
+        // 2. Definite remote failure: HTTP 404 / 500 -> http.status (retried as written, NOT unknown outcome)
         let url_404 = spawn_http(|s| {
             let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing");
         });
@@ -6467,7 +6467,7 @@ try {
                 "#
             ))
             .unwrap();
-        assert_eq!(out.stdout, "http.status|false|1|false;500");
+        assert_eq!(out.stdout, "http.status|true|3|false;500");
 
         // 3. Unknown outcome: timeout after request sent -> net.timeout, retry(3) sends 3 times
         let slow_url = spawn_http(|s| {
@@ -6614,7 +6614,7 @@ try {
         assert_eq!(call("ok").unwrap(), Value::Int(42));
         let e_app = call("fail_app").unwrap_err();
         assert_eq!(e_app.code, "remote.error");
-        assert!(!e_app.retryable);
+        assert!(e_app.retryable);
         let e_to = call("timeout").unwrap_err();
         assert_eq!(e_to.code, "net.timeout");
         assert!(e_to.retryable);

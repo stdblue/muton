@@ -3,7 +3,8 @@
 //! Distinguishes:
 //! - **Success**: complete HTTP response received (`2xx` for `get`/`post`/`request`, any status for `status`)
 //! - **Definite non-execution (retryable)**: `net.unreachable`, `net.connect_timeout`
-//! - **Definite remote failure (non-retryable)**: `http.status` (non-`2xx`), `net.protocol_error`
+//! - **Definite remote failure (retryable)**: `http.status` (non-`2xx`)
+//! - **Invalid URL or response (non-retryable)**: `net.protocol_error`
 //! - **Unknown outcome**: `net.timeout`, `net.response_lost` (retryable), `net.cancelled` (non-retryable)
 
 use std::io::{Read, Write};
@@ -527,7 +528,7 @@ pub fn ensure_success_body(resp: HttpResponse, url: &str) -> Result<String, Runt
         Ok(resp.body)
     } else {
         let snippet: String = resp.body.chars().take(200).collect();
-        Err(RuntimeError::with_code(
+        Err(RuntimeError::retryable(
             "http.status",
             format!("HTTP {} from '{url}': {}", resp.status, snippet.trim()),
         ))

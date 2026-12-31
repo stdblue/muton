@@ -1194,7 +1194,7 @@ fn classify_grpc_status(status: &tonic::Status, endpoint: &str) -> crate::execut
                 ),
             )
         }
-        _ => crate::executor::RuntimeError::with_code(
+        _ => crate::executor::RuntimeError::retryable(
             "remote.error",
             format!("gRPC call to '{endpoint}' failed ({:?}): {}", status.code(), status.message()),
         ),
@@ -1312,7 +1312,7 @@ async fn call_with_limits(
             .map(proto_to_value)
             .unwrap_or(Value::Void))
     } else {
-        Err(crate::executor::RuntimeError::with_code(
+        Err(crate::executor::RuntimeError::retryable(
             "remote.error",
             resp.error,
         ))
