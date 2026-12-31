@@ -6809,4 +6809,94 @@ try {
         assert_eq!(lines["missing_code"], "io.not_found");
         assert_eq!(lines["arity_code"], "call.arity_mismatch");
     }
+
+    #[test]
+    fn json_array_of_objects_and_empty_objects() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        let out = engine
+            .run_interactive(
+                r#"
+                import muton.json;
+
+                // 1. Array of objects round-trip + element load_json (KNOWN_ISSUES #29)
+                o { }
+                "{\"meta\":{\"n\":2},\"rows\":[{\"age\":30,\"name\":\"a\"},{\"age\":17,\"name\":\"b\"}]}" >> o:load_json;
+                stdout << "rows=" << o:to_json << endl;
+                r { }
+                o.rows[0] >> r:load_json;
+                stdout << "r0=" << r.name << " " << r.age << endl;
+
+                // 2. Top-level array of objects (including empty object)
+                top { }
+                "[{\"k\":\"v\"},{}]" >> top:load_json;
+                stdout << "top=" << top:to_json << endl;
+                top0 { }
+                top[0] >> top0:load_json;
+                stdout << "top0=" << top0.k << endl;
+
+                // 3. Nested arrays of objects
+                mat { }
+                "{\"m\":[[{\"x\":1}],[]]}" >> mat:load_json;
+                stdout << "mat=" << mat:to_json << endl;
+
+                // 4. Empty objects: top-level, member, and later field assignment
+                empty_root { }
+                "{}" >> empty_root:load_json;
+                stdout << "empty_root=" << empty_root:to_json << endl;
+                empty_root.a = 7;
+                stdout << "empty_root_after=" << empty_root:to_json << endl;
+
+                empty_member { }
+                "{\"empty\":{},\"n\":1}" >> empty_member:load_json;
+                stdout << "empty_member=" << empty_member:to_json << endl;
+                empty_member.empty.k = 2;
+                stdout << "empty_member_after=" << empty_member:to_json << endl;
+
+                // 5. Array-element object with null, nested object, and escaped chars
+                rich { }
+                "{\"rows\":[{\"meta\":{\"ok\":true},\"note\":\"a\\\"b\\nc\",\"z\":null}]}" >> rich:load_json;
+                stdout << "rich=" << rich:to_json << endl;
+                rich0 { }
+                rich.rows[0] >> rich0:load_json;
+                stdout << "rich0_null=" << muton.json:is_null(rich0.z) << endl;
+
+                // 6. Plain JSON-looking string inside an array stays a JSON string
+                strs { }
+                "{\"items\":[\"hello\",\"{\\\"not\\\":\\\"obj\\\"}\"]}" >> strs:load_json;
+                stdout << "strs=" << strs:to_json << endl;
+                "#,
+            )
+            .unwrap();
+
+        let lines: std::collections::HashMap<&str, &str> = out
+            .stdout
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .collect();
+
+        assert_eq!(
+            lines["rows"],
+            r#"{"meta":{"n":2},"rows":[{"age":30,"name":"a"},{"age":17,"name":"b"}]}"#
+        );
+        assert_eq!(lines["r0"], "a 30");
+        assert_eq!(lines["top"], r#"[{"k":"v"},{}]"#);
+        assert_eq!(lines["top0"], "v");
+        assert_eq!(lines["mat"], r#"{"m":[[{"x":1}],[]]}"#);
+        assert_eq!(lines["empty_root"], "{}");
+        assert_eq!(lines["empty_root_after"], r#"{"a":7}"#);
+        assert_eq!(lines["empty_member"], r#"{"empty":{},"n":1}"#);
+        assert_eq!(lines["empty_member_after"], r#"{"empty":{"k":2},"n":1}"#);
+        assert_eq!(
+            lines["rich"],
+            r#"{"rows":[{"meta":{"ok":true},"note":"a\"b\nc","z":null}]}"#
+        );
+        assert_eq!(lines["rich0_null"], "true");
+        assert_eq!(
+            lines["strs"],
+            r#"{"items":["hello","{\"not\":\"obj\"}"]}"#
+        );
+    }
 }

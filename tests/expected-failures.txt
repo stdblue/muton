@@ -11,6 +11,3 @@
 
 # 性能（将来版）
 tests/load/many_blocks_2000.mtn                                 # 20 v0.4.0 CoW + v0.6.0 プール
-
-# 仕様の拡充待ち（v0.2.2 確認、2026-12-20）
-tests/functional/io_stdlib/json_array_of_objects.mtn            # 29 JSON 対応の拡充時にライブラリで対応

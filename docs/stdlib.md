@@ -47,7 +47,7 @@
   - `to_json`: ネストしたオブジェクト空間を JSON 文字列へ変換
   - `load_json(json_str)`: 外部 JSON 文字列をオブジェクト空間へ展開（`>>` パイプライン対応）
   - `muton.json:or_else(val, fallback)` / `muton.json:is_null(val)`: JSON `null` を非 NULL のプリミティブ値へ明示変換・判定
-- **既知の制約（ADR-021 2.7、KNOWN_ISSUES #29）**: 配列の要素になっているオブジェクトは、JSON 文字列のまま配列に入ります（`o.rows[0].age` は読めず、`to_json` で書き戻すと文字列になります）。要素ごとに `o.rows[0] >> r:load_json;` と読み直してください。JSON 対応の拡充時にライブラリで対応する予定です。
+- **配列内オブジェクトと空オブジェクト `{}`（`KNOWN_ISSUES #29` 解消）**: コア `Value` / ABI を変更せず、`muton.json.NULL` と同様の隔離センチネル（`\u{0000}muton.json.OBJ:...`）で保持します。`load_json` → `to_json` の往復で配列内オブジェクト（トップレベル配列・入れ子配列含む）および空オブジェクト `{}` の JSON 構造がそのまま保たれます（通常の文字列要素 `"{\"a\":1}"` は文字列のまま保持）。要素の中身は `o.rows[0] >> r:load_json;` でオブジェクト空間へ展開して読み取ります（`o.rows[0].age` のようなドットアクセスは対象外）。
 
 ### `muton.streamable`（[streamable.mtn](../std/muton/streamable.mtn)）
 任意のオブジェクト空間をストリーム演算子（`<<` / `>>`）の受け手として扱うための標準契約を提供します。

@@ -357,6 +357,11 @@ fn expect_str_arg<'a>(
 /// Isolated sentinel representing JSON `null` within `muton.json` (ADR-011).
 pub const JSON_NULL_SENTINEL: &str = "\u{0000}muton.json.NULL";
 
+/// Isolated sentinel prefix representing nested JSON objects stored inside arrays
+/// (and empty JSON objects `{}`) within `muton.json` without changing core `Value` / ABI
+/// (ADR-011 / ADR-021 / KNOWN_ISSUES #29).
+pub const JSON_OBJ_SENTINEL_PREFIX: &str = "\u{0000}muton.json.OBJ:";
+
 fn register_json_builtins(reg: &mut NativeRegistry) {
     // muton.json:NULL -> isolated JSON null sentinel
     reg.register("muton.json", "NULL", |_args| {
@@ -402,7 +407,8 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
 
     // muton.json:to_text(json_string) -> serialized_text (`MUTON_TEXT_V1`)
     reg.register("muton.json", "to_text", |args| {
-        let json_str = expect_str_arg("muton.json:to_text", args, 0)?;
+        let raw = expect_str_arg("muton.json:to_text", args, 0)?;
+        let json_str = raw.strip_prefix(JSON_OBJ_SENTINEL_PREFIX).unwrap_or(raw);
         let node = parse_json_node(json_str).map_err(RuntimeError::new)?;
         let mut entries = Vec::new();
         flatten_json_node("", &node, &mut entries);
@@ -421,6 +427,14 @@ impl JsonNode {
         match v {
             Value::Array(items) => {
                 JsonNode::Array(items.iter().map(JsonNode::from_value).collect())
+            }
+            Value::String(s) => {
+                if let Some(raw_json) = s.strip_prefix(JSON_OBJ_SENTINEL_PREFIX) {
+                    if let Ok(node @ JsonNode::Object(_)) = parse_json_node(raw_json) {
+                        return node;
+                    }
+                }
+                JsonNode::Scalar(v.clone())
             }
             other => JsonNode::Scalar(other.clone()),
         }
@@ -498,6 +512,9 @@ fn entries_to_json_node(entries: &[(String, Value)]) -> JsonNode {
     }
     let mut root = BTreeMap::new();
     for (rel, val) in entries {
+        if rel == "." {
+            continue;
+        }
         let segments: Vec<&str> = rel.split('.').collect();
         insert_nested(&mut root, &segments, JsonNode::from_value(val));
     }
@@ -526,13 +543,21 @@ fn insert_nested(map: &mut BTreeMap<String, JsonNode>, segments: &[&str], val: J
 fn flatten_json_node(prefix: &str, node: &JsonNode, out: &mut Vec<(String, Value)>) {
     match node {
         JsonNode::Object(map) => {
-            for (k, v) in map {
-                let next = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                flatten_json_node(&next, v, out);
+            if map.is_empty() {
+                let key = if prefix.is_empty() { "." } else { prefix };
+                out.push((
+                    key.to_string(),
+                    Value::str(format!("{JSON_OBJ_SENTINEL_PREFIX}{{}}")),
+                ));
+            } else {
+                for (k, v) in map {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    flatten_json_node(&next, v, out);
+                }
             }
         }
         JsonNode::Array(items) => {
@@ -552,7 +577,7 @@ fn json_node_to_value(node: &JsonNode) -> Value {
         JsonNode::Scalar(v) => v.clone(),
         JsonNode::Array(items) => Value::array(items.iter().map(json_node_to_value).collect()),
         JsonNode::Object(_) => {
-            let mut s = String::new();
+            let mut s = String::from(JSON_OBJ_SENTINEL_PREFIX);
             node.write_to(&mut s);
             Value::str(s)
         }
