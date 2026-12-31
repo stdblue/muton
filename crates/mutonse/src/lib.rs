@@ -6337,4 +6337,69 @@ try {
             assert_eq!(out.stdout, "type.mismatch", "src={src}");
         }
     }
+
+    #[test]
+    fn v025_stabilization_issues_30_32_33_35() {
+        let engine = Engine::new("local");
+        let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        engine.add_search_path(&std_dir);
+
+        // #30: empty boundary index write and write inside func
+        let out = engine
+            .run_source(
+                r#"
+                o { }
+                p { }
+                func set_p() { p.b = 5; }
+                o["b"] = 3;
+                set_p();
+                stdout << o.b << " " << p.b;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "3 5");
+
+        // #32: array :count and muton.collection:size return element count (and literal array)
+        let out = engine
+            .run_source(
+                r#"
+                import muton.collection;
+                var xs = [1, 2, 3];
+                stdout << xs:count << " " << xs:len << " " << xs:size << " " << [10, 20]:count;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "3 3 3 2");
+
+        // #33: boundary func calls sibling func by short name (0-arg & with args)
+        let out = engine
+            .run_source(
+                r#"
+                c {
+                    var n = 0;
+                    func inc { n += 1; }
+                    func add(k) { n += k; }
+                    func inc_all { inc(); inc(); add(10); }
+                }
+                c:inc_all;
+                stdout << c.n;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "12");
+
+        // #35: typed boundary member rejects wrong-type write from outside and inside func
+        let out = engine
+            .run_source(
+                r#"
+                a { var s:string = ""; func set_num { s = 1; } }
+                try { a.s = 1; } recover (e) { stdout << e.code << "|"; }
+                try { a:set_num; } recover (e) { stdout << e.code << "|"; }
+                a.s = "ok";
+                stdout << a.s:len;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "type.mismatch|type.mismatch|2");
+    }
 }

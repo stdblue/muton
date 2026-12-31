@@ -3,6 +3,21 @@
 > [!WARNING]
 > **ver. 0.x 系は破壊的な変更を含みます。** 安定版（v1.0.0）到達までは仕様・API が変更される可能性があるため、常に最新バージョンをご利用ください。
 
+## v0.2.5 — 安定化パッチ（`KNOWN_ISSUES #30`, `#32`〜`#35` 解消）
+
+v0.2.4 の上に、言語機能の棚卸しで見つかっていた小規模な既知障害 5 件（PR #51）を解消する安定化パッチです。
+
+### 不具合修正・改善
+- **空バウンダリーへの添字代入・`func` 内代入を修正**（`KNOWN_ISSUES #30`）: `o { }` の後の `o["b"] = 3;` および `func` 内の `o.b = 5;` が `declared_boundaries` を認識できずに失敗していた問題を修正しました。
+- **配列への `:count` / `muton.collection:size` を修正**（`KNOWN_ISSUES #32`）: `1` ではなく要素数を返すようにしました（リテラル配列 `[...]:count` も対応）。
+- **バウンダリー内 `func` からの兄弟 `func` 短縮呼び出しに対応**（`KNOWN_ISSUES #33`、案 A）: 変数と同じ解決順で同じバウンダリーのメンバー `func` を優先解決し、Block IR でも副作用を追跡します（`docs/muton-script.md` 5.4 節に明記）。
+- **入れ子の名前付き `func` 宣言のエラー文を修正**（`KNOWN_ISSUES #34`）: ラムダの配置制限エラーと取り違えず、`nested named 'func' declarations are not allowed inside a block or function` を返すようにしました。
+- **型を宣言したバウンダリーメンバーへの宣言外からの別型代入を禁止**（`KNOWN_ISSUES #35`）: `a { var s:string = ""; }` に対し、`a.s = 1;` やバウンダリー内 `func` からの `s = 1;` も `type.mismatch` で止めるようにしました（`FuncRegistry.member_type_constraints`、`:delete` 規則は維持）。
+
+### 試験
+- ゴールデンテストの既知 FAIL は 7 件 → **2 件**（将来版 `#20`、JSON 拡充待ち `#29`）に減少（171 件中 169 PASS）。
+- Rust 単体テスト `v025_nested_func_message_and_sibling_ir`（`muton-lang`）・`v025_stabilization_issues_30_32_33_35`（`mutonse`）を追加（全ワークスペース 142/142 PASS）。
+
 ## v0.2.4 — バウンダリー宣言の中の式と文の実行（ADR-022）
 
 v0.2.3 の上に、バウンダリー宣言 `name { ... }` の中に書いた初期値の式と文を実行できるようにし（[ADR-022](docs/design-decisions.md)、PR #49）、同じファイル内での宣言前参照をエラーにするリリースです。

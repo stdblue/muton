@@ -1,5 +1,5 @@
 // 目的: 配列への :count が要素数を返すこと（:len と同じ）
-// 状態: FAIL（KNOWN_ISSUES #32。develop 5bd02b8 で 1 を返す）
+// 状態: PASS (fix/v0.2.5) — KNOWN_ISSUES #32 解消
 import muton.collection;
 var xs = [1, 2, 3];
 stdout << xs:count << " " << xs:len << " " << xs:size << endl;

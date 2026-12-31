@@ -62,6 +62,9 @@ pub struct FuncRegistry {
     /// Full paths of boundaries declared with `name { ... }` (including empty ones), registered
     /// before execution so `o.b = v` can add a member to an empty boundary (ADR-020 4-3).
     pub declared_boundaries: BTreeSet<String>,
+    /// Declared types of boundary members (`var s:string = ...`), checked on every write
+    /// including from outside the boundary declaration (KNOWN_ISSUES #35).
+    pub member_type_constraints: BTreeMap<String, String>,
     /// Fields protected by contracts attached to object declarations (ADR-016):
     /// `full_field_path -> optional required type name` (cannot be `:delete`d; writes checked against type).
     pub contract_protected_fields: BTreeMap<String, Option<String>>,
@@ -332,6 +335,7 @@ fn build_static_name_map(
     engine_id: &str,
     origin_ns: &str,
     engine_roots: &BTreeSet<String>,
+    declared_boundaries: &BTreeSet<String>,
 ) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let engine_prefix = format!("mutonse.{engine_id}.");
@@ -344,8 +348,8 @@ fn build_static_name_map(
             .or_insert_with(|| format!("{engine_prefix}{root}"));
     }
 
-    // Step 3: REPL variables (`mutonse.<engine_id>.repl.<var>`)
-    for path in memory.keys() {
+    // Step 3: REPL variables & declared boundaries (`mutonse.<engine_id>.repl.<var>`)
+    for path in memory.keys().chain(declared_boundaries.iter()) {
         if let Some(rest) = path.strip_prefix(&repl_prefix) {
             if let Some((first, _)) = rest.split_once('.') {
                 map.entry(first.to_string())
@@ -358,7 +362,7 @@ fn build_static_name_map(
     }
 
     // Step 2 (higher priority): direct children of the defining file boundary
-    for path in memory.keys() {
+    for path in memory.keys().chain(declared_boundaries.iter()) {
         if let Some(rest) = path.strip_prefix(&origin_dot) {
             if let Some((first, _)) = rest.split_once('.') {
                 map.insert(first.to_string(), format!("{origin_dot}{first}"));
@@ -686,8 +690,13 @@ pub fn execute_direct_message(
         .get(&(target_path.to_string(), selector.to_string()))
         .cloned()
         .unwrap_or_else(|| format!("mutonse.{engine_id}.repl"));
-    let external_name_map =
-        build_static_name_map(&working_copy, engine_id, &origin_ns, &funcs.engine_roots);
+    let external_name_map = build_static_name_map(
+        &working_copy,
+        engine_id,
+        &origin_ns,
+        &funcs.engine_roots,
+        &funcs.declared_boundaries,
+    );
     let mut ctx = ExecContext {
         memory: working_copy,
         name_map: HashMap::new(),
@@ -773,7 +782,7 @@ pub fn execute_block(
         name_map.entry(root.clone()).or_insert_with(|| full.clone());
         external_name_map.entry(root.clone()).or_insert(full);
     }
-    for path in working_copy.keys() {
+    for path in working_copy.keys().chain(funcs.declared_boundaries.iter()) {
         if let Some(rest) = path.strip_prefix(&repl_prefix) {
             if let Some((first, _)) = rest.split_once('.') {
                 let full = format!("{repl_prefix}{first}");
@@ -807,9 +816,10 @@ pub fn execute_block(
                     continue;
                 };
                 let full_dot = format!("{full}.");
-                let exists_in_mem = working_copy
-                    .keys()
-                    .any(|k| k == &full || k.starts_with(&full_dot));
+                let exists_in_mem = funcs.declared_boundaries.contains(&full)
+                    || working_copy
+                        .keys()
+                        .any(|k| k == &full || k.starts_with(&full_dot));
                 if exists_in_mem || !name_map.contains_key(&short) {
                     name_map.insert(short.clone(), full.clone());
                     external_name_map.insert(short, full);
@@ -1166,6 +1176,7 @@ enum Frame<'a, 'f> {
     },
     CallArgs {
         func: FuncRef<'f>,
+        target_binding: Option<(Option<String>, String)>,
         origin: Option<String>,
         captures: Vec<(String, CapturedItem)>,
         is_lambda: bool,
@@ -1615,6 +1626,7 @@ impl<'f> ExecContext<'f> {
             &self.engine_id,
             &target_full_ns,
             &self.funcs.engine_roots,
+            &self.funcs.declared_boundaries,
         );
         for (k, v) in &child_name_map {
             child_ext_map.insert(k.clone(), v.clone());
@@ -2314,6 +2326,7 @@ impl<'f> ExecContext<'f> {
                     &self.engine_id,
                     orig,
                     &self.funcs.engine_roots,
+                    &self.funcs.declared_boundaries,
                 );
                 let child_nm = new_ext.clone();
                 let prev_ext = std::mem::replace(&mut self.external_name_map, new_ext);
@@ -3351,6 +3364,7 @@ impl<'f> ExecContext<'f> {
                         ExprKind::Call { callee, args } => {
                             let mut matched: Option<(
                                 FuncRef<'f>,
+                                Option<(Option<String>, String)>,
                                 Option<String>,
                                 Vec<(String, CapturedItem)>,
                                 bool,
@@ -3360,35 +3374,75 @@ impl<'f> ExecContext<'f> {
                                 {
                                     matched = Some((
                                         FuncRef::Owned(callable.func),
+                                        None,
                                         callable.origin_boundary,
                                         callable.captures,
                                         callable.is_lambda,
                                     ));
-                                } else if let Some(func) = self
-                                    .funcs
-                                    .resolve_global_ref(func_name, "_")
-                                    .map_err(|e| RuntimeError::with_code("message.ambiguous", e))?
-                                {
-                                    let origin = self
+                                } else if let Some(mod_ns) = self.module_scope.clone() {
+                                    let l1_key = (mod_ns.clone(), func_name.clone());
+                                    if let Some(func) = self.local_module_funcs.get(&l1_key).cloned()
+                                    {
+                                        let origin = self
+                                            .local_module_func_origins
+                                            .get(&l1_key)
+                                            .or_else(|| self.funcs.module_func_origins.get(&l1_key))
+                                            .cloned();
+                                        matched = Some((
+                                            FuncRef::Owned(std::rc::Rc::new(func)),
+                                            Some((None, mod_ns)),
+                                            origin,
+                                            Vec::new(),
+                                            false,
+                                        ));
+                                    } else if let Some(func) = self.funcs.module_funcs.get(&l1_key)
+                                    {
+                                        let origin = self
+                                            .local_module_func_origins
+                                            .get(&l1_key)
+                                            .or_else(|| self.funcs.module_func_origins.get(&l1_key))
+                                            .cloned();
+                                        matched = Some((
+                                            FuncRef::Borrowed(func),
+                                            Some((None, mod_ns)),
+                                            origin,
+                                            Vec::new(),
+                                            false,
+                                        ));
+                                    }
+                                }
+                                if matched.is_none() {
+                                    if let Some(func) = self
                                         .funcs
-                                        .script_func_origins
-                                        .get(&func.name)
-                                        .cloned();
-                                    matched = Some((
-                                        FuncRef::Borrowed(func),
-                                        origin,
-                                        Vec::new(),
-                                        false,
-                                    ));
+                                        .resolve_global_ref(func_name, "_")
+                                        .map_err(|e| {
+                                            RuntimeError::with_code("message.ambiguous", e)
+                                        })?
+                                    {
+                                        let origin = self
+                                            .funcs
+                                            .script_func_origins
+                                            .get(&func.name)
+                                            .cloned();
+                                        matched = Some((
+                                            FuncRef::Borrowed(func),
+                                            None,
+                                            origin,
+                                            Vec::new(),
+                                            false,
+                                        ));
+                                    }
                                 }
                             }
-                            if let Some((func, origin, captures, is_lambda)) = matched {
+                            if let Some((func, target_binding, origin, captures, is_lambda)) =
+                                matched
+                            {
                                 if args.is_empty() {
                                     self.push_call_frame(
                                         frames,
                                         CallSpec {
                                             func,
-                                            target_binding: None,
+                                            target_binding,
                                             origin_boundary: origin,
                                             captures,
                                             is_lambda,
@@ -3401,6 +3455,7 @@ impl<'f> ExecContext<'f> {
                                     let first = mk_expr(&args[0]);
                                     frames.push(Frame::CallArgs {
                                         func,
+                                        target_binding,
                                         origin,
                                         captures,
                                         is_lambda,
@@ -4492,6 +4547,17 @@ impl<'f> ExecContext<'f> {
                             ));
                         }
                     }
+                    if let Some(expected) = self.funcs.member_type_constraints.get(&path) {
+                        if !value_matches_type(&new_val, expected) {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!(
+                                    "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
+                                    path, expected, new_val, expected
+                                ),
+                            ));
+                        }
+                    }
                     if let Some(Some(expected)) = self.funcs.contract_protected_fields.get(&path) {
                         if !value_matches_type(&new_val, expected) {
                             return Err(RuntimeError::with_code(
@@ -4665,6 +4731,7 @@ impl<'f> ExecContext<'f> {
                         if let Some(first) = args.get(0) {
                             frames.push(Frame::CallArgs {
                                 func: FuncRef::Borrowed(func),
+                                target_binding: None,
                                 origin,
                                 captures: Vec::new(),
                                 is_lambda: false,
@@ -4858,6 +4925,7 @@ impl<'f> ExecContext<'f> {
                 }
                 Frame::CallArgs {
                     func,
+                    target_binding,
                     origin,
                     captures,
                     is_lambda,
@@ -4875,6 +4943,7 @@ impl<'f> ExecContext<'f> {
                             val_stack.push(Value::Void);
                             frames.push(Frame::CallArgs {
                                 func,
+                                target_binding,
                                 origin,
                                 captures,
                                 is_lambda,
@@ -4892,6 +4961,7 @@ impl<'f> ExecContext<'f> {
                             val_stack.push(Value::Void);
                             frames.push(Frame::CallArgs {
                                 func,
+                                target_binding,
                                 origin,
                                 captures,
                                 is_lambda,
@@ -4906,6 +4976,7 @@ impl<'f> ExecContext<'f> {
                             callables.push(None);
                             frames.push(Frame::CallArgs {
                                 func,
+                                target_binding,
                                 origin,
                                 captures,
                                 is_lambda,
@@ -4922,7 +4993,7 @@ impl<'f> ExecContext<'f> {
                             frames,
                             CallSpec {
                                 func,
-                                target_binding: None,
+                                target_binding,
                                 origin_boundary: origin,
                                 captures,
                                 is_lambda,
@@ -5038,13 +5109,13 @@ impl<'f> ExecContext<'f> {
                             val_stack.push(cast);
                             return Ok(());
                         }
-                        if selector == "len" {
+                        if selector == "len" || selector == "count" {
                             match val {
                                 Value::Array(items) => {
                                     val_stack.push(Value::Int(items.len() as i64));
                                     return Ok(());
                                 }
-                                Value::String(s) => {
+                                Value::String(s) if selector == "len" => {
                                     val_stack.push(Value::Int(s.chars().count() as i64));
                                     return Ok(());
                                 }
@@ -5122,20 +5193,22 @@ impl<'f> ExecContext<'f> {
                 return Ok(raw);
             }
             let raw_dot = format!("{raw}.");
-            if self
-                .memory
-                .keys()
-                .any(|k| k == &raw || k.starts_with(&raw_dot))
+            if self.funcs.declared_boundaries.contains(&raw)
+                || self
+                    .memory
+                    .keys()
+                    .any(|k| k == &raw || k.starts_with(&raw_dot))
             {
                 return Ok(raw);
             }
             // If not a local variable in memory, treat raw namespace as the object base
             let resolved = self.resolve_path(target)?;
             let resolved_dot = format!("{resolved}.");
-            if !self
-                .memory
-                .keys()
-                .any(|k| k == &resolved || k.starts_with(&resolved_dot))
+            if !self.funcs.declared_boundaries.contains(&resolved)
+                && !self
+                    .memory
+                    .keys()
+                    .any(|k| k == &resolved || k.starts_with(&resolved_dot))
             {
                 return Ok(raw);
             }
@@ -5406,14 +5479,17 @@ impl<'f> ExecContext<'f> {
                     .collect();
                 Value::array(keys)
             }
-            "count" => {
-                let count = self
-                    .memory
-                    .keys()
-                    .filter(|k| *k == &prefix || k.starts_with(&prefix_dot))
-                    .count() as i64;
-                Value::Int(count)
-            }
+            "count" => match self.memory.get(&prefix) {
+                Some(Value::Array(items)) => Value::Int(items.len() as i64),
+                _ => {
+                    let count = self
+                        .memory
+                        .keys()
+                        .filter(|k| *k == &prefix || k.starts_with(&prefix_dot))
+                        .count() as i64;
+                    Value::Int(count)
+                }
+            },
             "keys" => {
                 let keys: Vec<Value> = self
                     .memory
