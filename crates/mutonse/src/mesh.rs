@@ -1107,13 +1107,37 @@ pub async fn push_remote_put(
 
 /// Invoke `CallMessage` RPC via the minimal `MutonPlugin` interface
 /// (with automatic fallback to `MutonseMesh` for legacy endpoints).
+fn classify_grpc_status(status: &tonic::Status, endpoint: &str) -> crate::executor::RuntimeError {
+    match status.code() {
+        tonic::Code::DeadlineExceeded => crate::http_client::unknown_outcome_error(
+            "net.timeout",
+            format!("gRPC call to '{endpoint}' timed out: {}", status.message()),
+        ),
+        tonic::Code::Cancelled => crate::http_client::unknown_outcome_error(
+            "net.cancelled",
+            format!("gRPC call to '{endpoint}' was cancelled: {}", status.message()),
+        ),
+        tonic::Code::Unavailable => crate::http_client::unknown_outcome_error(
+            "net.response_lost",
+            format!(
+                "gRPC connection lost during call to '{endpoint}': {}",
+                status.message()
+            ),
+        ),
+        _ => crate::executor::RuntimeError::with_code(
+            "remote.error",
+            format!("gRPC call to '{endpoint}' failed ({:?}): {}", status.code(), status.message()),
+        ),
+    }
+}
+
 pub async fn call_remote_message(
     endpoint: String,
     sender_engine_id: String,
     target_path: String,
     selector: String,
     args: Vec<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, crate::executor::RuntimeError> {
     let req = pb::CallMessageRequest {
         sender_engine_id,
         target_path,
@@ -1121,9 +1145,12 @@ pub async fn call_remote_message(
         args: args.iter().map(value_to_proto).collect(),
     };
 
-    let channel = connect_channel(&endpoint)
-        .await
-        .map_err(|e| format!("failed to connect to gRPC plugin/peer '{endpoint}': {e}"))?;
+    let channel = connect_channel(&endpoint).await.map_err(|e| {
+        crate::executor::RuntimeError::retryable(
+            "net.unreachable",
+            format!("failed to connect to gRPC plugin/peer '{endpoint}': {e}"),
+        )
+    })?;
     let mut plugin_client = MutonPluginClient::new(channel.clone());
 
     let resp = match plugin_client.call_message(req.clone()).await {
@@ -1133,10 +1160,10 @@ pub async fn call_remote_message(
             mesh_client
                 .call_message(req)
                 .await
-                .map_err(|e| format!("call_message RPC failed: {e}"))?
+                .map_err(|e| classify_grpc_status(&e, &endpoint))?
                 .into_inner()
         }
-        Err(e) => return Err(format!("call_message RPC failed: {e}")),
+        Err(e) => return Err(classify_grpc_status(&e, &endpoint)),
     };
 
     if resp.ok {
@@ -1146,7 +1173,10 @@ pub async fn call_remote_message(
             .map(proto_to_value)
             .unwrap_or(Value::Void))
     } else {
-        Err(resp.error)
+        Err(crate::executor::RuntimeError::with_code(
+            "remote.error",
+            resp.error,
+        ))
     }
 }
 
@@ -1157,11 +1187,16 @@ pub fn call_remote_message_blocking(
     target_path: String,
     selector: String,
     args: Vec<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, crate::executor::RuntimeError> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("failed to create gRPC client runtime: {e}"))?;
+        .map_err(|e| {
+            crate::executor::RuntimeError::with_code(
+                "runtime.error",
+                format!("failed to create gRPC client runtime: {e}"),
+            )
+        })?;
     rt.block_on(call_remote_message(
         endpoint,
         sender_engine_id,

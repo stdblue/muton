@@ -111,3 +111,10 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 
 - **環境変数**: `get(key)`, `get_or(key, fallback)`, `has(key)`, `keys`
 - **プロセス／OS**: `cwd`, `os`, `arch`, `args`, `pid`
+
+### `muton.http`（最小 HTTP/1.1 クライアント・結果分類 — [ADR-023](design-decisions.md)）
+外部通信の「成功」「確定失敗」「結果不明」を `err.code` / `err.retryable` で区別する第 3 層ネイティブライブラリです（固定長引数・`http://` 対応、TLS/`https://` は `v0.8.0` 予定）。
+
+- **リクエスト**: `get(url, timeout_ms)`, `post(url, body, timeout_ms)`, `status(url, timeout_ms)`, `request(method, url, body, timeout_ms)`
+- **結果判定補助**: `is_unknown_outcome(err_code)`（`"net.timeout"`, `"net.response_lost"`, `"net.cancelled"` で `true`）
+- **エラー分類**: 未到達 `net.unreachable`・接続タイムアウト `net.connect_timeout`（`retryable: true`）／ 送信後タイムアウト `net.timeout`・応答途絶 `net.response_lost`・キャンセル `net.cancelled`（`retryable: false`、結果不明）／ 非 `2xx` 応答 `http.status`・gRPC `ok: false` `remote.error`（`retryable: false`、確定失敗）

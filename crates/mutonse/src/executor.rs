@@ -5378,8 +5378,7 @@ impl<'f> ExecContext<'f> {
                     selector.to_string(),
                     args.to_vec(),
                 )
-                .map(DispatchOutcome::Value)
-                .map_err(RuntimeError::new);
+                .map(DispatchOutcome::Value);
             }
             return Err(RuntimeError::with_code(
                 "message.unknown",
@@ -5439,8 +5438,7 @@ impl<'f> ExecContext<'f> {
                 selector.to_string(),
                 args.to_vec(),
             )
-            .map(DispatchOutcome::Value)
-            .map_err(RuntimeError::new);
+            .map(DispatchOutcome::Value);
         }
 
         // ADR-020 2.3: inside a lambda body, a message target that is neither in the lambda's

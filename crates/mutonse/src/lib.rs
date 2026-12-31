@@ -8,6 +8,7 @@ pub mod config;
 pub mod event_log;
 pub mod executor;
 pub mod hlc;
+pub mod http_client;
 pub mod jit;
 pub mod lock;
 pub mod mesh;
@@ -2295,6 +2296,7 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.math"
             | "muton.time"
             | "muton.env"
+            | "muton.http"
     )
 }
 
@@ -6401,5 +6403,237 @@ try {
             )
             .unwrap();
         assert_eq!(out.stdout, "type.mismatch|type.mismatch|2");
+    }
+
+    #[test]
+    fn v030_http_and_grpc_outcome_classification_adr023() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_one_shot_http(response_fn: impl FnOnce(&mut std::net::TcpStream) + Send + 'static) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf);
+                    response_fn(&mut stream);
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        }
+
+        let engine = Engine::new("local");
+
+        // 1. 200 OK (Content-Length & chunked)
+        let ok_url = spawn_one_shot_http(|s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+        });
+        let chunk_url = spawn_one_shot_http(|s| {
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n1\r\n!\r\n0\r\n\r\n",
+            );
+        });
+        let out = engine
+            .run_source(&format!(
+                r#"
+                import muton.http;
+                stdout << muton.http:get("{ok_url}/a", 2000) << "|" << muton.http:get("{chunk_url}/b", 2000);
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "hello|hi!");
+
+        // 2. Definite remote failure: HTTP 404 / 500 -> http.status (non-retryable, NOT unknown outcome)
+        let url_404 = spawn_one_shot_http(|s| {
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing");
+        });
+        let url_500 = spawn_one_shot_http(|s| {
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail");
+        });
+        let out = engine
+            .run_source(&format!(
+                r#"
+                import muton.http;
+                retry(3) {{
+                    muton.http:get("{url_404}/x", 2000);
+                }} recover (e) {{
+                    stdout << e.code << "|" << e.retryable << "|" << e.attempts << "|" << muton.http:is_unknown_outcome(e.code);
+                }}
+                stdout << ";";
+                stdout << muton.http:status("{url_500}/y", 2000);
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "http.status|false|1|false;500");
+
+        // 3. Unknown outcome: timeout after request sent -> net.timeout, retryable=false, retry(3) stops at 1
+        let slow_url = spawn_one_shot_http(|s| {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let out = engine
+            .run_source(&format!(
+                r#"
+                import muton.http;
+                retry(3) {{
+                    muton.http:post("{slow_url}/pay", "100", 80);
+                }} recover (e) {{
+                    stdout << e.code << "|" << e.retryable << "|" << e.attempts << "|" << muton.http:is_unknown_outcome(e.code);
+                }}
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "net.timeout|false|1|true");
+
+        // 4. Unknown outcome: response dropped / truncated after request sent -> net.response_lost, retry(3) stops at 1
+        let drop_url = spawn_one_shot_http(|s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart");
+        });
+        let out = engine
+            .run_source(&format!(
+                r#"
+                import muton.http;
+                retry(3) {{
+                    muton.http:post("{drop_url}/pay", "100", 2000);
+                }} recover (e) {{
+                    stdout << e.code << "|" << e.retryable << "|" << e.attempts << "|" << muton.http:is_unknown_outcome(e.code);
+                }}
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "net.response_lost|false|1|true");
+
+        // 5. Definite non-execution: closed port -> net.unreachable or net.connect_timeout,
+        //    retryable=true, is_unknown_outcome=false, retry(3) runs all 3 attempts.
+        //    (Windows loopback SYN retry can trigger connect timeout before RST.)
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let out = engine
+            .run_source(&format!(
+                r#"
+                import muton.http;
+                retry(3) {{
+                    muton.http:get("http://127.0.0.1:{closed_port}/ping", 200);
+                }} recover (e) {{
+                    stdout << (e.code == "net.unreachable" || e.code == "net.connect_timeout")
+                        << "|" << e.retryable << "|" << e.attempts << "|" << muton.http:is_unknown_outcome(e.code);
+                }}
+                "#
+            ))
+            .unwrap();
+        assert_eq!(out.stdout, "true|true|3|false");
+
+        // 6. https:// rejected cleanly as net.protocol_error
+        let out = engine
+            .run_source(
+                r#"
+                import muton.http;
+                try {
+                    muton.http:get("https://example.com/", 1000);
+                } recover (e) {
+                    stdout << e.code << "|" << e.retryable;
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "net.protocol_error|false");
+
+        // 7. Cooperative cancellation flag while waiting -> net.cancelled (retryable=false, unknown outcome)
+        let cancel_url = spawn_one_shot_http(|s| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&cancel_flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            flag_clone.store(true, Ordering::Release);
+        });
+        let err = http_client::send_request("GET", &cancel_url, "", 2000, Some(&cancel_flag))
+            .unwrap_err();
+        assert_eq!(err.code, "net.cancelled");
+        assert!(!err.retryable);
+        assert!(http_client::is_unknown_outcome_code(&err.code));
+
+        // 8. gRPC call_remote_message outcome classification via mock MutonPlugin server
+        struct MockErrPlugin;
+        #[tonic::async_trait]
+        impl pb::muton_plugin_server::MutonPlugin for MockErrPlugin {
+            async fn call_message(
+                &self,
+                request: tonic::Request<pb::CallMessageRequest>,
+            ) -> Result<tonic::Response<pb::CallMessageResponse>, tonic::Status> {
+                match request.into_inner().selector.as_str() {
+                    "fail_app" => Ok(tonic::Response::new(pb::CallMessageResponse {
+                        ok: false,
+                        result: None,
+                        error: "business rule rejected".to_string(),
+                    })),
+                    "timeout" => Err(tonic::Status::deadline_exceeded("downstream timed out")),
+                    "cancel" => Err(tonic::Status::cancelled("caller cancelled")),
+                    "drop" => Err(tonic::Status::unavailable("transport broken")),
+                    _ => Ok(tonic::Response::new(pb::CallMessageResponse {
+                        ok: true,
+                        result: Some(mesh::value_to_proto(&Value::Int(42))),
+                        error: String::new(),
+                    })),
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (grpc_addr, grpc_handle) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let h = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(pb::muton_plugin_server::MutonPluginServer::new(MockErrPlugin))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            (addr, h)
+        });
+        let ep = format!("http://{grpc_addr}");
+
+        let call = |sel: &str| {
+            mesh::call_remote_message_blocking(
+                ep.clone(),
+                "eng_test".to_string(),
+                "mock".to_string(),
+                sel.to_string(),
+                vec![],
+            )
+        };
+        assert_eq!(call("ok").unwrap(), Value::Int(42));
+        let e_app = call("fail_app").unwrap_err();
+        assert_eq!(e_app.code, "remote.error");
+        assert!(!e_app.retryable);
+        let e_to = call("timeout").unwrap_err();
+        assert_eq!(e_to.code, "net.timeout");
+        assert!(!e_to.retryable);
+        let e_ca = call("cancel").unwrap_err();
+        assert_eq!(e_ca.code, "net.cancelled");
+        assert!(!e_ca.retryable);
+        let e_dr = call("drop").unwrap_err();
+        assert_eq!(e_dr.code, "net.response_lost");
+        assert!(!e_dr.retryable);
+
+        let e_unreach = mesh::call_remote_message_blocking(
+            format!("http://127.0.0.1:{closed_port}"),
+            "eng_test".to_string(),
+            "mock".to_string(),
+            "ok".to_string(),
+            vec![],
+        )
+        .unwrap_err();
+        assert_eq!(e_unreach.code, "net.unreachable");
+        assert!(e_unreach.retryable);
+
+        grpc_handle.abort();
     }
 }
