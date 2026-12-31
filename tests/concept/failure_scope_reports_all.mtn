@@ -1,0 +1,5 @@
+// 目的: 複数の {} が失敗したとき、すべてのエラーを表示すること（ADR-025。書いた順に並ぶことは mutonse の単体テストで確かめる）
+import muton.time;
+{ muton.time:sleep_ms(80); bail 1, "first in source"; }
+{ var x:integer = "a"; }
+{ muton.time:sleep_ms(20); bail 3, "third in source"; }

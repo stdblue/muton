@@ -363,7 +363,8 @@ var port = muton.env:get("PORT")
     - `bail "reason";`（`user_code = -1`, `message = "reason"`）
     - `bail 1;`（`user_code = 1`, `message = ""`）
     - `bail 1, "reason";`（`user_code = 1`, `message = "reason"`）
-  - **関数境界を越える伝播**: `bail` は `return` と異なり、`func` の境界を越えて最も内側の `try` / `retry` / `>> recover` までロールバックしながら伝播する。捕捉する `recover` が存在しない場合（トップレベル到達時）は Fail-Fast 停止となる。
+  - **関数境界を越える伝播**: `bail` は `return` と異なり、`func` の境界を越えて最も内側の `try` / `retry` / `>> recover` までロールバックしながら伝播する。捕捉する `recover` が存在しない場合（トップレベル到達時）は Fail-Fast 停止となる。`recover` の中の `bail` は、その `recover` の外側へ抜ける。
+  - **止まる範囲（[ADR-025](design-decisions.md)、`v0.3.1`）**: 捕捉されない失敗（`bail` 以外のエラーも同じ）は、その `{}` と、それを待つ `{}` だけに及ぶ。無関係な `{}` は必ず最後まで動き、変更も確定する。一緒に止めたい処理は同じ `{}` に入れる。終了コードは `1` で、複数の失敗は書いた順にすべて表示する。
   - なお、`assert` / `fail` 等の検証構文は言語コアには持たず、標準ライブラリ `muton.test`（`v1.0.0` 予定）へ分離する。
 - **構造化 `err` モデル（読み取り専用バウンダリー）**:
   - `recover (err)` に渡される `err` は解除不可の読み取り専用バウンダリーであり、ユーザーによる書き換え・`err.code` の偽装は禁止される。

@@ -57,6 +57,8 @@ const STATE_FORMAT_VERSION: u32 = 1;
 pub enum EngineError {
     Compile(CompileError),
     Runtime(RuntimeError),
+    /// Several independent blocks failed; in source order (ADR-025).
+    Blocks(Vec<RuntimeError>),
 }
 
 impl fmt::Display for EngineError {
@@ -64,6 +66,15 @@ impl fmt::Display for EngineError {
         match self {
             EngineError::Compile(e) => write!(f, "{e}"),
             EngineError::Runtime(e) => write!(f, "{e}"),
+            EngineError::Blocks(errors) => {
+                for (i, e) in errors.iter().enumerate() {
+                    if i > 0 {
+                        writeln!(f)?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -522,7 +533,7 @@ impl Engine {
         }
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, base_dir, &mut loading)?;
-        let res = scheduler::run_program_with_origin(
+        let mut res = scheduler::run_program_with_origin(
             &ir,
             &self.graph,
             &self.locks,
@@ -532,11 +543,7 @@ impl Engine {
             &self.anon_counter,
             source_file,
         )?;
-        self.propagate_changes(
-            &res.attached_changes,
-            &res.attached_deletes,
-            &res.attached_freezes,
-        );
+        self.finish_run(&mut res)?;
         let mut stderr = res.stderr;
         for w in &warnings {
             if !stderr.is_empty() && !stderr.ends_with('\n') {
@@ -553,6 +560,21 @@ impl Engine {
             ir,
             anonymous_result: res.anonymous_result,
         })
+    }
+
+    /// Share what the blocks committed, then report the ones that failed (ADR-025).
+    fn finish_run(&self, res: &mut scheduler::ScheduleResult) -> Result<(), EngineError> {
+        self.propagate_changes(
+            &res.attached_changes,
+            &res.attached_deletes,
+            &res.attached_freezes,
+        );
+        let mut errors = std::mem::take(&mut res.errors);
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(EngineError::Runtime(errors.remove(0))),
+            _ => Err(EngineError::Blocks(errors)),
+        }
     }
 
     /// Execute a snippet in a persistent interactive (`repl`) namespace so variables
@@ -587,7 +609,7 @@ impl Engine {
         }
         let mut loading = BTreeSet::new();
         self.resolve_imports(&ir.imports, None, &mut loading)?;
-        let res = scheduler::run_program(
+        let mut res = scheduler::run_program(
             &ir,
             &self.graph,
             &self.locks,
@@ -596,11 +618,7 @@ impl Engine {
             self.mode,
             &self.anon_counter,
         )?;
-        self.propagate_changes(
-            &res.attached_changes,
-            &res.attached_deletes,
-            &res.attached_freezes,
-        );
+        self.finish_run(&mut res)?;
         let mut stderr = res.stderr;
         for w in &warnings {
             if !stderr.is_empty() && !stderr.ends_with('\n') {
@@ -925,7 +943,7 @@ impl Engine {
                     let ir = muton_lang::ir::lower_to_ir(&prog, &self.id, boundary);
                     let child_base = file_path.parent();
                     self.resolve_imports(&ir.imports, child_base, loading)?;
-                    let res = scheduler::run_program(
+                    let mut res = scheduler::run_program(
                         &ir,
                         &self.graph,
                         &self.locks,
@@ -934,11 +952,7 @@ impl Engine {
                         self.mode,
                         &self.anon_counter,
                     )?;
-                    self.propagate_changes(
-            &res.attached_changes,
-            &res.attached_deletes,
-            &res.attached_freezes,
-        );
+                    self.finish_run(&mut res)?;
                     self.loaded_imports
                         .lock()
                         .expect("loaded_imports poisoned")
@@ -6637,5 +6651,32 @@ try {
         assert!(e_unreach.retryable);
 
         grpc_handle.abort();
+    }
+
+    #[test]
+    fn v031_failed_block_leaves_committed_blocks_in_place_adr025() {
+        let engine = Engine::new("local");
+        let err = engine
+            .run_interactive(
+                r#"
+                import muton.time;
+                a { var x = 0; }
+                b { var x = 0; }
+                c { var x = 0; }
+                { a.x = 1; muton.time:sleep_ms(50); bail 1, "one"; }
+                { b.x = 1; }
+                { c.x = 1; bail 2, "two"; }
+                "#,
+            )
+            .unwrap_err();
+        let EngineError::Blocks(errors) = &err else {
+            panic!("expected both failures, got {err}");
+        };
+        assert_eq!(errors.iter().map(|e| e.user_code).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(err.to_string().lines().count(), 2);
+        let out = engine
+            .run_interactive(r#"stdout << a.x << b.x << c.x;"#)
+            .unwrap();
+        assert_eq!(out.stdout, "010");
     }
 }
