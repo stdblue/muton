@@ -1031,4 +1031,50 @@ q:restore("target/test.bin");
             ir.blocks[read_idx].depends_on
         );
     }
+
+    #[test]
+    fn v025_nested_func_message_and_sibling_ir() {
+        // #34: nested named func declaration produces a clear non-lambda error
+        let err = parse(
+            r#"
+            func outer(x) {
+                func inner(y) { return y + 1; }
+                return inner(x);
+            }
+            "#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("nested named 'func'") && !msg.contains("lambda expressions"),
+            "unexpected error message: {msg}"
+        );
+
+        // #33: sibling func call inside a boundary func tracks write effects in IR
+        let prog = parse(
+            r#"
+            c {
+                var n = 0;
+                func inc { n += 1; }
+                func inc2 { inc(); inc(); }
+            }
+            { c:inc2; }
+            { var v = c.n; }
+            "#,
+        )
+        .unwrap();
+        let ir = ir::lower_to_ir(&prog, "eng0", "s_sib");
+        assert!(
+            ir.blocks[0]
+                .outputs
+                .contains(&"mutonse.eng0.s_sib.c.n".to_string()),
+            "block0 outputs={:?}",
+            ir.blocks[0].outputs
+        );
+        assert!(
+            ir.blocks[1].depends_on.contains(&0),
+            "block1 depends_on={:?}",
+            ir.blocks[1].depends_on
+        );
+    }
 }

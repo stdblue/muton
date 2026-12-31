@@ -2317,6 +2317,26 @@ impl IrBuilder {
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
                     if !local_names.contains(fn_name) {
+                        if let Some(scope) = module_scope {
+                            if let Some(f) = self
+                                .module_funcs
+                                .get(&(scope.to_string(), fn_name.clone()))
+                                .cloned()
+                            {
+                                let key = format!("L1:{scope}:{fn_name}");
+                                if visited.insert(key) {
+                                    self.collect_func_body_io(
+                                        &f,
+                                        Some(scope),
+                                        None,
+                                        reads,
+                                        writes,
+                                        visited,
+                                    );
+                                }
+                                return;
+                            }
+                        }
                         if let Some(f) = self.script_funcs.get(fn_name).cloned() {
                             let key = format!("fn:{fn_name}");
                             if visited.insert(key) {

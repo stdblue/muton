@@ -1,5 +1,5 @@
 // 目的: 空のバウンダリー `o { }` に、添字代入 `o["b"] = v` と func 内の `o.b = v` でもメンバーを追加できること（KNOWN_ISSUES #30）
-// 状態: FAIL (v0.2.3) — 直接の `o.b = v` は通るが、添字代入は `undefined object`、func 内は `undefined variable` で止まる。v0.2.0 から同じ。`o { var a = 1; }` のようにメンバーが 1 つでもあれば通る
+// 状態: PASS (fix/v0.2.5) — KNOWN_ISSUES #30 解消（declared_boundaries を resolve_object_base / build_static_name_map で参照）
 o { }
 p { }
 func set_p() { p.b = 5; }

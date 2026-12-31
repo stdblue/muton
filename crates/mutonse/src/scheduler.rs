@@ -141,6 +141,11 @@ pub fn run_program_with_origin(
                     }
                 }
             }
+                for v in &m.vars {
+                    if let Some(t) = &v.explicit_type {
+                        reg.member_type_constraints.insert(v.path.clone(), t.clone());
+                    }
+                }
             for f in &m.funcs {
                 reg.module_funcs
                     .insert((ns.clone(), f.name.clone()), f.clone());
