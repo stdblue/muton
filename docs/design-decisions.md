@@ -1264,3 +1264,58 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 - 2.6 のエラー位置を、ブロックの先頭ではなく参照した文そのものにする。
 - 入れ子の宣言を親の文より先に実行する規則（2.2）は、ファイル直下の文と入れ子の宣言を同じ「ソース順」にそろえるかどうかを再検討しうる。
 - バウンダリー内 `func` から兄弟 `func` を短い名前で呼べない件（KNOWN_ISSUES #33）は、宣言の中の文から兄弟 `func` を呼ぶときにも影響する。
+
+---
+
+## ADR-023: 外部通信の結果分類規約（成功 / 確定失敗 / 結果不明）と最小 `muton.http` ネイティブクライアント
+
+- **状態**: 採用（2026-12-31）
+- **対象バージョン**: `v0.3.0`（Milestone 2）
+- **関連**: ADR-010（構造化 `err` と `retryable`）、ADR-012（固定長引数統一）、ADR-019（外部 I/O はロールバックしない）
+
+### 1. 背景・課題（Context）
+
+`v0.3.0` では、外部通信をローカル操作に見せかけず、呼び出し元が **「成功」「確定失敗（相手側で処理エラー）」「結果不明（タイムアウト・応答未着・切断・キャンセル）」** を機械的に区別できるようにする必要がある。
+
+従来は `mesh.rs::call_remote_message_blocking` が `Result<Value, String>` を返し、`executor.rs` が `RuntimeError::new` で包んでいたため、接続拒否・応答未着・相手側 `ok: false` のすべてが `err.code = "runtime.error"`, `retryable = false` に潰れていた。また HTTP 経路は外部 `curl` バイナリを呼ぶリファレンス gRPC プラグインのみで、タイムアウトや途中切断を決定論的にテストしづらかった。
+
+### 2. 決定（Decision）
+
+#### 2.1. 通信エラーのコード体系と `retryable`
+| `err.code` | `retryable` | 分類 | 意味 |
+| :--- | :--- | :--- | :--- |
+| `net.unreachable` | **`true`** | 確定未実行（一時障害） | DNS 失敗・接続拒否など、リクエスト送信前に到達不可 |
+| `net.connect_timeout` | **`true`** | 確定未実行（一時障害） | TCP 接続確立前にタイムアウト（未送信が確定） |
+| `net.timeout` | **`false`** | **結果不明** | リクエスト送信後に応答待ちタイムアウト（相手側実行済みの可能性あり） |
+| `net.response_lost` | **`false`** | **結果不明** | リクエスト送信後の切断・リセット・本文途中終了（相手側実行済みの可能性あり） |
+| `net.cancelled` | **`false`** | **結果不明** | 開始後にキャンセル（送信後は相手側実行済みの可能性あり） |
+| `net.protocol_error` | `false` | 確定失敗（ローカル/規約） | 不正 URL・未対応スキーム（`https://` は `v0.8.0` 予定）・不正 HTTP 応答 |
+| `http.status` | `false` | 確定失敗（相手処理） | 完全な HTTP 応答を受信し、ステータスが非 `2xx`（`4xx` / `5xx`） |
+| `remote.error` | `false` | 確定失敗（相手処理） | gRPC ピア／プラグインが `ok: false` を返却 |
+
+- **「結果不明」は `retryable = false` とする**: 相手側が既に副作用を実行している可能性があるため、`retry(N)` で暗黙に二重実行させない。再送の可否（冪等性・要求 ID 照合）は呼び出し元が判断する。
+- **「結果不明」の `err.hint`**: `"outcome unknown: server may have executed the request; verify state or resend explicitly"` を付与する。
+- `muton.http:is_unknown_outcome(code)` で `net.timeout` / `net.response_lost` / `net.cancelled` を判定できる。
+
+#### 2.2. 最小 `muton.http` ネイティブクライアント（第 3 層）
+- 外部クレート依存や `curl` バイナリ依存を増やさず、`crates/mutonse/src/http_client.rs` に `std::net::TcpStream` ベースの最小 HTTP/1.1 クライアント（`Content-Length` / `Transfer-Encoding: chunked` / `Connection: close` / 接続・読取タイムアウト）を実装する。
+- API は固定長引数（ADR-012）とする:
+  - `muton.http:get(url, timeout_ms) -> string`（非 `2xx` は `http.status`）
+  - `muton.http:post(url, body, timeout_ms) -> string`（非 `2xx` は `http.status`）
+  - `muton.http:status(url, timeout_ms) -> integer`（完全応答を受信した全ステータスコードを返却）
+  - `muton.http:request(method, url, body, timeout_ms) -> string`
+  - `muton.http:is_unknown_outcome(code) -> bool`
+- `https://`（TLS）・サーバー・WebSocket は `v0.8.0` の範囲とする。
+
+#### 2.3. gRPC / `mesh.rs` のエラー分類
+- `call_remote_message` / `call_remote_message_blocking` の戻り値を `Result<Value, RuntimeError>` へ変更し、`tonic::Status` を次のように分類する:
+  - `Unavailable`（接続フェーズ）→ `net.unreachable`（`retryable: true`）
+  - `Unavailable`（RPC 送信後）→ `net.response_lost`（`retryable: false`）
+  - `DeadlineExceeded` → `net.timeout`（`retryable: false`）
+  - `Cancelled` → `net.cancelled`（`retryable: false`）
+  - その他 RPC ステータスエラー → `net.protocol_error` または `remote.error`（`retryable: false`）
+  - 応答 `ok: false` → `remote.error`（`retryable: false`）
+
+### 3. スコープ外
+- 拡張トラックの CSV / TOML / YAML コーデックは別 PR（`v0.3.1` 以降）で実装する。
+- 複数エンジンの起動・再起動を伴う要求 ID の耐久確定（二重確定防止）は `v0.7.0` で検証する。
