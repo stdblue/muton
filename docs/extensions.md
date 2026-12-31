@@ -51,7 +51,9 @@ Wasm モジュールが以下をエクスポートしている場合、Protobuf 
   - **接続後のライブ伝搬**: `JoinMesh` ストリーム（`MeshEvent.service`）および双方向の `AnnounceService` RPC により、後から追加されたサービスもリアルタイムにゴシップ伝搬
 - どの `mutonse` ノード上でも `import <service_name>;`（または `:services` で一覧確認）するだけで、ローカル・リモートを意識せず透過的に `<service_name>:<func>(args...)` を呼び出せる。
 - プロセスが分離されているため、プラグイン側のタイムアウトや異常終了時にも `mutonse` 本体は安全に動作を継続できる（「よく止まる、すぐ直る」）。
-- 呼び出しには接続から応答までの期限があり、既定は 30 秒。環境変数 `MUTON_CALL_TIMEOUT_MS`（ミリ秒、`0` は無期限）で変えられる。期限切れは `net.timeout`、呼び出し中の切断は `net.response_lost` で、どちらも相手側が処理を終えた可能性がある「結果不明」（[ADR-023](design-decisions.md)）。30 秒を超える処理を行うプラグインを使うときは、期限を延ばす。
+- 呼び出しは、プラグインが生きている間は待ち続ける。`mutonse` は待つ間、10 秒ごとに `grpc.health.v1.Health/Check` を呼び、20 秒応答がなければ `net.response_lost` とする。プラグインがこのサービスを実装する必要はない（`UNIMPLEMENTED` の応答で足りる）。
+  - 長い処理は、通信用のスレッドを占有しないように書く（Rust / tokio なら `tokio::task::spawn_blocking`）。占有して生存確認に答えられないと、正常でも切断と判定される。
+- 環境変数 `MUTON_CALL_TIMEOUT_MS`（ミリ秒、未設定と `0` は上限なし）で、1 回の呼び出しの合計時間に上限を付けられる。超過は `net.timeout`。`net.timeout` と `net.response_lost` は、相手側が処理を終えた可能性がある「結果不明」（[ADR-023](design-decisions.md)）。
 
 ---
 

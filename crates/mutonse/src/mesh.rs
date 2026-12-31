@@ -1105,21 +1105,68 @@ pub async fn push_remote_put(
     }
 }
 
-/// Default deadline of one `CallMessage` RPC, including connecting (ADR-023 2.3).
-const DEFAULT_CALL_TIMEOUT_MS: u64 = 30_000;
+/// How a `CallMessage` RPC decides that the peer is gone (ADR-023 2.3).
+#[derive(Clone, Copy)]
+struct Liveness {
+    /// Pause between two checks while a call is waiting for its response.
+    interval: std::time::Duration,
+    /// Longest wait for the answer to one check, and for establishing the connection.
+    grace: std::time::Duration,
+}
 
-/// Deadline of one `CallMessage` RPC: `MUTON_CALL_TIMEOUT_MS`, or the default when unset.
-/// `0` waits forever.
+const LIVENESS: Liveness = Liveness {
+    interval: std::time::Duration::from_secs(10),
+    grace: std::time::Duration::from_secs(20),
+};
+
+/// Optional upper limit of one `CallMessage` RPC, including connecting: `MUTON_CALL_TIMEOUT_MS`.
+/// Unset or `0` means no limit.
 fn call_timeout_ms() -> Result<u64, crate::executor::RuntimeError> {
     match std::env::var("MUTON_CALL_TIMEOUT_MS") {
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CALL_TIMEOUT_MS),
+        Err(std::env::VarError::NotPresent) => Ok(0),
         other => other.ok().and_then(|v| v.trim().parse().ok()).ok_or_else(|| {
             crate::executor::RuntimeError::with_code(
                 "type.mismatch",
-                "MUTON_CALL_TIMEOUT_MS must be an integer >= 0 (milliseconds, 0 = no deadline)",
+                "MUTON_CALL_TIMEOUT_MS must be an integer >= 0 (milliseconds, 0 = no limit)",
             )
         }),
     }
+}
+
+/// Checks the peer until it stops answering; never returns while it is alive.
+///
+/// Calls the standard `grpc.health.v1.Health/Check`. Any answer proves the peer alive, including
+/// `UNIMPLEMENTED` from the plugins that do not provide the service. HTTP/2 keepalive PINGs are not
+/// used because gRPC servers close the connection ("too many pings") when a client sends them more
+/// often than every 5 minutes during a call, unless each server is configured to allow it.
+async fn wait_until_unresponsive(channel: tonic::transport::Channel, liveness: Liveness) {
+    let mut client = tonic::client::Grpc::new(channel);
+    loop {
+        tokio::time::sleep(liveness.interval).await;
+        let check = async {
+            client.ready().await.ok()?;
+            // `HealthCheckRequest { service: "" }` encodes to an empty message.
+            let answer: Result<tonic::Response<()>, tonic::Status> = client
+                .unary(
+                    tonic::Request::new(()),
+                    tonic::codegen::http::uri::PathAndQuery::from_static("/grpc.health.v1.Health/Check"),
+                    tonic::codec::ProstCodec::default(),
+                )
+                .await;
+            match answer {
+                Err(status) if is_transport_failure(&status) => None,
+                _ => Some(()),
+            }
+        };
+        if !matches!(tokio::time::timeout(liveness.grace, check).await, Ok(Some(()))) {
+            return;
+        }
+    }
+}
+
+/// Whether tonic built `status` from a transport error, rather than receiving it from the peer.
+fn is_transport_failure(status: &tonic::Status) -> bool {
+    std::error::Error::source(status).is_some()
 }
 
 /// Maps a failed RPC (the connection was already established) to an ADR-023 error code.
@@ -1128,7 +1175,7 @@ fn call_timeout_ms() -> Result<u64, crate::executor::RuntimeError> {
 /// itself from a transport error. A connection that breaks mid-call surfaces as `Unknown`,
 /// `Internal` or `Cancelled` with a source, so the code alone cannot tell it from a peer's reply.
 fn classify_grpc_status(status: &tonic::Status, endpoint: &str) -> crate::executor::RuntimeError {
-    let transport_failure = std::error::Error::source(status).is_some();
+    let transport_failure = is_transport_failure(status);
     match status.code() {
         tonic::Code::DeadlineExceeded => crate::http_client::unknown_outcome_error(
             "net.timeout",
@@ -1167,14 +1214,30 @@ async fn with_deadline<T>(
 
 /// Invoke `CallMessage` RPC via the minimal `MutonPlugin` interface
 /// (with automatic fallback to `MutonseMesh` for legacy endpoints).
-/// The deadline covers connecting and the RPC; expiring before the connection is established is
-/// `net.connect_timeout` (never sent), afterwards `net.timeout` (outcome unknown).
+///
+/// Waits as long as the peer stays alive. Failing to connect in time is `net.connect_timeout`
+/// (never sent); once sent, a peer that stops answering is `net.response_lost` and exceeding the
+/// optional `MUTON_CALL_TIMEOUT_MS` is `net.timeout` (both: outcome unknown).
 pub async fn call_remote_message(
     endpoint: String,
     sender_engine_id: String,
     target_path: String,
     selector: String,
     args: Vec<Value>,
+) -> Result<Value, crate::executor::RuntimeError> {
+    let timeout_ms = call_timeout_ms()?;
+    call_with_limits(endpoint, sender_engine_id, target_path, selector, args, timeout_ms, LIVENESS)
+        .await
+}
+
+async fn call_with_limits(
+    endpoint: String,
+    sender_engine_id: String,
+    target_path: String,
+    selector: String,
+    args: Vec<Value>,
+    timeout_ms: u64,
+    liveness: Liveness,
 ) -> Result<Value, crate::executor::RuntimeError> {
     let req = pb::CallMessageRequest {
         sender_engine_id,
@@ -1183,17 +1246,19 @@ pub async fn call_remote_message(
         args: args.iter().map(value_to_proto).collect(),
     };
 
-    let timeout_ms = call_timeout_ms()?;
+    let started = tokio::time::Instant::now();
     let deadline = (timeout_ms > 0)
-        .then(|| tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(timeout_ms)))
+        .then(|| started.checked_add(std::time::Duration::from_millis(timeout_ms)))
         .flatten();
+    let connect_by = started + liveness.grace;
+    let connect_by = deadline.map_or(connect_by, |d| d.min(connect_by));
 
-    let channel = with_deadline(deadline, connect_channel(&endpoint))
+    let channel = tokio::time::timeout_at(connect_by, connect_channel(&endpoint))
         .await
-        .ok_or_else(|| {
+        .map_err(|_| {
             crate::executor::RuntimeError::retryable(
                 "net.connect_timeout",
-                format!("connecting to gRPC plugin/peer '{endpoint}' timed out after {timeout_ms} ms"),
+                format!("connecting to gRPC plugin/peer '{endpoint}' timed out after {} ms", started.elapsed().as_millis()),
             )
         })?
         .map_err(|e| {
@@ -1204,6 +1269,7 @@ pub async fn call_remote_message(
         })?;
     let mut plugin_client = MutonPluginClient::new(channel.clone());
 
+    let alive_channel = channel.clone();
     let rpc = async {
         match plugin_client.call_message(req.clone()).await {
             Err(status) if status.code() == tonic::Code::Unimplemented => {
@@ -1212,15 +1278,26 @@ pub async fn call_remote_message(
             other => other,
         }
     };
-    let resp = with_deadline(deadline, rpc)
+    let rpc_while_alive = async {
+        tokio::select! {
+            biased;
+            result = rpc => result.map_err(|e| classify_grpc_status(&e, &endpoint)),
+            () = wait_until_unresponsive(alive_channel, liveness) => {
+                Err(crate::http_client::unknown_outcome_error(
+                    "net.response_lost",
+                    format!("gRPC peer '{endpoint}' stopped responding during the call"),
+                ))
+            }
+        }
+    };
+    let resp = with_deadline(deadline, rpc_while_alive)
         .await
         .ok_or_else(|| {
             crate::http_client::unknown_outcome_error(
                 "net.timeout",
                 format!("gRPC call to '{endpoint}' got no response within {timeout_ms} ms"),
             )
-        })?
-        .map_err(|e| classify_grpc_status(&e, &endpoint))?
+        })??
         .into_inner();
 
     if resp.ok {
@@ -1433,5 +1510,64 @@ impl RemoteClient {
         } else {
             Err(resp.error)
         }
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+    use pb::muton_plugin_server::{MutonPlugin, MutonPluginServer};
+    use std::time::Duration;
+
+    const FAST: Liveness = Liveness {
+        interval: Duration::from_millis(100),
+        grace: Duration::from_millis(400),
+    };
+
+    async fn call(
+        addr: std::net::SocketAddr,
+        timeout_ms: u64,
+    ) -> Result<Value, crate::executor::RuntimeError> {
+        let s = String::new;
+        call_with_limits(format!("http://{addr}"), s(), s(), s(), vec![], timeout_ms, FAST).await
+    }
+
+    struct SlowPlugin;
+    #[tonic::async_trait]
+    impl MutonPlugin for SlowPlugin {
+        async fn call_message(
+            &self,
+            _request: tonic::Request<pb::CallMessageRequest>,
+        ) -> Result<tonic::Response<pb::CallMessageResponse>, tonic::Status> {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            Ok(tonic::Response::new(pb::CallMessageResponse {
+                ok: true,
+                result: Some(value_to_proto(&Value::Int(7))),
+                error: String::new(),
+            }))
+        }
+    }
+
+    // The plugin has no health service, so each check is answered with UNIMPLEMENTED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_but_alive_peer_is_awaited_unless_a_limit_is_set() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(MutonPluginServer::new(SlowPlugin))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        assert_eq!(call(addr, 0).await.unwrap(), Value::Int(7));
+        assert_eq!(call(addr, 300).await.unwrap_err().code, "net.timeout");
+    }
+
+    // The kernel completes the TCP handshake, but nobody reads the socket (like SIGSTOP).
+    #[tokio::test]
+    async fn frozen_peer_is_reported_without_any_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = call(listener.local_addr().unwrap(), 0).await.unwrap_err();
+        assert_eq!(err.code, "net.response_lost");
+        assert!(!err.retryable);
     }
 }
