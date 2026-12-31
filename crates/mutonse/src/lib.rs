@@ -2306,6 +2306,7 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
         "muton.io.console"
             | "muton.stdio"
             | "muton.fs"
+            | "muton.path"
             | "muton.str"
             | "muton.array"
             | "muton.math"
@@ -6678,5 +6679,134 @@ try {
             .run_interactive(r#"stdout << a.x << b.x << c.x;"#)
             .unwrap();
         assert_eq!(out.stdout, "010");
+    }
+
+    #[test]
+    fn fs_expansion_and_path_library() {
+        let base = std::env::temp_dir().join(format!(
+            "muton_fs_path_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let base_str = base.to_string_lossy().into_owned();
+        let base_lit = esc(&base_str);
+
+        let engine = Engine::new("local");
+        let script = format!(
+            r#"
+            import muton.fs;
+            import muton.path;
+            import muton.str;
+
+            var joined = muton.path:join("a", "b.txt");
+            var piped = ["a", "b", "c.mtn"] >> muton.path:join_all();
+            var par = muton.path:parent(piped);
+            var fname = muton.path:file_name(piped);
+            var st = muton.path:stem(piped);
+            var ext = muton.path:extension(piped);
+            var no_ext = muton.path:extension("Makefile");
+            var rel_abs = muton.path:is_abs("foo/bar");
+            var base_abs = muton.path:is_abs("{base_lit}");
+            var norm = muton.path:normalize("a/./b/../c");
+
+            stdout << "joined=" << joined << endl;
+            stdout << "piped=" << piped << endl;
+            stdout << "par=" << par << endl;
+            stdout << "fname=" << fname << endl;
+            stdout << "st=" << st << endl;
+            stdout << "ext=" << ext << endl;
+            stdout << "no_ext=" << no_ext << endl;
+            stdout << "rel_abs=" << rel_abs << endl;
+            stdout << "base_abs=" << base_abs << endl;
+            stdout << "norm=" << norm << endl;
+
+            var sub = muton.path:join("{base_lit}", "nested/sub");
+            muton.fs:mkdir_all(sub);
+            stdout << "dir_exists=" << muton.fs:exists(sub) << endl;
+            stdout << "is_dir=" << muton.fs:is_dir(sub) << endl;
+            stdout << "is_file_dir=" << muton.fs:is_file(sub) << endl;
+
+            var f1 = muton.path:join(sub, "b.txt");
+            var f2 = muton.path:join(sub, "a.txt");
+            var f3 = muton.path:join(sub, "c.txt");
+            muton.fs:write_atomic(f1, "v1");
+            muton.fs:write_atomic(f1, "v2");
+            muton.fs:write(f2, "alpha");
+            stdout << "f1_is_file=" << muton.fs:is_file(f1) << endl;
+            stdout << "f1_read=" << muton.fs:read(f1) << endl;
+
+            var entries = muton.fs:list_dir(sub);
+            stdout << "entries=" << muton.str:join(entries, ",") << endl;
+
+            muton.fs:rename(f2, f3);
+            stdout << "f2_exists=" << muton.fs:exists(f2) << endl;
+            stdout << "f3_read=" << muton.fs:read(f3) << endl;
+
+            muton.fs:remove(f3);
+            stdout << "f3_exists=" << muton.fs:exists(f3) << endl;
+
+            muton.fs:remove_dir_all("{base_lit}");
+            stdout << "base_exists=" << muton.fs:exists("{base_lit}") << endl;
+
+            var missing_code = "";
+            try {{
+                muton.fs:read(f3);
+            }} recover (err) {{
+                missing_code = err.code;
+            }}
+            stdout << "missing_code=" << missing_code << endl;
+
+            var arity_code = "";
+            try {{
+                muton.fs:write_atomic(f1);
+            }} recover (err) {{
+                arity_code = err.code;
+            }}
+            stdout << "arity_code=" << arity_code << endl;
+            "#
+        );
+
+        let out = engine.run_interactive(&script).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        let exp_joined = std::path::Path::new("a").join("b.txt");
+        let exp_piped = std::path::Path::new("a").join("b").join("c.mtn");
+        let exp_par = exp_piped.parent().unwrap().to_string_lossy().into_owned();
+        let exp_norm = std::path::Path::new("a").join("c");
+
+        let lines: std::collections::HashMap<&str, &str> = out
+            .stdout
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .collect();
+
+        assert_eq!(lines["joined"], exp_joined.to_string_lossy());
+        assert_eq!(lines["piped"], exp_piped.to_string_lossy());
+        assert_eq!(lines["par"], exp_par);
+        assert_eq!(lines["fname"], "c.mtn");
+        assert_eq!(lines["st"], "c");
+        assert_eq!(lines["ext"], "mtn");
+        assert_eq!(lines["no_ext"], "");
+        assert_eq!(lines["rel_abs"], "false");
+        assert_eq!(lines["base_abs"], "true");
+        assert_eq!(lines["norm"], exp_norm.to_string_lossy());
+
+        assert_eq!(lines["dir_exists"], "true");
+        assert_eq!(lines["is_dir"], "true");
+        assert_eq!(lines["is_file_dir"], "false");
+        assert_eq!(lines["f1_is_file"], "true");
+        assert_eq!(lines["f1_read"], "v2");
+        assert_eq!(lines["entries"], "a.txt,b.txt");
+        assert_eq!(lines["f2_exists"], "false");
+        assert_eq!(lines["f3_read"], "alpha");
+        assert_eq!(lines["f3_exists"], "false");
+        assert_eq!(lines["base_exists"], "false");
+        assert_eq!(lines["missing_code"], "io.not_found");
+        assert_eq!(lines["arity_code"], "call.arity_mismatch");
     }
 }
