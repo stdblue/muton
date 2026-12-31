@@ -51,6 +51,7 @@ Wasm モジュールが以下をエクスポートしている場合、Protobuf 
   - **接続後のライブ伝搬**: `JoinMesh` ストリーム（`MeshEvent.service`）および双方向の `AnnounceService` RPC により、後から追加されたサービスもリアルタイムにゴシップ伝搬
 - どの `mutonse` ノード上でも `import <service_name>;`（または `:services` で一覧確認）するだけで、ローカル・リモートを意識せず透過的に `<service_name>:<func>(args...)` を呼び出せる。
 - プロセスが分離されているため、プラグイン側のタイムアウトや異常終了時にも `mutonse` 本体は安全に動作を継続できる（「よく止まる、すぐ直る」）。
+- 呼び出しには接続から応答までの期限があり、既定は 30 秒。環境変数 `MUTON_CALL_TIMEOUT_MS`（ミリ秒、`0` は無期限）で変えられる。期限切れは `net.timeout`、呼び出し中の切断は `net.response_lost` で、どちらも相手側が処理を終えた可能性がある「結果不明」（[ADR-023](design-decisions.md)）。30 秒を超える処理を行うプラグインを使うときは、期限を延ばす。
 
 ---
 

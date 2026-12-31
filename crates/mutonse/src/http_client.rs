@@ -284,10 +284,20 @@ pub fn send_request(
     })?;
     let _ = stream.flush();
 
-    // 3. Read response headers
+    // 3. Read response headers. Interim 1xx responses (100 Continue, 103 Early Hints) may precede the
+    //    final one even when not asked for (RFC 9110 15.2), so skip them. 101 cannot be followed by
+    //    another HTTP response and is returned as is.
     let mut raw: Vec<u8> = Vec::with_capacity(1024);
     let mut buf = [0u8; 4096];
-    let header_end = loop {
+    let (header_end, status) = loop {
+        if let Some(pos) = find_header_end(&raw) {
+            let status = parse_status_line(header_str(&raw[..pos], url)?, url)?;
+            if (100..200).contains(&status) && status != 101 {
+                raw.drain(..pos + 4);
+                continue;
+            }
+            break (pos, status);
+        }
         check_cancelled(cancel, url)?;
         let budget = remaining_budget(deadline, url)?;
         let poll = if cancel.is_some() {
@@ -306,9 +316,6 @@ pub fn send_request(
             }
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
-                if let Some(pos) = find_header_end(&raw) {
-                    break pos;
-                }
                 if raw.len() > MAX_RESPONSE_BYTES {
                     return Err(RuntimeError::with_code(
                         "net.protocol_error",
@@ -334,15 +341,7 @@ pub fn send_request(
         }
     };
 
-    let header_text = std::str::from_utf8(&raw[..header_end]).map_err(|_| {
-        RuntimeError::with_code(
-            "net.protocol_error",
-            format!("HTTP response headers from '{url}' are not valid UTF-8"),
-        )
-    })?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status = parse_status_line(status_line, url)?;
+    let lines = header_str(&raw[..header_end], url)?.split("\r\n").skip(1);
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
@@ -534,7 +533,17 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_status_line(line: &str, url: &str) -> Result<u16, RuntimeError> {
+fn header_str<'a>(bytes: &'a [u8], url: &str) -> Result<&'a str, RuntimeError> {
+    std::str::from_utf8(bytes).map_err(|_| {
+        RuntimeError::with_code(
+            "net.protocol_error",
+            format!("HTTP response headers from '{url}' are not valid UTF-8"),
+        )
+    })
+}
+
+fn parse_status_line(headers: &str, url: &str) -> Result<u16, RuntimeError> {
+    let line = headers.split("\r\n").next().unwrap_or("");
     let mut parts = line.split_whitespace();
     let version = parts.next().unwrap_or("");
     let code_str = parts.next().unwrap_or("");

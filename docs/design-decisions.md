@@ -1305,16 +1305,18 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   - `muton.http:status(url, timeout_ms) -> integer`（完全応答を受信した全ステータスコードを返却）
   - `muton.http:request(method, url, body, timeout_ms) -> string`
   - `muton.http:is_unknown_outcome(code) -> bool`
+- 最終応答より前に届く `1xx`（`100 Continue`・`103 Early Hints`）は読み飛ばし、最終応答で分類する（RFC 9110 15.2）。`101` だけは後に HTTP 応答が続かないので、そのまま最終応答として扱う。
 - `https://`（TLS）・サーバー・WebSocket は `v0.8.0` の範囲とする。
 
 #### 2.3. gRPC / `mesh.rs` のエラー分類
 - `call_remote_message` / `call_remote_message_blocking` の戻り値を `Result<Value, RuntimeError>` へ変更し、`tonic::Status` を次のように分類する:
   - `Unavailable`（接続フェーズ）→ `net.unreachable`（`retryable: true`）
-  - `Unavailable`（RPC 送信後）→ `net.response_lost`（`retryable: false`）
-  - `DeadlineExceeded` → `net.timeout`（`retryable: false`）
-  - `Cancelled` → `net.cancelled`（`retryable: false`）
+  - RPC 送信後の通信路の障害（`Status` に `source()` がある）と、相手が返した `Unavailable` → `net.response_lost`（`retryable: false`）。呼び出し中に相手のプロセスが落ちると、tonic は `Unavailable` ではなく `Unknown`（`transport error`）などを返す。コードだけでは相手が返したエラーと区別できないので、tonic が通信エラーから作った `Status` にだけ付く `source()` で判定する
+  - `DeadlineExceeded`、または呼び出しの期限切れ → `net.timeout`（`retryable: false`）
+  - `Cancelled`（相手が返したもの）→ `net.cancelled`（`retryable: false`）
   - その他 RPC ステータスエラー → `net.protocol_error` または `remote.error`（`retryable: false`）
   - 応答 `ok: false` → `remote.error`（`retryable: false`）
+- **呼び出しの期限**: 接続から応答までの全体に期限を付ける。既定は 30 秒で、環境変数 `MUTON_CALL_TIMEOUT_MS`（ミリ秒、`0` は無期限）で変えられる。接続が確立する前に切れたら `net.connect_timeout`（`retryable: true`）、その後なら `net.timeout`（結果不明）になる。期限が切れても、相手側の処理が止まるとは限らない。
 
 ### 3. スコープ外
 - 拡張トラックの CSV / TOML / YAML コーデックは別 PR（`v0.3.1` 以降）で実装する。

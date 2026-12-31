@@ -1105,25 +1105,48 @@ pub async fn push_remote_put(
     }
 }
 
-/// Invoke `CallMessage` RPC via the minimal `MutonPlugin` interface
-/// (with automatic fallback to `MutonseMesh` for legacy endpoints).
+/// Default deadline of one `CallMessage` RPC, including connecting (ADR-023 2.3).
+const DEFAULT_CALL_TIMEOUT_MS: u64 = 30_000;
+
+/// Deadline of one `CallMessage` RPC: `MUTON_CALL_TIMEOUT_MS`, or the default when unset.
+/// `0` waits forever.
+fn call_timeout_ms() -> Result<u64, crate::executor::RuntimeError> {
+    match std::env::var("MUTON_CALL_TIMEOUT_MS") {
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CALL_TIMEOUT_MS),
+        other => other.ok().and_then(|v| v.trim().parse().ok()).ok_or_else(|| {
+            crate::executor::RuntimeError::with_code(
+                "type.mismatch",
+                "MUTON_CALL_TIMEOUT_MS must be an integer >= 0 (milliseconds, 0 = no deadline)",
+            )
+        }),
+    }
+}
+
+/// Maps a failed RPC (the connection was already established) to an ADR-023 error code.
+///
+/// A status sent by the peer carries no `source()`; tonic sets one only when it built the status
+/// itself from a transport error. A connection that breaks mid-call surfaces as `Unknown`,
+/// `Internal` or `Cancelled` with a source, so the code alone cannot tell it from a peer's reply.
 fn classify_grpc_status(status: &tonic::Status, endpoint: &str) -> crate::executor::RuntimeError {
+    let transport_failure = std::error::Error::source(status).is_some();
     match status.code() {
         tonic::Code::DeadlineExceeded => crate::http_client::unknown_outcome_error(
             "net.timeout",
             format!("gRPC call to '{endpoint}' timed out: {}", status.message()),
         ),
-        tonic::Code::Cancelled => crate::http_client::unknown_outcome_error(
+        tonic::Code::Cancelled if !transport_failure => crate::http_client::unknown_outcome_error(
             "net.cancelled",
             format!("gRPC call to '{endpoint}' was cancelled: {}", status.message()),
         ),
-        tonic::Code::Unavailable => crate::http_client::unknown_outcome_error(
-            "net.response_lost",
-            format!(
-                "gRPC connection lost during call to '{endpoint}': {}",
-                status.message()
-            ),
-        ),
+        code if transport_failure || code == tonic::Code::Unavailable => {
+            crate::http_client::unknown_outcome_error(
+                "net.response_lost",
+                format!(
+                    "gRPC connection lost during call to '{endpoint}': {}",
+                    status.message()
+                ),
+            )
+        }
         _ => crate::executor::RuntimeError::with_code(
             "remote.error",
             format!("gRPC call to '{endpoint}' failed ({:?}): {}", status.code(), status.message()),
@@ -1131,6 +1154,21 @@ fn classify_grpc_status(status: &tonic::Status, endpoint: &str) -> crate::execut
     }
 }
 
+/// Runs `fut` until `deadline` (`None` = forever); returns `None` when the deadline expires.
+async fn with_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
+/// Invoke `CallMessage` RPC via the minimal `MutonPlugin` interface
+/// (with automatic fallback to `MutonseMesh` for legacy endpoints).
+/// The deadline covers connecting and the RPC; expiring before the connection is established is
+/// `net.connect_timeout` (never sent), afterwards `net.timeout` (outcome unknown).
 pub async fn call_remote_message(
     endpoint: String,
     sender_engine_id: String,
@@ -1145,26 +1183,45 @@ pub async fn call_remote_message(
         args: args.iter().map(value_to_proto).collect(),
     };
 
-    let channel = connect_channel(&endpoint).await.map_err(|e| {
-        crate::executor::RuntimeError::retryable(
-            "net.unreachable",
-            format!("failed to connect to gRPC plugin/peer '{endpoint}': {e}"),
-        )
-    })?;
+    let timeout_ms = call_timeout_ms()?;
+    let deadline = (timeout_ms > 0)
+        .then(|| tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(timeout_ms)))
+        .flatten();
+
+    let channel = with_deadline(deadline, connect_channel(&endpoint))
+        .await
+        .ok_or_else(|| {
+            crate::executor::RuntimeError::retryable(
+                "net.connect_timeout",
+                format!("connecting to gRPC plugin/peer '{endpoint}' timed out after {timeout_ms} ms"),
+            )
+        })?
+        .map_err(|e| {
+            crate::executor::RuntimeError::retryable(
+                "net.unreachable",
+                format!("failed to connect to gRPC plugin/peer '{endpoint}': {e}"),
+            )
+        })?;
     let mut plugin_client = MutonPluginClient::new(channel.clone());
 
-    let resp = match plugin_client.call_message(req.clone()).await {
-        Ok(r) => r.into_inner(),
-        Err(status) if status.code() == tonic::Code::Unimplemented => {
-            let mut mesh_client = MutonseMeshClient::new(channel);
-            mesh_client
-                .call_message(req)
-                .await
-                .map_err(|e| classify_grpc_status(&e, &endpoint))?
-                .into_inner()
+    let rpc = async {
+        match plugin_client.call_message(req.clone()).await {
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                MutonseMeshClient::new(channel).call_message(req).await
+            }
+            other => other,
         }
-        Err(e) => return Err(classify_grpc_status(&e, &endpoint)),
     };
+    let resp = with_deadline(deadline, rpc)
+        .await
+        .ok_or_else(|| {
+            crate::http_client::unknown_outcome_error(
+                "net.timeout",
+                format!("gRPC call to '{endpoint}' got no response within {timeout_ms} ms"),
+            )
+        })?
+        .map_err(|e| classify_grpc_status(&e, &endpoint))?
+        .into_inner();
 
     if resp.ok {
         Ok(resp
