@@ -117,4 +117,27 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 
 - **リクエスト**: `get(url, timeout_ms)`, `post(url, body, timeout_ms)`, `status(url, timeout_ms)`, `request(method, url, body, timeout_ms)`
 - **結果判定補助**: `is_unknown_outcome(err_code)`（`"net.timeout"`, `"net.response_lost"`, `"net.cancelled"` で `true`）
-- **エラー分類**: 未到達 `net.unreachable`・接続タイムアウト `net.connect_timeout`（`retryable: true`）／ 送信後タイムアウト `net.timeout`・応答途絶 `net.response_lost`・キャンセル `net.cancelled`（`retryable: false`、結果不明）／ 非 `2xx` 応答 `http.status`・gRPC `ok: false` `remote.error`（`retryable: false`、確定失敗）
+- **期限**: `timeout_ms` は接続から本文の受信完了までの合計時間。`muton.net:within` の中では、残り時間と短いほうが使われる
+- **エラー分類**: 未到達 `net.unreachable`・接続タイムアウト `net.connect_timeout`（`retryable: true`）／ 送信後タイムアウト `net.timeout`・応答途絶 `net.response_lost`（`retryable: true`、結果不明）・キャンセル `net.cancelled`（`retryable: false`、結果不明）／ 非 `2xx` 応答 `http.status`・gRPC `ok: false` `remote.error`（`retryable: true`、確定失敗）
+
+### `muton.net`（通信の期限 — [ADR-024](design-decisions.md)、`v0.3.1`）
+- **`within(ms, f)`**: 引数のない関数 `f` を実行して、その戻り値を返す。`f` の実行中に行う通信（gRPC プラグイン・リモートの呼び出しと `muton.http`）は、合わせて `ms` ミリ秒以内に終わらなければ `net.timeout`（接続前なら `net.connect_timeout`）で止まる。
+  - `f` から呼んだ `func` の中の通信にも効く。入れ子にした場合や、`muton.http` の `timeout_ms`・`MUTON_CALL_TIMEOUT_MS` と重なる場合は、最も短いものが効く。
+  - 外側の `retry(N)` は、期限切れの通信を再試行する。応答待ち中に切れた通信（`net.timeout`）は相手が処理済みのことがあり、二重に実行されうる（[ADR-023](design-decisions.md) 2.1）。同じ試行で先に成功した通信も再送されるので、避けたいときは `retry` を分ける（[ADR-024](design-decisions.md) 4 章）。
+  - 止めるのは通信の待ち時間だけで、`f` の中の計算は打ち切らない。
+
+```muton
+import muton.net;
+import ext.curl;
+
+var url = "https://example.com/pay";
+var body = "100";
+try {
+    var res = muton.net:within(5000, func [url, body]() {
+        return ext.curl:post(url, body);
+    });
+    stdout << res;
+} recover (e) {
+    stdout << e.code;   // 間に合わなければ net.timeout（結果不明）
+}
+```

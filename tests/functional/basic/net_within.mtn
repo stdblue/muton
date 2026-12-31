@@ -1,0 +1,23 @@
+// 目的: muton.net:within が渡した関数の値を返し、引数の誤りを止めること（ADR-024、通信はしない）
+import muton.net;
+
+func answer() { return 42; }
+
+var base = 10;
+stdout << muton.net:within(1000, func [base]() { return base + 1; }) << "\n";
+stdout << muton.net:within(1000, answer) << "\n";
+stdout << (1000 >> muton.net:within(answer)) << "\n";
+
+// 計算は打ち切らない
+stdout << muton.net:within(1, func () {
+    var n = 0;
+    while (n < 20000) { n += 1; }
+    return n;
+}) << "\n";
+
+try { muton.net:within(0, answer); } recover (e) { stdout << e.code << "\n"; }
+try { muton.net:within("1000", answer); } recover (e) { stdout << e.code << "\n"; }
+try { muton.net:within(1000, 5); } recover (e) { stdout << e.code << "\n"; }
+try { muton.net:within(1000); } recover (e) { stdout << e.code << "\n"; }
+try { muton.net:without(1000, answer); } recover (e) { stdout << e.code << "\n"; }
+try { muton.net:within(1000, func () { bail 3, "stop"; }); } recover (e) { stdout << e.code << " " << e.user_code << "\n"; }

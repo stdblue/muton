@@ -1286,15 +1286,20 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 | :--- | :--- | :--- | :--- |
 | `net.unreachable` | **`true`** | 確定未実行（一時障害） | DNS 失敗・接続拒否など、リクエスト送信前に到達不可 |
 | `net.connect_timeout` | **`true`** | 確定未実行（一時障害） | TCP 接続確立前にタイムアウト（未送信が確定） |
-| `net.timeout` | **`false`** | **結果不明** | リクエスト送信後に応答待ちタイムアウト（相手側実行済みの可能性あり） |
-| `net.response_lost` | **`false`** | **結果不明** | リクエスト送信後の切断・リセット・本文途中終了（相手側実行済みの可能性あり） |
+| `net.timeout` | **`true`** | **結果不明** | リクエスト送信後に応答待ちタイムアウト（相手側実行済みの可能性あり） |
+| `net.response_lost` | **`true`** | **結果不明** | リクエスト送信後の切断・リセット・本文途中終了（相手側実行済みの可能性あり） |
 | `net.cancelled` | **`false`** | **結果不明** | 開始後にキャンセル（送信後は相手側実行済みの可能性あり） |
 | `net.protocol_error` | `false` | 確定失敗（ローカル/規約） | 不正 URL・未対応スキーム（`https://` は `v0.8.0` 予定）・不正 HTTP 応答 |
-| `http.status` | `false` | 確定失敗（相手処理） | 完全な HTTP 応答を受信し、ステータスが非 `2xx`（`4xx` / `5xx`） |
-| `remote.error` | `false` | 確定失敗（相手処理） | gRPC ピア／プラグインが `ok: false` を返却 |
+| `http.status` | **`true`** | 確定失敗（相手処理） | 完全な HTTP 応答を受信し、ステータスが非 `2xx`（`4xx` / `5xx`） |
+| `remote.error` | **`true`** | 確定失敗（相手処理） | gRPC ピア／プラグインが `ok: false` を返却 |
 
-- **「結果不明」は `retryable = false` とする**: 相手側が既に副作用を実行している可能性があるため、`retry(N)` で暗黙に二重実行させない。再送の可否（冪等性・要求 ID 照合）は呼び出し元が判断する。
-- **「結果不明」の `err.hint`**: `"outcome unknown: server may have executed the request; verify state or resend explicitly"` を付与する。
+- **応答待ち中の `net.timeout` と `net.response_lost` も `retryable = true` とする（うぇね決定 2026-12-31、当初の `false` から変更）**: `retry(3)` は書いたとおり 3 回動く。相手側が処理を終えていても再送するので、**同じ処理が二重に実行されることがある**。二重に実行されて困る通信は、書き手が次のように防ぐ。
+  - `retry` に入れず、`try` / `recover` で受けて `muton.http:is_unknown_outcome(e.code)` で結果不明かどうかを判定し、相手の状態を確かめてから再送を決める。
+  - 要求 ID を送るなど、相手側で重複を判別できる通信にしたうえで `retry` を使う。
+- **相手が失敗を返した場合（`http.status`・`remote.error`）も `retryable = true` とする（うぇね決定 2026-12-31）**: `503` のような一時的な失敗から回復できる。`404` のように繰り返しても直らない失敗も、書いたとおり `N` 回送る。
+  - 相手側の `muton` で起きた `bail` や型エラーも、呼び出し元には `remote.error` として届くので、再試行の対象になる。`err.user_code` は `-1` で、相手側のコードや種類は `err.message` の文字列にしか残らない。手元で起きた `bail`・型・計算・契約のエラーは中断を命じるものなので、これまでどおり 1 回で止まる。
+- **`net.cancelled` は `retryable = false` のまま**: キャンセルは意図した中断なので、`retry(N)` で自動的にやり直さない。
+- **「結果不明」の `err.hint`**: `"outcome unknown: the server may have executed the request, so sending it again may repeat it"` を付与する。
 - `muton.http:is_unknown_outcome(code)` で `net.timeout` / `net.response_lost` / `net.cancelled` を判定できる。
 
 #### 2.2. 最小 `muton.http` ネイティブクライアント（第 3 層）
@@ -1311,11 +1316,11 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 #### 2.3. gRPC / `mesh.rs` のエラー分類
 - `call_remote_message` / `call_remote_message_blocking` の戻り値を `Result<Value, RuntimeError>` へ変更し、`tonic::Status` を次のように分類する:
   - `Unavailable`（接続フェーズ）→ `net.unreachable`（`retryable: true`）
-  - RPC 送信後の通信路の障害（`Status` に `source()` がある）と、相手が返した `Unavailable` → `net.response_lost`（`retryable: false`）。呼び出し中に相手のプロセスが落ちると、tonic は `Unavailable` ではなく `Unknown`（`transport error`）などを返す。コードだけでは相手が返したエラーと区別できないので、tonic が通信エラーから作った `Status` にだけ付く `source()` で判定する
-  - `DeadlineExceeded`、または任意の上限の超過 → `net.timeout`（`retryable: false`）
+  - RPC 送信後の通信路の障害（`Status` に `source()` がある）と、相手が返した `Unavailable` → `net.response_lost`（`retryable: true`）。呼び出し中に相手のプロセスが落ちると、tonic は `Unavailable` ではなく `Unknown`（`transport error`）などを返す。コードだけでは相手が返したエラーと区別できないので、tonic が通信エラーから作った `Status` にだけ付く `source()` で判定する
+  - `DeadlineExceeded`、または任意の上限の超過 → `net.timeout`（`retryable: true`）
   - `Cancelled`（相手が返したもの）→ `net.cancelled`（`retryable: false`）
-  - その他 RPC ステータスエラー → `net.protocol_error` または `remote.error`（`retryable: false`）
-  - 応答 `ok: false` → `remote.error`（`retryable: false`）
+  - その他 RPC ステータスエラー → `remote.error`（`retryable: true`）
+  - 応答 `ok: false` → `remote.error`（`retryable: true`）
 - **待ち方（うぇね決定 2026-12-31）**: 相手が生きている間は待ち、合計時間の期限は既定で設けない。長い処理を途中で打ち切らずに、停止した相手を見つけるため。
   - **生存確認**: 応答を待つ間、10 秒ごとに同じ接続で標準のヘルスチェック（`grpc.health.v1.Health/Check`）を呼ぶ。20 秒以内に何らかの応答があれば生きていると見なす。未実装のプラグインが返す `UNIMPLEMENTED` も応答なので、プラグイン側の対応は要らない。応答がなければ `net.response_lost`（結果不明）。
   - **HTTP/2 の PING を使わない理由**: gRPC サーバーは、呼び出し中に 5 分より短い間隔で PING が続くと、既定では接続を切る。標準設定の Python（grpcio）サーバーに 10 秒間隔で送ると、40 秒で `Too many pings` として切断された。
@@ -1327,3 +1332,49 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 ### 3. スコープ外
 - 拡張トラックの CSV / TOML / YAML コーデックは別 PR（`v0.3.1` 以降）で実装する。
 - 複数エンジンの起動・再起動を伴う要求 ID の耐久確定（二重確定防止）は `v0.7.0` で検証する。
+
+## ADR-024: 通信の期限をスクリプトから指定する `muton.net:within`
+
+- **状態**: 採用（うぇね決定 2026-12-31）
+- **対象バージョン**: `v0.3.1`
+- **関連**: ADR-014（実行の監視とキャンセル）、ADR-020（引数位置のラムダ）、ADR-023（通信結果の分類と待ち方）
+
+### 1. 背景・課題（Context）
+
+ADR-023 により、gRPC プラグインとリモートの呼び出しは、相手が生きている間は待ち続ける。合計時間に上限を付ける手段は環境変数 `MUTON_CALL_TIMEOUT_MS` だけで、プロセス全体に効くため、スクリプトから呼び出しごとに変えられない。
+
+### 2. 決定（Decision）
+
+- **`muton.net:within(ms, f)`** を追加する。`f` は引数のない callable（ラムダまたは名前付き `func`）で、`within` は `f` の戻り値をそのまま返す。新しい構文は足さない。
+- **対象**: `f` の実行中に行う通信すべて（gRPC プラグイン・リモートの呼び出し、`muton.http`）。`f` から呼んだ `func` の中の通信も含む。`ms` は 1 回ごとの時間ではなく、全体で共有する合計時間である。
+- **重なったとき**: 入れ子の `within`、`muton.http` の `timeout_ms`、`MUTON_CALL_TIMEOUT_MS` のうち、最も短いものが効く。内側で延ばすことはできない。
+- **超過したとき**: 分類は ADR-023 のまま。送信後は `net.timeout`（結果不明、`retryable: true`）、接続前は `net.connect_timeout`（`retryable: true`）。
+- **計算は打ち切らない**: 時間を過ぎても、通信をしていなければ `f` は最後まで実行される。計算を含む中断は `v0.6.0` のキャンセル（ADR-014）で扱う。
+- **並列実行**: 期限はセルの実行に結び付き、並列に動く他のブロックには影響しない。`within` は共有状態を持たないので、依存辺を増やさない。`f` の読み書きは、`muton.array` のコールバックと同じく呼び出し元ブロックの `[in]` / `[out]` に入る。
+- **引数の検査**: `ms` が 1 以上の整数でない、または第 2 引数が callable でなければ `type.mismatch`。
+
+### 3. 採用しなかった案
+
+- **`try` / `retry(N)` に付ける `timeout(ミリ秒)` 構文**: 言語が濁るため採用しない。
+  - ブロックに付くのに通信しか止まらず、名前と意味がずれる。
+  - 計算も止める `v0.6.0` の実行タイムアウト（ADR-014）と、語が衝突する。
+  - `{}` はメモリバウンダリーであり、通信の待ち時間はメモリの性質ではない。
+  - 特定の位置でだけ特別になる語が、文法で初めて必要になる。
+- **期限をプラグインの引数で渡す**: プラグイン自身の引数と混ざる。省略可能な引数は ADR-012 で採用していない。
+- **`set_timeout` のような設定関数**: 全体の状態を書き換えるため、並列に動くブロック同士で影響し合う。
+- **ファイルヘッダー `//! muton:`**: ファイル単位でしか変えられない。
+
+### 4. 残る注意点
+
+- 期限は、呼び出した `func` の中へ暗黙に伝わる。`func` だけを読んでも、期限があるかどうかは分からない。
+- `retry(N)` の中に置くと、試行ごとに新しい期限が始まる。
+- **`retry(N)` は書いたとおり `N` 回まで動く（うぇね決定 2026-12-31）**: 期限が切れて送らなかった通信（`net.connect_timeout`）は再試行の対象であり、`within` の期限が原因でも変えない。試行はブロックの先頭からやり直すので、同じ試行の中で先に成功した通信も再送される。避けたいときは、書き手が次のどちらかで防ぐ。
+  - **`retry` を分ける（推奨、うぇね決定 2026-12-31）**: 通信ごとに別の `retry` に入れる。先の通信の結果は確定しているので、後の `retry` は繰り返さない。まとめて書くと `recover` も通信ごとの条件で分けて書くことになるため、再送を気にしない場合でも分けることを推奨する。まとめて書くことは禁止せず、警告も出さない。
+  - **`retry` の外に残る印で判定する**: `muton.fs:write` で書いたファイルなどは、ロールバックで消えない（ADR-019）。`retry` の中で書き換えた変数は、失敗のたびに実行前の値へ戻るので、印に使えない。
+
+  ```muton
+  // 通信ごとに retry を分ける。先に成功した送信を繰り返さない
+  var receipt = "";
+  retry(3) { receipt = muton.net:within(5000, func () { return pay(); }); }
+  retry(3) { muton.net:within(5000, func [receipt]() { return notify(receipt); }); }
+  ```
