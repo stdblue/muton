@@ -1305,16 +1305,24 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
   - `muton.http:status(url, timeout_ms) -> integer`（完全応答を受信した全ステータスコードを返却）
   - `muton.http:request(method, url, body, timeout_ms) -> string`
   - `muton.http:is_unknown_outcome(code) -> bool`
+- 最終応答より前に届く `1xx`（`100 Continue`・`103 Early Hints`）は読み飛ばし、最終応答で分類する（RFC 9110 15.2）。`101` だけは後に HTTP 応答が続かないので、そのまま最終応答として扱う。
 - `https://`（TLS）・サーバー・WebSocket は `v0.8.0` の範囲とする。
 
 #### 2.3. gRPC / `mesh.rs` のエラー分類
 - `call_remote_message` / `call_remote_message_blocking` の戻り値を `Result<Value, RuntimeError>` へ変更し、`tonic::Status` を次のように分類する:
   - `Unavailable`（接続フェーズ）→ `net.unreachable`（`retryable: true`）
-  - `Unavailable`（RPC 送信後）→ `net.response_lost`（`retryable: false`）
-  - `DeadlineExceeded` → `net.timeout`（`retryable: false`）
-  - `Cancelled` → `net.cancelled`（`retryable: false`）
+  - RPC 送信後の通信路の障害（`Status` に `source()` がある）と、相手が返した `Unavailable` → `net.response_lost`（`retryable: false`）。呼び出し中に相手のプロセスが落ちると、tonic は `Unavailable` ではなく `Unknown`（`transport error`）などを返す。コードだけでは相手が返したエラーと区別できないので、tonic が通信エラーから作った `Status` にだけ付く `source()` で判定する
+  - `DeadlineExceeded`、または任意の上限の超過 → `net.timeout`（`retryable: false`）
+  - `Cancelled`（相手が返したもの）→ `net.cancelled`（`retryable: false`）
   - その他 RPC ステータスエラー → `net.protocol_error` または `remote.error`（`retryable: false`）
   - 応答 `ok: false` → `remote.error`（`retryable: false`）
+- **待ち方（うぇね決定 2026-12-31）**: 相手が生きている間は待ち、合計時間の期限は既定で設けない。長い処理を途中で打ち切らずに、停止した相手を見つけるため。
+  - **生存確認**: 応答を待つ間、10 秒ごとに同じ接続で標準のヘルスチェック（`grpc.health.v1.Health/Check`）を呼ぶ。20 秒以内に何らかの応答があれば生きていると見なす。未実装のプラグインが返す `UNIMPLEMENTED` も応答なので、プラグイン側の対応は要らない。応答がなければ `net.response_lost`（結果不明）。
+  - **HTTP/2 の PING を使わない理由**: gRPC サーバーは、呼び出し中に 5 分より短い間隔で PING が続くと、既定では接続を切る。標準設定の Python（grpcio）サーバーに 10 秒間隔で送ると、40 秒で `Too many pings` として切断された。
+  - **接続**: 20 秒以内に確立しなければ `net.connect_timeout`（`retryable: true`）。
+  - **任意の上限**: 環境変数 `MUTON_CALL_TIMEOUT_MS`（ミリ秒、未設定と `0` は上限なし）で、接続から応答までの合計時間に上限を付けられる。超えたら `net.timeout`（結果不明）。相手側の処理が止まるとは限らない。
+  - **限界**: 生存確認には答えるのに処理が終わらない相手は、上限を付けないと検出できない。逆に、処理が通信用のスレッドをすべて占有して生存確認に答えられないプラグインは、正常でも切断と判定される。
+- `muton.http` は、呼び出しごとに指定する `timeout_ms` を合計時間のまま使う。少しずつ送り続ける相手にも必ず期限が効く。
 
 ### 3. スコープ外
 - 拡張トラックの CSV / TOML / YAML コーデックは別 PR（`v0.3.1` 以降）で実装する。
