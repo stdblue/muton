@@ -318,7 +318,7 @@ var port = muton.env:get("PORT")
 ### 5.4 メッセージングと `func`（ファンクタ）
 - 任意のメモリ空間（オブジェクト）に対し `<target>:<func_name>` / `<target>:<func_name>(args...)` でメッセージ送信できる。
 - **`func` 定義の 2 形態と名前解決（内→外の 2 段階解決）**:
-  1. **バウンダリー内定義（固有メソッド）**: `SampleA { var num = 0; func Count { return num; } }` — `SampleA` 内の `private` 変数にもアクセス可能。本体の自由変数は定義位置から 3 章「名前の配置と解決順」の順（自身のメンバー → ファイルバウンダリー → ローカルバウンダリー）で解決する。
+  1. **バウンダリー内定義（固有メソッド）**: `SampleA { var num = 0; func Count { return num; } }` — `SampleA` 内の `private` 変数にもアクセス可能。本体の自由変数および短い名前の `func` 呼び出しは定義位置から 3 章「名前の配置と解決順」の順（自身のメンバー → ファイルバウンダリー → ローカルバウンダリー）で解決する。
   2. **独立定義（汎用・ライブラリ拡張の主軸）**: `func Count<T> { return T.count; }` — 元のオブジェクトを拡張せずに適用でき、`protected` なリモートオブジェクト（`mutonse.<id>.SampleB:Count`）にもそのまま使える。
 - **戻り値 `return expr;`**: `func` やパイプライン `recover` ブロックから単一値を返す記法はすべて `return expr;` に統一されています（`stdout << SampleA:Count;` のようにストリーム連携可能）。関数およびパイプライン `recover` ブロックの外で `return` を記述すると構文エラー（Fail-Fast）になります。
 - **固定長引数への統一（[ADR-012](design-decisions.md)）**: `func` の仮引数はすべて固定長であり、デフォルト引数・可変長引数・名前付き引数構文は持ちません（引数個数の不一致は即 Fail-Fast）。多数のオプションを扱う場合は、オプション用メモリバウンダリー（`contract` による必須検証 ＋ `v0.2.1` `Clonable` `:clone` ＋ `muton.collection` の `get_or`）または `snake_case` の別メッセージ名で表現します。

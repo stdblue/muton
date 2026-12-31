@@ -752,6 +752,21 @@ impl Parser {
 
         match &self.peek().kind {
             TokenKind::KwUse => self.parse_use(),
+            TokenKind::KwFunc => {
+                let kw = self.peek().clone();
+                if Self::is_ident_like(&self.peek_nth(1).kind)
+                    || self.peek_nth(1).kind.type_keyword_name().is_some()
+                {
+                    return Err(ParseError {
+                        message: "nested named 'func' declarations are not allowed inside a block or function".to_string(),
+                        span: kw.span,
+                    });
+                }
+                return Err(ParseError {
+                    message: "lambda expressions are only allowed in call argument positions (ADR-020)".to_string(),
+                    span: kw.span,
+                });
+            }
             TokenKind::KwImport => {
                 let tok = self.peek().clone();
                 Err(ParseError {
