@@ -28,6 +28,7 @@ impl NativeRegistry {
     pub fn with_builtins() -> Self {
         let mut reg = Self::default();
         register_fs_builtins(&mut reg);
+        register_path_builtins(&mut reg);
         register_json_builtins(&mut reg);
         register_str_builtins(&mut reg);
         register_math_builtins(&mut reg);
@@ -50,40 +51,281 @@ impl NativeRegistry {
     }
 }
 
+fn map_io_error(op: &str, path: &str, err: std::io::Error) -> RuntimeError {
+    let code = match err.kind() {
+        std::io::ErrorKind::NotFound => "io.not_found",
+        std::io::ErrorKind::PermissionDenied => "io.permission_denied",
+        std::io::ErrorKind::AlreadyExists => "io.already_exists",
+        _ => "io.error",
+    };
+    RuntimeError::with_code(code, format!("{op}('{path}') failed: {err}"))
+}
+
+fn check_arity(fn_name: &str, args: &[Value], expected: usize) -> Result<(), RuntimeError> {
+    if args.len() != expected {
+        Err(RuntimeError::with_code(
+            "call.arity_mismatch",
+            format!("{fn_name} expects {expected} argument(s), got {}", args.len()),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn register_fs_builtins(reg: &mut NativeRegistry) {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     // muton.fs:exists(path) -> bool
     reg.register("muton.fs", "exists", |args| {
+        check_arity("muton.fs:exists", args, 1)?;
         let path = expect_str_arg("muton.fs:exists", args, 0)?;
         Ok(Value::Bool(std::path::Path::new(path).exists()))
     });
 
+    // muton.fs:is_file(path) -> bool
+    reg.register("muton.fs", "is_file", |args| {
+        check_arity("muton.fs:is_file", args, 1)?;
+        let path = expect_str_arg("muton.fs:is_file", args, 0)?;
+        Ok(Value::Bool(std::path::Path::new(path).is_file()))
+    });
+
+    // muton.fs:is_dir(path) -> bool
+    reg.register("muton.fs", "is_dir", |args| {
+        check_arity("muton.fs:is_dir", args, 1)?;
+        let path = expect_str_arg("muton.fs:is_dir", args, 0)?;
+        Ok(Value::Bool(std::path::Path::new(path).is_dir()))
+    });
+
     // muton.fs:read(path) -> string
     reg.register("muton.fs", "read", |args| {
+        check_arity("muton.fs:read", args, 1)?;
         let path = expect_str_arg("muton.fs:read", args, 0)?;
-        let content = fs::read_to_string(path).map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                "io.not_found"
-            } else {
-                "io.error"
-            };
-            RuntimeError::with_code(code, format!("muton.fs:read('{path}') failed: {e}"))
-        })?;
+        let content = fs::read_to_string(path).map_err(|e| map_io_error("muton.fs:read", path, e))?;
         Ok(Value::str(content))
     });
 
     // muton.fs:write(path, content) -> bool
     reg.register("muton.fs", "write", |args| {
+        check_arity("muton.fs:write", args, 2)?;
         let path = expect_str_arg("muton.fs:write", args, 0)?;
         let content = expect_str_arg("muton.fs:write", args, 1)?;
-        fs::write(path, content).map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                "io.not_found"
-            } else {
-                "io.error"
-            };
-            RuntimeError::with_code(code, format!("muton.fs:write('{path}') failed: {e}"))
-        })?;
+        fs::write(path, content).map_err(|e| map_io_error("muton.fs:write", path, e))?;
         Ok(Value::Bool(true))
+    });
+
+    // muton.fs:write_atomic(path, content) -> bool
+    // Writes to a sibling temporary file, fsyncs, then atomically renames over `path`.
+    reg.register("muton.fs", "write_atomic", |args| {
+        use std::io::Write;
+        check_arity("muton.fs:write_atomic", args, 2)?;
+        let path_str = expect_str_arg("muton.fs:write_atomic", args, 0)?;
+        let content = expect_str_arg("muton.fs:write_atomic", args, 1)?;
+        let target = std::path::Path::new(path_str);
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                RuntimeError::with_code(
+                    "io.error",
+                    format!("muton.fs:write_atomic('{path_str}'): target has no valid file name"),
+                )
+            })?;
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.muton-tmp-{}-{seq}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, target)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(map_io_error("muton.fs:write_atomic", path_str, e));
+        }
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:rename(from, to) -> bool
+    reg.register("muton.fs", "rename", |args| {
+        check_arity("muton.fs:rename", args, 2)?;
+        let from = expect_str_arg("muton.fs:rename", args, 0)?;
+        let to = expect_str_arg("muton.fs:rename", args, 1)?;
+        fs::rename(from, to).map_err(|e| map_io_error("muton.fs:rename", from, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:remove(path) -> bool
+    reg.register("muton.fs", "remove", |args| {
+        check_arity("muton.fs:remove", args, 1)?;
+        let path = expect_str_arg("muton.fs:remove", args, 0)?;
+        fs::remove_file(path).map_err(|e| map_io_error("muton.fs:remove", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:remove_dir_all(path) -> bool
+    reg.register("muton.fs", "remove_dir_all", |args| {
+        check_arity("muton.fs:remove_dir_all", args, 1)?;
+        let path = expect_str_arg("muton.fs:remove_dir_all", args, 0)?;
+        fs::remove_dir_all(path).map_err(|e| map_io_error("muton.fs:remove_dir_all", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:mkdir_all(path) -> bool
+    reg.register("muton.fs", "mkdir_all", |args| {
+        check_arity("muton.fs:mkdir_all", args, 1)?;
+        let path = expect_str_arg("muton.fs:mkdir_all", args, 0)?;
+        fs::create_dir_all(path).map_err(|e| map_io_error("muton.fs:mkdir_all", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:list_dir(path) -> array (sorted entry names)
+    reg.register("muton.fs", "list_dir", |args| {
+        check_arity("muton.fs:list_dir", args, 1)?;
+        let path = expect_str_arg("muton.fs:list_dir", args, 0)?;
+        let iter = fs::read_dir(path).map_err(|e| map_io_error("muton.fs:list_dir", path, e))?;
+        let mut names = Vec::new();
+        for entry in iter {
+            let entry = entry.map_err(|e| map_io_error("muton.fs:list_dir", path, e))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(Value::array(names.into_iter().map(Value::str).collect()))
+    });
+}
+
+fn normalize_path_lexical(raw: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = out.components().next_back() {
+                    match last {
+                        Component::Normal(_) => {
+                            out.pop();
+                        }
+                        Component::RootDir | Component::Prefix(_) => {}
+                        Component::ParentDir | Component::CurDir => out.push(comp.as_os_str()),
+                    }
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        out.to_string_lossy().into_owned()
+    }
+}
+
+fn register_path_builtins(reg: &mut NativeRegistry) {
+    // muton.path:join(base, child) -> string
+    reg.register("muton.path", "join", |args| {
+        check_arity("muton.path:join", args, 2)?;
+        let base = expect_str_arg("muton.path:join", args, 0)?;
+        let child = expect_str_arg("muton.path:join", args, 1)?;
+        let joined = std::path::Path::new(base).join(child);
+        Ok(Value::str(joined.to_string_lossy().into_owned()))
+    });
+
+    // muton.path:join_all(parts_array) -> string
+    reg.register("muton.path", "join_all", |args| {
+        check_arity("muton.path:join_all", args, 1)?;
+        let items = match &args[0] {
+            Value::Array(arr) => arr,
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.path:join_all: argument 1 must be array, got {other:?}"),
+                ));
+            }
+        };
+        let mut out = std::path::PathBuf::new();
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                Value::String(s) => out.push(s.as_str()),
+                other => {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "muton.path:join_all: element {i} must be string, got {other:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(Value::str(out.to_string_lossy().into_owned()))
+    });
+
+    // muton.path:parent(path) -> string ("" if none)
+    reg.register("muton.path", "parent", |args| {
+        check_arity("muton.path:parent", args, 1)?;
+        let p = expect_str_arg("muton.path:parent", args, 0)?;
+        let res = std::path::Path::new(p)
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:file_name(path) -> string ("" if none)
+    reg.register("muton.path", "file_name", |args| {
+        check_arity("muton.path:file_name", args, 1)?;
+        let p = expect_str_arg("muton.path:file_name", args, 0)?;
+        let res = std::path::Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:stem(path) -> string ("" if none)
+    reg.register("muton.path", "stem", |args| {
+        check_arity("muton.path:stem", args, 1)?;
+        let p = expect_str_arg("muton.path:stem", args, 0)?;
+        let res = std::path::Path::new(p)
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:extension(path) -> string ("" if none)
+    reg.register("muton.path", "extension", |args| {
+        check_arity("muton.path:extension", args, 1)?;
+        let p = expect_str_arg("muton.path:extension", args, 0)?;
+        let res = std::path::Path::new(p)
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:is_abs(path) -> bool
+    reg.register("muton.path", "is_abs", |args| {
+        check_arity("muton.path:is_abs", args, 1)?;
+        let p = expect_str_arg("muton.path:is_abs", args, 0)?;
+        Ok(Value::Bool(std::path::Path::new(p).is_absolute()))
+    });
+
+    // muton.path:normalize(path) -> string
+    reg.register("muton.path", "normalize", |args| {
+        check_arity("muton.path:normalize", args, 1)?;
+        let p = expect_str_arg("muton.path:normalize", args, 0)?;
+        Ok(Value::str(normalize_path_lexical(p)))
     });
 }
 

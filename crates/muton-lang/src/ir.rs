@@ -3022,7 +3022,7 @@ fn is_pure_readonly_message(
 ) -> bool {
     if matches!(
         target_path,
-        "muton.math" | "muton.str" | "muton.array" | "muton.time" | "muton.env" | "muton.net"
+        "muton.math" | "muton.str" | "muton.array" | "muton.time" | "muton.env" | "muton.net" | "muton.path"
     ) {
         return true;
     }

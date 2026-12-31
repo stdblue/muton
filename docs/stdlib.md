@@ -73,9 +73,16 @@
   - `stdin:lines` — 入力の残り全行を改行付き `string` の `array` として返す（`foreach (var line in stdin:lines)` 対応）。
 
 ### `muton.fs`
-- `muton.fs:exists(path) -> bool`
-- `muton.fs:read(path) -> string`
-- `muton.fs:write(path, content) -> bool`
+外部 I/O であり、ロールバック時には取り消されません（[ADR-019](design-decisions.md)）。
+- **判定**: `exists(path) -> bool`, `is_file(path) -> bool`, `is_dir(path) -> bool`
+- **読み書き**: `read(path) -> string`, `write(path, content) -> bool`, `write_atomic(path, content) -> bool`（同一ディレクトリの一時ファイル書き込み＋`sync_all`＋`rename`）
+- **ディレクトリ・操作**: `mkdir_all(path) -> bool`, `list_dir(path) -> array`（ソート済みエントリ名一覧）, `rename(from, to) -> bool`, `remove(path) -> bool`, `remove_dir_all(path) -> bool`
+- **エラーコード**: `io.not_found` / `io.permission_denied` / `io.already_exists` / `io.error`
+
+### `muton.path`（純粋パス操作・I/O なし）
+- `join(base, child) -> string`, `join_all(parts_array) -> string`
+- `parent(path) -> string`, `file_name(path) -> string`, `stem(path) -> string`, `extension(path) -> string`（該当なしは `""`）
+- `is_abs(path) -> bool`, `normalize(path) -> string`（`.` / `..` を字句解決）
 
 ### `muton.str`（`crates/muton-str` — SIMD・キャッシュ正規表現）
 Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)$ 正規表現＋文字列ライブラリ（`>>` スレッドファースト対応）。
