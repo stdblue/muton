@@ -481,7 +481,7 @@ struct SavedCallState {
     prev_arg_mutated: Vec<String>,
     prev_arg_deleted: Vec<String>,
     prev_name_map: HashMap<String, String>,
-    prev_external_name_map: Option<HashMap<String, String>>,
+    prev_external_name_map: Option<std::rc::Rc<HashMap<String, String>>>,
     prev_ext_map_valid: bool,
     prev_type_constraints: HashMap<String, String>,
     prev_in_func: bool,
@@ -506,7 +506,7 @@ struct RollbackSnapshot {
     frozen_changed: bool,
     const_paths: BTreeSet<String>,
     name_map: HashMap<String, String>,
-    external_name_map: HashMap<String, String>,
+    external_name_map: std::rc::Rc<HashMap<String, String>>,
     ext_map_valid: bool,
     type_constraints: HashMap<String, String>,
     in_func: bool,
@@ -608,10 +608,19 @@ enum LoopKind<'a> {
 }
 
 fn drain_arg_map(map: &mut BTreeMap<String, Value>) -> Vec<(String, Value)> {
+    if map.is_empty() {
+        return Vec::new();
+    }
     let keys: Vec<String> = map
-        .range(ARG_RANGE_START.to_string()..ARG_RANGE_END.to_string())
+        .range::<str, _>((
+            std::ops::Bound::Included(ARG_RANGE_START),
+            std::ops::Bound::Excluded(ARG_RANGE_END),
+        ))
         .map(|(k, _)| k.clone())
         .collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(keys.len());
     for k in keys {
         if let Some(v) = map.remove(&k) {
@@ -622,8 +631,14 @@ fn drain_arg_map(map: &mut BTreeMap<String, Value>) -> Vec<(String, Value)> {
 }
 
 fn drain_arg_set(set: &mut BTreeSet<String>) -> Vec<String> {
+    if set.is_empty() {
+        return Vec::new();
+    }
     let keys: Vec<String> = set
-        .range(ARG_RANGE_START.to_string()..ARG_RANGE_END.to_string())
+        .range::<str, _>((
+            std::ops::Bound::Included(ARG_RANGE_START),
+            std::ops::Bound::Excluded(ARG_RANGE_END),
+        ))
         .cloned()
         .collect();
     for k in &keys {
@@ -661,7 +676,10 @@ fn keep_ns_set(set: &mut BTreeSet<String>, drained: &mut Vec<String>, ns: &str) 
 }
 
 fn take_ns_entries(map: &BTreeMap<String, Value>, ns: &str) -> Vec<(String, Value)> {
-    map.range(ns.to_string()..)
+    if map.is_empty() {
+        return Vec::new();
+    }
+    map.range::<str, _>((std::ops::Bound::Included(ns), std::ops::Bound::Unbounded))
         .take_while(|(k, _)| k.starts_with(ns))
         .filter(|(k, _)| in_ns(k, ns))
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -669,7 +687,10 @@ fn take_ns_entries(map: &BTreeMap<String, Value>, ns: &str) -> Vec<(String, Valu
 }
 
 fn take_ns_set(set: &BTreeSet<String>, ns: &str) -> Vec<String> {
-    set.range(ns.to_string()..)
+    if set.is_empty() {
+        return Vec::new();
+    }
+    set.range::<str, _>((std::ops::Bound::Included(ns), std::ops::Bound::Unbounded))
         .take_while(|k| k.starts_with(ns))
         .filter(|k| in_ns(k, ns))
         .cloned()
@@ -690,13 +711,13 @@ pub fn execute_direct_message(
         .get(&(target_path.to_string(), selector.to_string()))
         .cloned()
         .unwrap_or_else(|| format!("mutonse.{engine_id}.repl"));
-    let external_name_map = build_static_name_map(
+    let external_name_map = std::rc::Rc::new(build_static_name_map(
         &working_copy,
         engine_id,
         &origin_ns,
         &funcs.engine_roots,
         &funcs.declared_boundaries,
-    );
+    ));
     let mut ctx = ExecContext {
         memory: working_copy,
         name_map: HashMap::new(),
@@ -852,7 +873,7 @@ pub fn execute_block(
     let mut ctx = ExecContext {
         memory: working_copy,
         name_map,
-        external_name_map,
+        external_name_map: std::rc::Rc::new(external_name_map),
         ext_map_valid: false,
         call_depth: 0,
         in_func: false,
@@ -1206,8 +1227,9 @@ enum Frame<'a, 'f> {
 struct ExecContext<'f> {
     memory: BTreeMap<String, Value>,
     name_map: HashMap<String, String>,
-    /// Script-scope / external short-name mappings inherited by `func` invocations (Issue #28)
-    external_name_map: HashMap<String, String>,
+    /// Script-scope / external short-name mappings inherited by `func` invocations (Issue #28).
+    /// Wrapped in `Rc` so non-lambda calls share it in O(1) without cloning the map.
+    external_name_map: std::rc::Rc<HashMap<String, String>>,
     /// True when `external_name_map` accurately reflects `origin_boundary` + non-local `memory`
     ext_map_valid: bool,
     /// Current call depth on the explicit heap call stack (Issue #12)
@@ -1258,6 +1280,15 @@ struct ExecContext<'f> {
 }
 
 impl<'f> ExecContext<'f> {
+    /// Look up a short name in frame-local bindings first, then shared external mappings.
+    #[inline]
+    fn lookup_name(&self, name: &str) -> Option<&str> {
+        self.name_map
+            .get(name)
+            .or_else(|| self.external_name_map.get(name))
+            .map(String::as_str)
+    }
+
     /// Find same-named variables or boundaries in sibling file boundaries to emit helpful `err.hint` suggestions.
     fn suggest_sibling_paths(&self, short_name: &str) -> Vec<String> {
         let engine_prefix = format!("mutonse.{}.", self.engine_id);
@@ -1385,9 +1416,9 @@ impl<'f> ExecContext<'f> {
                         return Ok(bound_target.clone());
                     }
                 }
-                if let Some(mapped) = self.name_map.get(name) {
+                if let Some(mapped) = self.lookup_name(name) {
                     if mapped.starts_with("__arg.") {
-                        return Ok(mapped.clone());
+                        return Ok(mapped.to_string());
                     }
                 }
                 if let Some(mod_ns) = &self.module_scope {
@@ -1396,8 +1427,8 @@ impl<'f> ExecContext<'f> {
                         return Ok(candidate);
                     }
                 }
-                if let Some(mapped) = self.name_map.get(name) {
-                    return Ok(mapped.clone());
+                if let Some(mapped) = self.lookup_name(name) {
+                    return Ok(mapped.to_string());
                 }
                 Ok(name.clone())
             }
@@ -1419,11 +1450,11 @@ impl<'f> ExecContext<'f> {
                     }
                 }
                 if let Some(first) = parts.first() {
-                    if let Some(mapped) = self.name_map.get(first) {
+                    if let Some(mapped) = self.lookup_name(first) {
                         if parts.len() > 1 {
                             return Ok(format!("{mapped}.{}", parts[1..].join(".")));
                         }
-                        return Ok(mapped.clone());
+                        return Ok(mapped.to_string());
                     }
                 }
                 Ok(raw)
@@ -1476,9 +1507,9 @@ impl<'f> ExecContext<'f> {
             let child = name.last().unwrap();
             let parent_raw = parent_parts.join(".");
             let parent_full = if let Some(first) = parent_parts.first() {
-                if let Some(mapped) = self.name_map.get(first) {
+                if let Some(mapped) = self.lookup_name(first) {
                     if parent_parts.len() == 1 {
-                        mapped.clone()
+                        mapped.to_string()
                     } else {
                         format!("{mapped}.{}", parent_parts[1..].join("."))
                     }
@@ -1635,7 +1666,7 @@ impl<'f> ExecContext<'f> {
         let mut child = ExecContext {
             memory: child_memory,
             name_map: child_ext_map.clone(),
-            external_name_map: child_ext_map,
+            external_name_map: std::rc::Rc::new(child_ext_map),
             ext_map_valid: false,
             call_depth: self.call_depth + 1,
             in_func: false,
@@ -1673,7 +1704,8 @@ impl<'f> ExecContext<'f> {
             for v in &b.init_vars {
                 let vp = rewrite_path(&v.path);
                 child.name_map.insert(v.name.clone(), vp.clone());
-                child.external_name_map.insert(v.name.clone(), vp.clone());
+                std::rc::Rc::make_mut(&mut child.external_name_map)
+                    .insert(v.name.clone(), vp.clone());
                 child.memory.entry(vp.clone()).or_insert(Value::Void);
                 if v.is_const {
                     child.pending_consts.insert(vp.clone());
@@ -1843,9 +1875,9 @@ impl<'f> ExecContext<'f> {
         }
         if parts.len() == 1 {
             let name = &parts[0];
-            if let Some(mapped) = self.name_map.get(name) {
+            if let Some(mapped) = self.lookup_name(name) {
                 if mapped.starts_with(ARG_RANGE_START) {
-                    return mapped.clone();
+                    return mapped.to_string();
                 }
             }
             if let Some(mod_ns) = &self.module_scope {
@@ -1854,8 +1886,8 @@ impl<'f> ExecContext<'f> {
                     return candidate;
                 }
             }
-            if let Some(mapped) = self.name_map.get(name) {
-                return mapped.clone();
+            if let Some(mapped) = self.lookup_name(name) {
+                return mapped.to_string();
             }
             return name.clone();
         }
@@ -1865,7 +1897,7 @@ impl<'f> ExecContext<'f> {
             }
         }
         if let Some(first) = parts.first() {
-            if let Some(mapped) = self.name_map.get(first) {
+            if let Some(mapped) = self.lookup_name(first) {
                 return format!("{mapped}.{}", parts[1..].join("."));
             }
         }
@@ -2251,16 +2283,15 @@ impl<'f> ExecContext<'f> {
         let mut child_type_constraints = HashMap::new();
         let mut contract_checks: Vec<(String, Vec<String>)> = Vec::new();
         for (i, (param, val)) in decl.params.iter().zip(spec.args.iter()).enumerate() {
-            let local_key = format!("__arg.{}", param.name);
-            let is_callable = spec
-                .arg_callables
-                .get(i)
-                .is_some_and(Option::is_some);
-            let is_boundary = spec
-                .arg_boundaries
-                .get(i)
-                .is_some_and(Option::is_some);
             if let Some(hint) = &param.type_hint {
+                let is_callable = spec
+                    .arg_callables
+                    .get(i)
+                    .is_some_and(Option::is_some);
+                let is_boundary = spec
+                    .arg_boundaries
+                    .get(i)
+                    .is_some_and(Option::is_some);
                 let expected = hint.join(".");
                 if is_callable {
                     return Err(RuntimeError::with_code(
@@ -2271,6 +2302,7 @@ impl<'f> ExecContext<'f> {
                         ),
                     ));
                 }
+                let local_key = format!("__arg.{}", param.name);
                 if self.funcs.contracts.contains_key(&expected) {
                     if !is_boundary {
                         return Err(RuntimeError::with_code(
@@ -2305,34 +2337,35 @@ impl<'f> ExecContext<'f> {
         }
 
         let origin_ref = spec.origin_boundary.as_deref();
+        let child_cap = spec.captures.len() + decl.params.len();
         let (prev_external_name_map, prev_ext_map_valid, child_name_map) = if spec.is_lambda {
             // ADR-020: Lambdas start with an isolated empty name map so uncaptured
             // outer variables fail fast with `name.undefined`.
-            let prev_ext = std::mem::replace(&mut self.external_name_map, HashMap::new());
+            let prev_ext =
+                std::mem::replace(&mut self.external_name_map, std::rc::Rc::new(HashMap::new()));
             let prev_valid = self.ext_map_valid;
             self.ext_map_valid = false;
-            (Some(prev_ext), prev_valid, HashMap::new())
+            (Some(prev_ext), prev_valid, HashMap::with_capacity(child_cap))
         } else {
             let reuse_ext_map = match origin_ref {
                 None => true,
                 Some(orig) => self.origin_boundary.as_deref() == Some(orig) && self.ext_map_valid,
             };
             if reuse_ext_map {
-                (None, self.ext_map_valid, self.external_name_map.clone())
+                (None, self.ext_map_valid, HashMap::with_capacity(child_cap))
             } else {
                 let orig = origin_ref.expect("Some checked above");
-                let new_ext = build_static_name_map(
+                let new_ext = std::rc::Rc::new(build_static_name_map(
                     &self.memory,
                     &self.engine_id,
                     orig,
                     &self.funcs.engine_roots,
                     &self.funcs.declared_boundaries,
-                );
-                let child_nm = new_ext.clone();
+                ));
                 let prev_ext = std::mem::replace(&mut self.external_name_map, new_ext);
                 let prev_valid = self.ext_map_valid;
                 self.ext_map_valid = true;
-                (Some(prev_ext), prev_valid, child_nm)
+                (Some(prev_ext), prev_valid, HashMap::with_capacity(child_cap))
             }
         };
 
@@ -4048,11 +4081,10 @@ impl<'f> ExecContext<'f> {
                                 muton_lang::ast::CaseLabel::ConstPath(parts) => {
                                     let raw = parts.join(".");
                                     let path = if parts.len() == 1 {
-                                        self.name_map
-                                            .get(&parts[0])
-                                            .cloned()
+                                        self.lookup_name(&parts[0])
+                                            .map(str::to_string)
                                             .unwrap_or_else(|| raw.clone())
-                                    } else if let Some(first_mapped) = self.name_map.get(&parts[0]) {
+                                    } else if let Some(first_mapped) = self.lookup_name(&parts[0]) {
                                         let rest = parts[1..].join(".");
                                         format!("{first_mapped}.{rest}")
                                     } else {
