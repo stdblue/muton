@@ -10,6 +10,7 @@
 #   <名前>.stderr  … 1 行ごとに部分一致。行頭 ! は「含まないこと」
 #   <名前>.limit   … 実行時間の上限（秒）。超えたら FAIL
 #   <名前>.in      … 標準入力に流す内容（なければ空）
+#   <名前>.server  … 同じフォルダーにある Python サーバーの名前。毎回起動し、待ち受けポートを標準入力に流す
 # tests/syntax/ 配下は `muton_cli parse` で構文解析のみ行い、.exit と .stderr だけを検査する。
 # N 回のうち 1 回でも不一致なら FAIL（非決定性の検出のため）。
 # fixtures/（取り込み用）と compare/（他言語比較、tests/compare/run.sh で実行）は対象外。
@@ -31,7 +32,7 @@ for t in "${targets[@]}"; do
   else files+=("$t"); fi
 done
 
-pass=0; fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+pass=0; fail=0; tmp=$(mktemp -d); srv=""; trap '[ -n "$srv" ] && kill "$srv" 2>/dev/null; rm -rf "$tmp"' EXIT
 for f in "${files[@]}"; do
   base=${f%.mtn}; ok=1; seen=()
   exp_exit=0; [ -f "$base.stderr" ] && exp_exit=""
@@ -42,8 +43,14 @@ for f in "${files[@]}"; do
   cmd=(run --no-state); case "$f" in */syntax/*) cmd=(parse);; esac
   for ((i=1;i<=N;i++)); do
     rm -f target/muton-tests-*
+    if [ -f "$base.server" ]; then
+      : >"$tmp/port"; input="$tmp/port"
+      python3 -I "$(dirname "$f")/$(tr -d '[:space:]' < "$base.server")" >"$tmp/port" 2>"$tmp/srverr" & srv=$!
+      for ((w=0;w<100;w++)); do [ -s "$tmp/port" ] && break; sleep 0.05; done
+    fi
     t0=$(date +%s.%N)
     timeout "$TIMEOUT" "$BIN" "${cmd[@]}" "$f" <"$input" >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ -n "$srv" ]; then kill "$srv"; wait "$srv"; srv=""; fi
     el=$(echo "$(date +%s.%N) - $t0" | bc)
     [ "$(echo "$el > $maxt" | bc)" = 1 ] && maxt=$el
     r=""
@@ -56,6 +63,7 @@ for f in "${files[@]}"; do
         else grep -qF -- "$pat" "$tmp/err" || r="$r stderr欠落'$pat'"; fi
       done < "$base.stderr"
     fi
+    [ -f "$base.server" ] && [ ! -s "$tmp/port" ] && r="$r サーバーが起動しません: $(head -c 200 "$tmp/srverr" | tr '\n' ' ')"
     [ -n "$limit" ] && [ "$(echo "$el > $limit" | bc)" = 1 ] && r="$r time=${el}s>${limit}s"
     if [ -n "$r" ]; then ok=0; seen+=("#$i:$r $(head -c 80 "$tmp/err" | tr '\n' ' ')"); fi
   done 2>/dev/null  # abort 時の bash ジョブ通知を抑止

@@ -1,0 +1,7 @@
+成功: ok
+相手の失敗: http.status unknown=false
+応答なし: net.timeout unknown=true
+応答前の切断: net.response_lost unknown=true
+応答途中の切断: net.response_lost unknown=true
+接続拒否: net.unreachable unknown=false
+hang=1 close=1 trunc=1

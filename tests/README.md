@@ -12,6 +12,7 @@
 | `functional/concurrency/` | 機能試験：スレッド管理、同時並行性 | ブロックの `[in]`/`[out]` 収集、warding/unwarded/strict 変数（ADR-018）、並列ブロック間の更新反映 | 10 PASS / 1 FAIL |
 | `functional/io_stdlib/` | 機能試験：外部I/O、標準ライブラリ | stdin・stderr・fs・str・math・time・env・json・collection・Streamable | 17 PASS |
 | `functional/error_handling/` | 機能試験：エラー処理、回復 | err の各フィールド、bail の 4 形式、関数境界を越える伝播、パイプライン recover | 9 PASS / 3 FAIL |
+| `functional/network/` | 機能試験：外部通信（v0.3.1 追加） | 模擬サーバー（`serve.py`）を相手に、相手の失敗・応答なし・切断・接続拒否の区別、`retry` の回数、`muton.net:within` の期限を確かめる | — |
 | `syntax/` | 構文試験 | 廃止・制限した構文が構文エラーになること、有効な書き方が通ること（`muton_cli parse` で判定） | 19 PASS / 6 FAIL |
 | `performance/` | 性能試験 | 再帰・ループ・文字列連結・ブロック実行の速度と、配列の添字読み・文字列の追記が長さに比例しないこと（v0.2.3 追加）。`.limit` は v0.1.3 実測の約 3 倍で、性能劣化（リグレッション）の検出用 | 6 PASS |
 | `compare/` | 他言語との性能比較 | 同じ処理を Python・Perl でも書き、まとんの実行時間が何倍かを測る。目標は **Python・Perl の 20 倍以内**で、`v0.9.0` の完了条件（2026-12-20 決定）。ランナーは `tests/compare/run.sh`（`tests/run.sh` の対象外） | 目標未達（下記） |
@@ -110,5 +111,6 @@ develop `a24c404`（Intel Xeon 2.3GHz、Python 3.13.18、Perl 5.38.2、各 3 回
 - `<名前>.stderr` — 標準エラーに含まれるべき文字列を 1 行ずつ。行頭 `!` は含まれてはならない文字列
 - `<名前>.limit` — 実行時間の上限（秒）
 - `<名前>.in` — 標準入力に流す内容（省略時は空）
+- `<名前>.server` — 同じフォルダーにある Python サーバーのファイル名。実行のたびに起動し、待ち受けポートを標準入力の 1 行目に流す（`python3` が必要）
 - `syntax/` 配下は構文解析のみ（`muton_cli parse`）で、`.exit` と `.stderr` を検査
 - テストが書き出す一時ファイルは `target/muton-tests-*` とし、ランナーが毎回削除します

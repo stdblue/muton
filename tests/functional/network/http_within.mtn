@@ -1,0 +1,21 @@
+// 目的: muton.net:within が中の通信すべてに合計の期限をかけ、外の通信には残らないこと（ADR-024）
+// 状態: PASS (v0.3.1)
+import muton.http;
+import muton.net;
+import muton.str;
+
+var port = stdin:read_line >> muton.str:trim;
+var base = "http://127.0.0.1:" + port;
+
+// 通信ごとの期限は 60 秒でも、within の 500 ミリ秒で止まる（.limit で確かめる）
+try {
+    var r = muton.net:within(500, func [base]() {
+        muton.http:post(base + "/ok", "x", 60000);
+        return muton.http:post(base + "/hang", "x", 60000);
+    });
+    stdout << r << "\n";
+} recover (e) {
+    stdout << e.code << "\n";
+}
+
+stdout << muton.http:get(base + "/hits/ok", 5000) << muton.http:get(base + "/hits/hang", 5000) << "\n";
