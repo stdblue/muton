@@ -159,7 +159,7 @@ unwarded stats { var hits = 0; var misses = 0; }
 - 失敗するとそのブロックの変更をすべて捨てて実行前に戻り、`recover` があればそこへ、無ければ停止する（Fail-Fast）。通常の実行で起きるロールバックはこれだけ。
 - ロールバックで戻るのはエンジン内の変更だけ。ファイル出力・通信・stdout などの外部 I/O は取り消さない（仕様、ADR-019）。失敗時に残ると困る書き込みは try の外で行う。
 - `try { } recover (err) { }`、`retry(N) { } recover (err) { }`、`値 >> ... >> recover (err) { return 代替; }`。`(err)` は省略可。
-- `retry(N)` は `err.retryable == true`（通信の一時断・CAS 競合など）だけ再試行。`bail` や型・算術・契約エラーは 1 回で打ち切る。
+- `retry(N)` は `err.retryable == true`（通信の一時断・応答なし・CAS 競合など）だけ再試行。応答が来なかった通信も再送するので、二重に実行されて困るものは `try` で受けて `muton.http:is_unknown_outcome(e.code)` で判定する。`bail` や型・算術・契約エラーは 1 回で打ち切る。
 - `bail;` / `bail "理由";` / `bail 1;` / `bail 1, "理由";`。引数は integer と string だけ。
 - `err`（読み取り専用）: `code`（string。`"user.bailed"`、`"contract.violation"`、`"type.mismatch"` など）、`user_code`（integer。既定 -1）、`message`、`retryable`、`attempts`、診断用の `span` `boundary` `hint` `facts`（未設定時は空）。
 - ユーザーコードは `const ERROR_CODE { const INVALID = 1; }` を作り `switch (err.user_code)` で分ける。

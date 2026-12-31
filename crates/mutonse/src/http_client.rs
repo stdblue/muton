@@ -4,7 +4,7 @@
 //! - **Success**: complete HTTP response received (`2xx` for `get`/`post`/`request`, any status for `status`)
 //! - **Definite non-execution (retryable)**: `net.unreachable`, `net.connect_timeout`
 //! - **Definite remote failure (non-retryable)**: `http.status` (non-`2xx`), `net.protocol_error`
-//! - **Unknown outcome (non-retryable)**: `net.timeout`, `net.response_lost`, `net.cancelled`
+//! - **Unknown outcome**: `net.timeout`, `net.response_lost` (retryable), `net.cancelled` (non-retryable)
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -15,7 +15,7 @@ use crate::executor::RuntimeError;
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const UNKNOWN_OUTCOME_HINT: &str =
-    "outcome unknown: server may have executed the request; verify state or resend explicitly";
+    "outcome unknown: the server may have executed the request, so sending it again may repeat it";
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -27,8 +27,12 @@ pub fn is_unknown_outcome_code(code: &str) -> bool {
     matches!(code, "net.timeout" | "net.response_lost" | "net.cancelled")
 }
 
+/// `retry(N)` runs as written, so it also repeats requests whose outcome is unknown; scripts guard
+/// against duplicates themselves (ADR-023 2.1). Only a deliberate cancellation is not repeated.
 pub(crate) fn unknown_outcome_error(code: &str, msg: impl Into<String>) -> RuntimeError {
-    RuntimeError::with_code(code, msg).with_hint(UNKNOWN_OUTCOME_HINT)
+    let mut err = RuntimeError::with_code(code, msg).with_hint(UNKNOWN_OUTCOME_HINT);
+    err.retryable = code != "net.cancelled";
+    err
 }
 
 #[derive(Debug)]

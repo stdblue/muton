@@ -79,10 +79,10 @@ fn run_against(service: &str, addr: SocketAddr) -> String {
         r#"
         import {service};
         import muton.http;
-        retry(3) {{
+        try {{
             {service}:pay(100);
         }} recover (e) {{
-            stdout << e.code << "|" << e.retryable << "|" << e.attempts << "|" << muton.http:is_unknown_outcome(e.code);
+            stdout << e.code << "|" << e.retryable << "|" << muton.http:is_unknown_outcome(e.code);
         }}
         "#
     ));
@@ -105,7 +105,7 @@ fn grpc_peer_dying_mid_call_is_an_unknown_outcome() {
         rt.shutdown_background();
     });
     let service = format!("ext.v030_dying_{}", std::process::id());
-    assert_eq!(run_against(&service, addr), "net.response_lost|false|1|true");
+    assert_eq!(run_against(&service, addr), "net.response_lost|true|true");
     killer.join().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -116,7 +116,7 @@ fn grpc_peer_that_never_answers_times_out() {
     let server = start_silent_plugin();
     let service = format!("ext.v030_silent_{}", std::process::id());
     let started = Instant::now();
-    assert_eq!(run_against(&service, server.addr), "net.timeout|false|1|true");
+    assert_eq!(run_against(&service, server.addr), "net.timeout|true|true");
     assert!(started.elapsed() >= Duration::from_millis(CALL_TIMEOUT_MS));
     assert_eq!(server.calls.load(Ordering::SeqCst), 1);
     server.rt.shutdown_background();
@@ -130,7 +130,7 @@ fn grpc_peer_frozen_before_http2_handshake_times_out() {
     let service = format!("ext.v030_frozen_{}", std::process::id());
     assert_eq!(
         run_against(&service, listener.local_addr().unwrap()),
-        "net.timeout|false|1|true"
+        "net.timeout|true|true"
     );
 }
 
@@ -213,8 +213,9 @@ fn within_limits_grpc_calls_made_through_funcs() {
         } recover (e) { stdout << e.code << "|" << e.retryable << "|" << e.attempts; }
         "#,
     );
-    assert_eq!(out, "net.timeout|false|1");
-    assert_eq!(calls, 1);
+    // Each attempt starts a new limit and sends the request again, although its outcome is unknown.
+    assert_eq!(out, "net.timeout|true|3");
+    assert_eq!(calls, 3);
     assert!(elapsed < Duration::from_millis(CALL_TIMEOUT_MS), "{elapsed:?}");
 }
 

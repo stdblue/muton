@@ -1574,6 +1574,6 @@ mod liveness_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let err = call(listener.local_addr().unwrap(), None).await.unwrap_err();
         assert_eq!(err.code, "net.response_lost");
-        assert!(!err.retryable);
+        assert!(err.retryable);
     }
 }

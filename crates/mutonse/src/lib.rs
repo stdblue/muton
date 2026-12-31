@@ -6412,11 +6412,11 @@ try {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        fn spawn_one_shot_http(response_fn: impl FnOnce(&mut std::net::TcpStream) + Send + 'static) -> String {
+        fn spawn_http(response_fn: impl Fn(&mut std::net::TcpStream) + Send + 'static) -> String {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = listener.accept() {
+                while let Ok((mut stream, _)) = listener.accept() {
                     let mut req_buf = [0u8; 2048];
                     let _ = stream.read(&mut req_buf);
                     response_fn(&mut stream);
@@ -6428,10 +6428,10 @@ try {
         let engine = Engine::new("local");
 
         // 1. 200 OK (Content-Length & chunked)
-        let ok_url = spawn_one_shot_http(|s| {
+        let ok_url = spawn_http(|s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
         });
-        let chunk_url = spawn_one_shot_http(|s| {
+        let chunk_url = spawn_http(|s| {
             let _ = s.write_all(
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n1\r\n!\r\n0\r\n\r\n",
             );
@@ -6447,10 +6447,10 @@ try {
         assert_eq!(out.stdout, "hello|hi!");
 
         // 2. Definite remote failure: HTTP 404 / 500 -> http.status (non-retryable, NOT unknown outcome)
-        let url_404 = spawn_one_shot_http(|s| {
+        let url_404 = spawn_http(|s| {
             let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing");
         });
-        let url_500 = spawn_one_shot_http(|s| {
+        let url_500 = spawn_http(|s| {
             let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail");
         });
         let out = engine
@@ -6469,8 +6469,8 @@ try {
             .unwrap();
         assert_eq!(out.stdout, "http.status|false|1|false;500");
 
-        // 3. Unknown outcome: timeout after request sent -> net.timeout, retryable=false, retry(3) stops at 1
-        let slow_url = spawn_one_shot_http(|s| {
+        // 3. Unknown outcome: timeout after request sent -> net.timeout, retry(3) sends 3 times
+        let slow_url = spawn_http(|s| {
             std::thread::sleep(std::time::Duration::from_millis(350));
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         });
@@ -6486,10 +6486,10 @@ try {
                 "#
             ))
             .unwrap();
-        assert_eq!(out.stdout, "net.timeout|false|1|true");
+        assert_eq!(out.stdout, "net.timeout|true|3|true");
 
-        // 4. Unknown outcome: response dropped / truncated after request sent -> net.response_lost, retry(3) stops at 1
-        let drop_url = spawn_one_shot_http(|s| {
+        // 4. Unknown outcome: response dropped / truncated after request sent -> net.response_lost, retry(3) sends 3 times
+        let drop_url = spawn_http(|s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart");
         });
         let out = engine
@@ -6504,7 +6504,7 @@ try {
                 "#
             ))
             .unwrap();
-        assert_eq!(out.stdout, "net.response_lost|false|1|true");
+        assert_eq!(out.stdout, "net.response_lost|true|3|true");
 
         // 5. Definite non-execution: closed port -> net.unreachable or net.connect_timeout,
         //    retryable=true, is_unknown_outcome=false, retry(3) runs all 3 attempts.
@@ -6544,7 +6544,7 @@ try {
         assert_eq!(out.stdout, "net.protocol_error|false");
 
         // 7. Cooperative cancellation flag while waiting -> net.cancelled (retryable=false, unknown outcome)
-        let cancel_url = spawn_one_shot_http(|s| {
+        let cancel_url = spawn_http(|s| {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         });
@@ -6617,13 +6617,13 @@ try {
         assert!(!e_app.retryable);
         let e_to = call("timeout").unwrap_err();
         assert_eq!(e_to.code, "net.timeout");
-        assert!(!e_to.retryable);
+        assert!(e_to.retryable);
         let e_ca = call("cancel").unwrap_err();
         assert_eq!(e_ca.code, "net.cancelled");
         assert!(!e_ca.retryable);
         let e_dr = call("drop").unwrap_err();
         assert_eq!(e_dr.code, "net.response_lost");
-        assert!(!e_dr.retryable);
+        assert!(e_dr.retryable);
 
         let e_unreach = mesh::call_remote_message_blocking(
             format!("http://127.0.0.1:{closed_port}"),

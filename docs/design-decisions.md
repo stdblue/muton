@@ -1286,15 +1286,18 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 | :--- | :--- | :--- | :--- |
 | `net.unreachable` | **`true`** | 確定未実行（一時障害） | DNS 失敗・接続拒否など、リクエスト送信前に到達不可 |
 | `net.connect_timeout` | **`true`** | 確定未実行（一時障害） | TCP 接続確立前にタイムアウト（未送信が確定） |
-| `net.timeout` | **`false`** | **結果不明** | リクエスト送信後に応答待ちタイムアウト（相手側実行済みの可能性あり） |
-| `net.response_lost` | **`false`** | **結果不明** | リクエスト送信後の切断・リセット・本文途中終了（相手側実行済みの可能性あり） |
+| `net.timeout` | **`true`** | **結果不明** | リクエスト送信後に応答待ちタイムアウト（相手側実行済みの可能性あり） |
+| `net.response_lost` | **`true`** | **結果不明** | リクエスト送信後の切断・リセット・本文途中終了（相手側実行済みの可能性あり） |
 | `net.cancelled` | **`false`** | **結果不明** | 開始後にキャンセル（送信後は相手側実行済みの可能性あり） |
 | `net.protocol_error` | `false` | 確定失敗（ローカル/規約） | 不正 URL・未対応スキーム（`https://` は `v0.8.0` 予定）・不正 HTTP 応答 |
 | `http.status` | `false` | 確定失敗（相手処理） | 完全な HTTP 応答を受信し、ステータスが非 `2xx`（`4xx` / `5xx`） |
 | `remote.error` | `false` | 確定失敗（相手処理） | gRPC ピア／プラグインが `ok: false` を返却 |
 
-- **「結果不明」は `retryable = false` とする**: 相手側が既に副作用を実行している可能性があるため、`retry(N)` で暗黙に二重実行させない。再送の可否（冪等性・要求 ID 照合）は呼び出し元が判断する。
-- **「結果不明」の `err.hint`**: `"outcome unknown: server may have executed the request; verify state or resend explicitly"` を付与する。
+- **応答待ち中の `net.timeout` と `net.response_lost` も `retryable = true` とする（うぇね決定 2026-12-31、当初の `false` から変更）**: `retry(3)` は書いたとおり 3 回動く。相手側が処理を終えていても再送するので、**同じ処理が二重に実行されることがある**。二重に実行されて困る通信は、書き手が次のように防ぐ。
+  - `retry` に入れず、`try` / `recover` で受けて `muton.http:is_unknown_outcome(e.code)` で結果不明かどうかを判定し、相手の状態を確かめてから再送を決める。
+  - 要求 ID を送るなど、相手側で重複を判別できる通信にしたうえで `retry` を使う。
+- **`net.cancelled` は `retryable = false` のまま**: キャンセルは意図した中断なので、`retry(N)` で自動的にやり直さない。
+- **「結果不明」の `err.hint`**: `"outcome unknown: the server may have executed the request, so sending it again may repeat it"` を付与する。
 - `muton.http:is_unknown_outcome(code)` で `net.timeout` / `net.response_lost` / `net.cancelled` を判定できる。
 
 #### 2.2. 最小 `muton.http` ネイティブクライアント（第 3 層）
@@ -1311,8 +1314,8 @@ $$\text{Score}(\text{boundary}, \text{node}) = \text{Weight}(\text{node}) \times
 #### 2.3. gRPC / `mesh.rs` のエラー分類
 - `call_remote_message` / `call_remote_message_blocking` の戻り値を `Result<Value, RuntimeError>` へ変更し、`tonic::Status` を次のように分類する:
   - `Unavailable`（接続フェーズ）→ `net.unreachable`（`retryable: true`）
-  - RPC 送信後の通信路の障害（`Status` に `source()` がある）と、相手が返した `Unavailable` → `net.response_lost`（`retryable: false`）。呼び出し中に相手のプロセスが落ちると、tonic は `Unavailable` ではなく `Unknown`（`transport error`）などを返す。コードだけでは相手が返したエラーと区別できないので、tonic が通信エラーから作った `Status` にだけ付く `source()` で判定する
-  - `DeadlineExceeded`、または任意の上限の超過 → `net.timeout`（`retryable: false`）
+  - RPC 送信後の通信路の障害（`Status` に `source()` がある）と、相手が返した `Unavailable` → `net.response_lost`（`retryable: true`）。呼び出し中に相手のプロセスが落ちると、tonic は `Unavailable` ではなく `Unknown`（`transport error`）などを返す。コードだけでは相手が返したエラーと区別できないので、tonic が通信エラーから作った `Status` にだけ付く `source()` で判定する
+  - `DeadlineExceeded`、または任意の上限の超過 → `net.timeout`（`retryable: true`）
   - `Cancelled`（相手が返したもの）→ `net.cancelled`（`retryable: false`）
   - その他 RPC ステータスエラー → `net.protocol_error` または `remote.error`（`retryable: false`）
   - 応答 `ok: false` → `remote.error`（`retryable: false`）
@@ -1343,7 +1346,7 @@ ADR-023 により、gRPC プラグインとリモートの呼び出しは、相�
 - **`muton.net:within(ms, f)`** を追加する。`f` は引数のない callable（ラムダまたは名前付き `func`）で、`within` は `f` の戻り値をそのまま返す。新しい構文は足さない。
 - **対象**: `f` の実行中に行う通信すべて（gRPC プラグイン・リモートの呼び出し、`muton.http`）。`f` から呼んだ `func` の中の通信も含む。`ms` は 1 回ごとの時間ではなく、全体で共有する合計時間である。
 - **重なったとき**: 入れ子の `within`、`muton.http` の `timeout_ms`、`MUTON_CALL_TIMEOUT_MS` のうち、最も短いものが効く。内側で延ばすことはできない。
-- **超過したとき**: 分類は ADR-023 のまま。送信後は `net.timeout`（結果不明、`retryable: false`）、接続前は `net.connect_timeout`（`retryable: true`）。
+- **超過したとき**: 分類は ADR-023 のまま。送信後は `net.timeout`（結果不明、`retryable: true`）、接続前は `net.connect_timeout`（`retryable: true`）。
 - **計算は打ち切らない**: 時間を過ぎても、通信をしていなければ `f` は最後まで実行される。計算を含む中断は `v0.6.0` のキャンセル（ADR-014）で扱う。
 - **並列実行**: 期限はセルの実行に結び付き、並列に動く他のブロックには影響しない。`within` は共有状態を持たないので、依存辺を増やさない。`f` の読み書きは、`muton.array` のコールバックと同じく呼び出し元ブロックの `[in]` / `[out]` に入る。
 - **引数の検査**: `ms` が 1 以上の整数でない、または第 2 引数が callable でなければ `type.mismatch`。
