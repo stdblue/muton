@@ -156,7 +156,7 @@ unwarded stats { var hits = 0; var misses = 0; }
 
 ## エラー処理（try / retry / recover / bail）
 
-- 失敗するとそのブロックの変更をすべて捨てて実行前に戻り、`recover` があればそこへ、無ければ停止する（Fail-Fast）。通常の実行で起きるロールバックはこれだけ。
+- 失敗するとそのブロックの変更をすべて捨てて実行前に戻り、`recover` があればそこへ、無ければ停止する（Fail-Fast）。止まるのは、その `{}` とそれを待つ `{}` だけ（ADR-025）。無関係な `{}` は必ず動くので、一緒に止めたい処理は同じ `{}` に入れる: `{ if (!ok) { bail 1; } deploy(); }`。通常の実行で起きるロールバックはこれだけ。
 - ロールバックで戻るのはエンジン内の変更だけ。ファイル出力・通信・stdout などの外部 I/O は取り消さない（仕様、ADR-019）。失敗時に残ると困る書き込みは try の外で行う。
 - `try { } recover (err) { }`、`retry(N) { } recover (err) { }`、`値 >> ... >> recover (err) { return 代替; }`。`(err)` は省略可。
 - `retry(N)` は `err.retryable == true`（通信の一時断・応答なし・相手が返した失敗 `http.status` / `remote.error`・CAS 競合など）だけ再試行。応答が来なかった通信も再送するので、二重に実行されて困るものは `try` で受けて `muton.http:is_unknown_outcome(e.code)` で判定する。通信の `retry` は通信ごとに分けて書く（まとめると、成功済みの通信も再送され、`recover` も条件分けが要る）。`bail` や型・算術・契約エラーは 1 回で打ち切る。

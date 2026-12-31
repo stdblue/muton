@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
@@ -13,6 +13,14 @@ use crate::object_graph::ObjectGraph;
 use crate::stdio::StdioContext;
 use crate::value::Value;
 
+/// How a block ended, as seen by the blocks that depend on it (ADR-025).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockOutcome {
+    Committed,
+    /// Failed, or never ran because a block it depends on did not commit.
+    NotCommitted,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScheduleResult {
     pub stdout: String,
@@ -22,6 +30,8 @@ pub struct ScheduleResult {
     pub attached_changes: Vec<(String, Value)>,
     pub attached_deletes: Vec<String>,
     pub attached_freezes: Vec<(String, bool)>,
+    /// Unrecovered errors in source order. The changes above were committed regardless (ADR-025).
+    pub errors: Vec<RuntimeError>,
 }
 
 /// Multi-threaded Promise DAG scheduler executing blocks over an ObjectGraph + LockManager.
@@ -396,12 +406,13 @@ pub fn run_program_with_origin(
             attached_changes: all_attached,
             attached_deletes: Vec::new(),
             attached_freezes: Vec::new(),
+            errors: Vec::new(),
         });
     }
 
-    let completed = Arc::new((Mutex::new(vec![false; n]), Condvar::new()));
-    let aborted = Arc::new(AtomicBool::new(false));
-    let first_error: Arc<Mutex<Option<RuntimeError>>> = Arc::new(Mutex::new(None));
+    // ADR-025: a failure reaches the block itself and the blocks waiting for it, nothing else.
+    let outcomes = Arc::new((Mutex::new(vec![None::<BlockOutcome>; n]), Condvar::new()));
+    let block_errors: Arc<Mutex<Vec<Option<RuntimeError>>>> = Arc::new(Mutex::new(vec![None; n]));
     let block_stdouts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
     let block_stderrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
     let block_anons: Arc<Mutex<Vec<Option<(String, Value)>>>> =
@@ -414,9 +425,8 @@ pub fn run_program_with_origin(
 
     thread::scope(|scope| {
         for block in &ir.blocks {
-            let completed = Arc::clone(&completed);
-            let aborted = Arc::clone(&aborted);
-            let first_error = Arc::clone(&first_error);
+            let outcomes = Arc::clone(&outcomes);
+            let block_errors = Arc::clone(&block_errors);
             let block_stdouts = Arc::clone(&block_stdouts);
             let block_stderrs = Arc::clone(&block_stderrs);
             let block_anons = Arc::clone(&block_anons);
@@ -432,17 +442,20 @@ pub fn run_program_with_origin(
             scope.spawn(move || {
                 // 1. Wait for Promise dependencies (DAG)
                 {
-                    let (lock, cvar) = &*completed;
-                    let mut done = lock.lock().expect("completed mutex poisoned");
-                    while !aborted.load(Ordering::Acquire)
-                        && !block.depends_on.iter().all(|&d| done[d])
-                    {
-                        done = cvar.wait(done).expect("completed mutex poisoned");
+                    let (lock, cvar) = &*outcomes;
+                    let mut seen = lock.lock().expect("outcomes mutex poisoned");
+                    while block.depends_on.iter().any(|&d| seen[d].is_none()) {
+                        seen = cvar.wait(seen).expect("outcomes mutex poisoned");
                     }
-                }
-
-                if aborted.load(Ordering::Acquire) {
-                    return;
+                    if block
+                        .depends_on
+                        .iter()
+                        .any(|&d| seen[d] == Some(BlockOutcome::NotCommitted))
+                    {
+                        seen[block.id] = Some(BlockOutcome::NotCommitted);
+                        cvar.notify_all();
+                        return;
+                    }
                 }
 
                 // 2. Acquire hierarchical locks (`warding` / `unwarded` + ADR-018 `strict var`)
@@ -468,7 +481,7 @@ pub fn run_program_with_origin(
                 let funcs_snapshot = funcs.read().expect("func registry poisoned").clone();
 
                 // 4. Execute block (Step 5) via selected backend (Interpreter or LLVM JIT)
-                match execute_block_with_mode(
+                let outcome = match execute_block_with_mode(
                     block,
                     working_copy,
                     const_paths,
@@ -561,30 +574,32 @@ pub fn run_program_with_origin(
                             let mut errs = block_stderrs.lock().expect("stderr mutex poisoned");
                             errs[block.id] = res.stderr;
                         }
+                        BlockOutcome::Committed
                     }
                     Err(err) => {
                         // Fail-fast: discard clone without attaching ("よく止まる、すぐ直る")
-                        aborted.store(true, Ordering::Release);
-                        let mut slot = first_error.lock().expect("error mutex poisoned");
-                        if slot.is_none() {
-                            *slot = Some(err);
-                        }
+                        let mut errors = block_errors.lock().expect("errors mutex poisoned");
+                        errors[block.id] = Some(err);
+                        BlockOutcome::NotCommitted
                     }
-                }
+                };
 
                 // 6. Release LockGuard (via Drop) & signal Promise completion
                 drop(_guard);
-                let (lock, cvar) = &*completed;
-                let mut done = lock.lock().expect("completed mutex poisoned");
-                done[block.id] = true;
+                let (lock, cvar) = &*outcomes;
+                let mut seen = lock.lock().expect("outcomes mutex poisoned");
+                seen[block.id] = Some(outcome);
                 cvar.notify_all();
             });
         }
     });
 
-    if let Some(err) = first_error.lock().expect("error mutex poisoned").take() {
-        return Err(err);
-    }
+    let errors: Vec<RuntimeError> = block_errors
+        .lock()
+        .expect("errors mutex poisoned")
+        .iter_mut()
+        .filter_map(Option::take)
+        .collect();
 
     let combined_stdout = block_stdouts
         .lock()
@@ -628,6 +643,7 @@ pub fn run_program_with_origin(
         attached_changes: all_attached,
         attached_deletes: all_deleted,
         attached_freezes: all_freezes,
+        errors,
     })
 }
 
