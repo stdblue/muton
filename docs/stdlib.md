@@ -123,6 +123,7 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 ### `muton.net`（通信の期限 — [ADR-024](design-decisions.md)、`v0.3.1`）
 - **`within(ms, f)`**: 引数のない関数 `f` を実行して、その戻り値を返す。`f` の実行中に行う通信（gRPC プラグイン・リモートの呼び出しと `muton.http`）は、合わせて `ms` ミリ秒以内に終わらなければ `net.timeout`（接続前なら `net.connect_timeout`）で止まる。
   - `f` から呼んだ `func` の中の通信にも効く。入れ子にした場合や、`muton.http` の `timeout_ms`・`MUTON_CALL_TIMEOUT_MS` と重なる場合は、最も短いものが効く。
+  - 外側の `retry(N)` は、期限切れで送らなかった通信（`net.connect_timeout`）も再試行する。同じ試行で先に成功した通信も再送されるので、避けたいときは `retry` を分ける（[ADR-024](design-decisions.md) 4 章）。
   - 止めるのは通信の待ち時間だけで、`f` の中の計算は打ち切らない。
 
 ```muton

@@ -270,3 +270,59 @@ fn within_limit_is_shared_by_http_calls() {
         .unwrap();
     assert_eq!(out.stdout, "ok;net.timeout");
 }
+
+/// ADR-024 section 4: `retry(N)` runs as written, repeating requests that already succeeded.
+#[test]
+fn retry_repeats_succeeded_requests_unless_the_script_separates_them() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            let _ = s.read(&mut [0u8; 2048]);
+            served.fetch_add(1, Ordering::SeqCst);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let run = |body: &str| {
+        hits.store(0, Ordering::SeqCst);
+        let out = Engine::new("local")
+            .run_source(&format!(
+                r#"
+                import muton.http;
+                import muton.net;
+                import muton.time;
+                state {{ var sent = false; }}
+                func pay() {{ return muton.http:post("http://{addr}/", "100", 5000); }}
+                func pay_once() {{ if (!state.sent) {{ pay(); state.sent = true; }} }}
+                // Exhausts the limit first, so this request is never sent.
+                func too_late() {{ muton.time:sleep_ms(400); return pay(); }}
+                {body}
+                "#
+            ))
+            .unwrap();
+        (out.stdout, hits.load(Ordering::SeqCst))
+    };
+    let expect = |s: &str, n: usize| (s.to_string(), n);
+
+    assert_eq!(
+        run(r#"retry(3) { muton.net:within(300, func () { pay(); return too_late(); }); }
+               recover (e) { stdout << e.code << "|" << e.attempts; }"#),
+        expect("net.connect_timeout|3", 3)
+    );
+    // A variable set inside `retry` is rolled back with the failed attempt.
+    assert_eq!(
+        run(r#"retry(3) { muton.net:within(300, func () { pay_once(); return too_late(); }); }
+               recover (e) { stdout << e.attempts << "|" << state.sent; }"#),
+        expect("3|false", 3)
+    );
+    assert_eq!(
+        run(r#"var receipt = "";
+               retry(3) { receipt = muton.net:within(300, func () { return pay(); }); }
+               retry(3) { muton.net:within(300, func () { return too_late(); }); }
+               recover (e) { stdout << e.attempts << "|" << receipt; }"#),
+        expect("3|ok", 1)
+    );
+}
