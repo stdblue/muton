@@ -1,0 +1,10 @@
+// 目的: muton.net:within に渡した関数の書き込みが、後続ブロックから見えること（ADR-024、依存順序の維持）
+import muton.net;
+
+log { var text = ""; }
+func add(s) { log.text = log.text + s; return s; }
+
+{ muton.net:within(1000, func () { return add("a"); }); }
+{ muton.net:within(1000, func () { return add("b"); }); }
+{ muton.net:within(1000, func () { return add("c"); }); }
+stdout << log.text << "\n";

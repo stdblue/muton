@@ -1,0 +1,6 @@
+// 目的: 失敗した {} と無関係な {} は、失敗の時期によらず必ず最後まで動くこと（ADR-025）
+import muton.time;
+b { var d = ""; }
+{ muton.time:sleep_ms(20); bail 1, "A"; }
+{ muton.time:sleep_ms(120); b.d = "B"; }
+{ stdout << "C sees " << b.d << endl; }

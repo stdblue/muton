@@ -21,14 +21,17 @@ impl MutonPlugin for CurlPluginService {
         let req = request.into_inner();
         let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
 
-        let result = match req.selector.as_str() {
+        // `curl` blocks until it finishes; keep the async workers free to answer liveness checks.
+        let result = tokio::task::spawn_blocking(move || match req.selector.as_str() {
             "get" => handle_get(&args),
             "post" => handle_post(&args),
             "status" => handle_status(&args),
             other => Err(format!(
                 "muton-plugin-curl: unknown selector ':{other}' (supported: :get, :post, :status)"
             )),
-        };
+        })
+        .await
+        .map_err(|e| Status::internal(format!("curl task failed: {e}")))?;
 
         match result {
             Ok(val) => Ok(Response::new(pb::CallMessageResponse {

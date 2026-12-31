@@ -1,0 +1,4 @@
+// 目的: 同じ {} に書いた後続の文、入れ子の {}、recover から抜けた bail が、その {} 全体を止めること（ADR-025）
+s { var v = "init"; }
+{ s.v = "1"; { bail 1, "nested"; } s.v = "2"; }
+{ retry(3) { bail 2, "body"; } recover (e) { bail 3, "from recover"; } stderr << "after recover"; }

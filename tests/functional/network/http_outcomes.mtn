@@ -1,0 +1,29 @@
+// 目的: 通信の結果を、成功・相手の失敗・結果不明・未送信に区別できること（v0.3.0 の完了条件、ADR-023）
+// 状態: PASS (v0.3.1)
+import muton.http;
+import muton.str;
+
+var port = stdin:read_line >> muton.str:trim;
+var base = "http://127.0.0.1:" + port;
+var dead = "http://127.0.0.1:" + muton.http:get(base + "/dead-port", 5000);
+
+func check(name, url, ms) {
+    try {
+        var r = muton.http:post(url, "x", ms);
+        stdout << name << ": " << r << "\n";
+    } recover (e) {
+        stdout << name << ": " << e.code << " unknown=" << muton.http:is_unknown_outcome(e.code) << "\n";
+    }
+}
+
+check("成功", base + "/ok", 5000);
+check("相手の失敗", base + "/500", 5000);
+check("応答なし", base + "/hang", 300);
+check("応答前の切断", base + "/close", 5000);
+check("応答途中の切断", base + "/trunc", 5000);
+check("接続拒否", dead + "/ok", 5000);
+
+// 結果不明でも、相手は要求を受け取っている
+stdout << "hang=" << muton.http:get(base + "/hits/hang", 5000);
+stdout << " close=" << muton.http:get(base + "/hits/close", 5000);
+stdout << " trunc=" << muton.http:get(base + "/hits/trunc", 5000) << "\n";

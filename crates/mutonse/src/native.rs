@@ -33,6 +33,7 @@ impl NativeRegistry {
         register_math_builtins(&mut reg);
         register_time_builtins(&mut reg);
         register_env_builtins(&mut reg);
+        register_http_builtins(&mut reg);
         reg
     }
 
@@ -1344,6 +1345,82 @@ fn require_ts_arg(fn_name: &str, args: &[Value]) -> Result<i64, RuntimeError> {
         ));
     }
     expect_int_arg(fn_name, args, 0)
+}
+
+fn register_http_builtins(reg: &mut NativeRegistry) {
+    reg.register("muton.http", "get", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!("muton.http:get expects 2 arguments (url, timeout_ms), got {}", args.len()),
+            ));
+        }
+        let url = expect_str_arg("muton.http:get", args, 0)?;
+        let timeout_ms = expect_int_arg("muton.http:get", args, 1)?;
+        let resp = crate::http_client::send_request("GET", url, "", timeout_ms, None)?;
+        crate::http_client::ensure_success_body(resp, url).map(Value::str)
+    });
+    reg.register("muton.http", "post", |args| {
+        if args.len() != 3 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!(
+                    "muton.http:post expects 3 arguments (url, body, timeout_ms), got {}",
+                    args.len()
+                ),
+            ));
+        }
+        let url = expect_str_arg("muton.http:post", args, 0)?;
+        let body = expect_str_arg("muton.http:post", args, 1)?;
+        let timeout_ms = expect_int_arg("muton.http:post", args, 2)?;
+        let resp = crate::http_client::send_request("POST", url, body, timeout_ms, None)?;
+        crate::http_client::ensure_success_body(resp, url).map(Value::str)
+    });
+    reg.register("muton.http", "status", |args| {
+        if args.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!(
+                    "muton.http:status expects 2 arguments (url, timeout_ms), got {}",
+                    args.len()
+                ),
+            ));
+        }
+        let url = expect_str_arg("muton.http:status", args, 0)?;
+        let timeout_ms = expect_int_arg("muton.http:status", args, 1)?;
+        let resp = crate::http_client::send_request("GET", url, "", timeout_ms, None)?;
+        Ok(Value::Int(resp.status as i64))
+    });
+    reg.register("muton.http", "request", |args| {
+        if args.len() != 4 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!(
+                    "muton.http:request expects 4 arguments (method, url, body, timeout_ms), got {}",
+                    args.len()
+                ),
+            ));
+        }
+        let method = expect_str_arg("muton.http:request", args, 0)?;
+        let url = expect_str_arg("muton.http:request", args, 1)?;
+        let body = expect_str_arg("muton.http:request", args, 2)?;
+        let timeout_ms = expect_int_arg("muton.http:request", args, 3)?;
+        let resp = crate::http_client::send_request(method, url, body, timeout_ms, None)?;
+        crate::http_client::ensure_success_body(resp, url).map(Value::str)
+    });
+    reg.register("muton.http", "is_unknown_outcome", |args| {
+        if args.len() != 1 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!(
+                    "muton.http:is_unknown_outcome expects 1 argument (err_code), got {}",
+                    args.len()
+                ),
+            ));
+        }
+        let code = expect_str_arg("muton.http:is_unknown_outcome", args, 0)?;
+        Ok(Value::Bool(crate::http_client::is_unknown_outcome_code(code)))
+    });
 }
 
 fn register_time_builtins(reg: &mut NativeRegistry) {
