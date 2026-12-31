@@ -3013,6 +3013,8 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 }
 
 /// Known pure read-only L5 built-ins and pure native namespaces that do not mutate `target_path`.
+///
+/// `muton.array` and `muton.net` only run their callback, whose effects are collected separately.
 fn is_pure_readonly_message(
     target_path: &str,
     qualifier: Option<&[String]>,
@@ -3020,7 +3022,7 @@ fn is_pure_readonly_message(
 ) -> bool {
     if matches!(
         target_path,
-        "muton.math" | "muton.str" | "muton.array" | "muton.time" | "muton.env"
+        "muton.math" | "muton.str" | "muton.array" | "muton.time" | "muton.env" | "muton.net"
     ) {
         return true;
     }

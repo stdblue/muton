@@ -197,7 +197,8 @@ pub fn send_request(
         ));
     }
     let parsed = parse_http_url(url)?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let own_deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let deadline = crate::net_limit::current().map_or(own_deadline, |limit| limit.min(own_deadline));
 
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(RuntimeError::with_code(

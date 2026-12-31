@@ -1224,6 +1224,11 @@ enum Frame<'a, 'f> {
     },
 }
 
+/// Built-in namespaces whose functions take callables and therefore run on the VM itself.
+fn is_callback_namespace(target_path: &str) -> bool {
+    matches!(target_path, "muton.array" | "muton.net")
+}
+
 struct ExecContext<'f> {
     memory: BTreeMap<String, Value>,
     name_map: HashMap<String, String>,
@@ -3554,9 +3559,9 @@ impl<'f> ExecContext<'f> {
                                 self.resolve_message_target(target, qualifier.as_deref(), selector)
                             {
                                 if args.is_empty() {
-                                    if target_path == "muton.array" && qualifier.is_none() {
+                                    if is_callback_namespace(&target_path) && qualifier.is_none() {
                                         let val =
-                                            self.dispatch_muton_array(selector, &[], &[])?;
+                                            self.dispatch_callback_message(&target_path, selector, &[], &[])?;
                                         val_stack.push(val);
                                     } else {
                                         match self.dispatch_message(
@@ -4734,8 +4739,8 @@ impl<'f> ExecContext<'f> {
                                 }
                                 frames.push(Frame::EvalExpr(first));
                             }
-                        } else if target_path == "muton.array" && qualifier.is_none() {
-                            let val = self.dispatch_muton_array(&selector, &values, &[None])?;
+                        } else if is_callback_namespace(&target_path) && qualifier.is_none() {
+                            let val = self.dispatch_callback_message(&target_path, &selector, &values, &[None])?;
                             val_stack.push(val);
                         } else {
                             match self.dispatch_message(
@@ -5094,8 +5099,13 @@ impl<'f> ExecContext<'f> {
                             });
                             frames.push(Frame::EvalExpr(next));
                         }
-                    } else if target_path == "muton.array" && qualifier.is_none() {
-                        let val = self.dispatch_muton_array(&selector, &values, &callables)?;
+                    } else if is_callback_namespace(&target_path) && qualifier.is_none() {
+                        let val = self.dispatch_callback_message(
+                            &target_path,
+                            &selector,
+                            &values,
+                            &callables,
+                        )?;
                         val_stack.push(val);
                     } else {
                         match self.dispatch_message(
@@ -5777,6 +5787,63 @@ impl<'f> ExecContext<'f> {
             arg_callables: vec![None; len],
         };
         self.run_call_spec(call)
+    }
+
+    /// Execute a message of a namespace whose functions receive callables.
+    fn dispatch_callback_message(
+        &mut self,
+        target_path: &str,
+        selector: &str,
+        values: &[Value],
+        callables: &[Option<CallableSpec>],
+    ) -> Result<Value, RuntimeError> {
+        if target_path == "muton.net" {
+            self.dispatch_muton_net(selector, values, callables)
+        } else {
+            self.dispatch_muton_array(selector, values, callables)
+        }
+    }
+
+    /// Execute `muton.net:within(ms, f)` (ADR-024): runs `f` with a shared time limit on the
+    /// network calls it makes, directly or through `func`s, and returns its value.
+    fn dispatch_muton_net(
+        &mut self,
+        selector: &str,
+        values: &[Value],
+        callables: &[Option<CallableSpec>],
+    ) -> Result<Value, RuntimeError> {
+        if selector != "within" {
+            return Err(RuntimeError::with_code(
+                "message.unknown",
+                format!("unknown message ':{selector}' for memory space 'muton.net'"),
+            ));
+        }
+        if values.len() != 2 {
+            return Err(RuntimeError::with_code(
+                "call.arity_mismatch",
+                format!(
+                    "muton.net:within expects 2 arguments (ms, func), got {}",
+                    values.len()
+                ),
+            ));
+        }
+        let ms = match &values[0] {
+            Value::Int(ms) if *ms > 0 => *ms as u64,
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.net:within: argument 1 (ms) must be an integer > 0, got {other:?}"),
+                ));
+            }
+        };
+        let callback = callables.get(1).cloned().flatten().ok_or_else(|| {
+            RuntimeError::with_code(
+                "type.mismatch",
+                "muton.net:within: argument 2 must be a callable (func expression or named func)",
+            )
+        })?;
+        let _limit = crate::net_limit::enter(ms);
+        self.invoke_callable(&callback, Vec::new())
     }
 
     /// Execute `muton.array` higher-order and indexed array operations (ADR-021).

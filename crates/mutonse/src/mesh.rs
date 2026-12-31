@@ -1217,7 +1217,7 @@ async fn with_deadline<T>(
 ///
 /// Waits as long as the peer stays alive. Failing to connect in time is `net.connect_timeout`
 /// (never sent); once sent, a peer that stops answering is `net.response_lost` and exceeding the
-/// optional `MUTON_CALL_TIMEOUT_MS` is `net.timeout` (both: outcome unknown).
+/// optional `MUTON_CALL_TIMEOUT_MS` or `muton.net:within` limit is `net.timeout` (both: outcome unknown).
 pub async fn call_remote_message(
     endpoint: String,
     sender_engine_id: String,
@@ -1225,8 +1225,12 @@ pub async fn call_remote_message(
     selector: String,
     args: Vec<Value>,
 ) -> Result<Value, crate::executor::RuntimeError> {
-    let timeout_ms = call_timeout_ms()?;
-    call_with_limits(endpoint, sender_engine_id, target_path, selector, args, timeout_ms, LIVENESS)
+    let own_limit = match call_timeout_ms()? {
+        0 => None,
+        ms => std::time::Instant::now().checked_add(std::time::Duration::from_millis(ms)),
+    };
+    let deadline = crate::net_limit::earliest(own_limit, crate::net_limit::current());
+    call_with_limits(endpoint, sender_engine_id, target_path, selector, args, deadline, LIVENESS)
         .await
 }
 
@@ -1236,7 +1240,7 @@ async fn call_with_limits(
     target_path: String,
     selector: String,
     args: Vec<Value>,
-    timeout_ms: u64,
+    deadline: Option<std::time::Instant>,
     liveness: Liveness,
 ) -> Result<Value, crate::executor::RuntimeError> {
     let req = pb::CallMessageRequest {
@@ -1247,9 +1251,7 @@ async fn call_with_limits(
     };
 
     let started = tokio::time::Instant::now();
-    let deadline = (timeout_ms > 0)
-        .then(|| started.checked_add(std::time::Duration::from_millis(timeout_ms)))
-        .flatten();
+    let deadline = deadline.map(tokio::time::Instant::from_std);
     let connect_by = started + liveness.grace;
     let connect_by = deadline.map_or(connect_by, |d| d.min(connect_by));
 
@@ -1295,7 +1297,10 @@ async fn call_with_limits(
         .ok_or_else(|| {
             crate::http_client::unknown_outcome_error(
                 "net.timeout",
-                format!("gRPC call to '{endpoint}' got no response within {timeout_ms} ms"),
+                format!(
+                    "gRPC call to '{endpoint}' got no response within {} ms",
+                    started.elapsed().as_millis()
+                ),
             )
         })??
         .into_inner();
@@ -1526,10 +1531,11 @@ mod liveness_tests {
 
     async fn call(
         addr: std::net::SocketAddr,
-        timeout_ms: u64,
+        limit: Option<Duration>,
     ) -> Result<Value, crate::executor::RuntimeError> {
         let s = String::new;
-        call_with_limits(format!("http://{addr}"), s(), s(), s(), vec![], timeout_ms, FAST).await
+        let deadline = limit.map(|d| std::time::Instant::now() + d);
+        call_with_limits(format!("http://{addr}"), s(), s(), s(), vec![], deadline, FAST).await
     }
 
     struct SlowPlugin;
@@ -1558,15 +1564,15 @@ mod liveness_tests {
                 .add_service(MutonPluginServer::new(SlowPlugin))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
-        assert_eq!(call(addr, 0).await.unwrap(), Value::Int(7));
-        assert_eq!(call(addr, 300).await.unwrap_err().code, "net.timeout");
+        assert_eq!(call(addr, None).await.unwrap(), Value::Int(7));
+        assert_eq!(call(addr, Some(Duration::from_millis(300))).await.unwrap_err().code, "net.timeout");
     }
 
     // The kernel completes the TCP handshake, but nobody reads the socket (like SIGSTOP).
     #[tokio::test]
     async fn frozen_peer_is_reported_without_any_limit() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let err = call(listener.local_addr().unwrap(), 0).await.unwrap_err();
+        let err = call(listener.local_addr().unwrap(), None).await.unwrap_err();
         assert_eq!(err.code, "net.response_lost");
         assert!(!err.retryable);
     }

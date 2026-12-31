@@ -186,6 +186,7 @@ use very.long.path as short;            // 静的別名
 - `muton.math`: `abs floor ceil round trunc sign sqrt pow min max clamp exp ln log10 sin cos ... gcd lcm factorial bit_not bit_and bit_or bit_xor sum mean median variance stddev min_all max_all dot`、定数 `PI E TAU`。
 - `muton.time`（UTC、固定長引数）: `now now_ms iso(ts) date(ts) parse_iso(s) make_date(y, m, d) make(y, m, d, h, mi, s) year month day hour minute second weekday weekday_name add_days add_hours add_secs diff_secs sleep_ms`。現在時刻は `muton.time:now >> muton.time:iso`。
 - `muton.fs`: `exists(path) read(path) write(path, content)`。
+- `muton.net`（v0.3.1、ADR-024）: `within(ms, f)`。`muton.net:within(5000, func [url, body]() { return ext.curl:post(url, body); })` のように、渡した関数の中の通信をまとめて `ms` ミリ秒以内に制限する。超えると `net.timeout`。計算は打ち切らない。`timeout` 構文は無い。
 - `muton.env`（読み取り専用）: `get get_or has keys cwd os arch args pid`、`muton.env["PATH"]`。
 - `muton.json`: `obj:to_json`、`json >> obj:load_json`、`muton.json.NULL`、`muton.json:or_else(v, 代替)`、`muton.json:is_null(v)`。配列の中のオブジェクトは JSON 文字列のまま入る（`o.rows[0].age` は不可。`o.rows[0] >> r:load_json;` で読み直す）。
 - メンバー名には型キーワードを使える（`o.string`、`o.array`。JSON のキーも読める）。`var string = 1;` のような宣言はできない。

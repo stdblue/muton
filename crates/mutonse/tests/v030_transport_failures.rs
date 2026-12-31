@@ -182,3 +182,91 @@ fn http_interim_responses_are_not_final() {
         "net.response_lost|true"
     );
 }
+
+/// Runs `body` with `{service}` pointing at a plugin that never answers; returns stdout and elapsed.
+fn run_with_silent_plugin(name: &str, body: &str) -> (String, Duration, usize) {
+    init_env();
+    let server = start_silent_plugin();
+    let service = format!("ext.v031_{name}_{}", std::process::id());
+    mesh::register_service(&service, &format!("http://{}", server.addr));
+    let started = Instant::now();
+    let result = Engine::new("local").run_source(&body.replace("{service}", &service));
+    let elapsed = started.elapsed();
+    mesh::unregister_service(&service);
+    server.rt.shutdown_background();
+    (result.unwrap().stdout, elapsed, server.calls.load(Ordering::SeqCst))
+}
+
+#[test]
+fn within_limits_grpc_calls_made_through_funcs() {
+    // The callback calls a func; the inner, longer limit must not extend the outer one.
+    let (out, elapsed, calls) = run_with_silent_plugin(
+        "nested",
+        r#"
+        import {service};
+        import muton.net;
+        func pay(amount) { return {service}:pay(amount); }
+        retry(3) {
+            muton.net:within(200, func () {
+                return muton.net:within(60000, func () { return pay(100); });
+            });
+        } recover (e) { stdout << e.code << "|" << e.retryable << "|" << e.attempts; }
+        "#,
+    );
+    assert_eq!(out, "net.timeout|false|1");
+    assert_eq!(calls, 1);
+    assert!(elapsed < Duration::from_millis(CALL_TIMEOUT_MS), "{elapsed:?}");
+}
+
+#[test]
+fn within_limit_ends_with_its_callback() {
+    // The call after `within` is only bound by MUTON_CALL_TIMEOUT_MS.
+    let (out, elapsed, calls) = run_with_silent_plugin(
+        "scope",
+        r#"
+        import {service};
+        import muton.net;
+        try { muton.net:within(100, func () { return {service}:pay(1); }); }
+        recover (e) { stdout << e.code << ";"; }
+        try { {service}:pay(2); }
+        recover (e) { stdout << e.code; }
+        "#,
+    );
+    assert_eq!(out, "net.timeout;net.timeout");
+    assert_eq!(calls, 2);
+    assert!(elapsed >= Duration::from_millis(CALL_TIMEOUT_MS + 100), "{elapsed:?}");
+}
+
+#[test]
+fn within_limit_is_shared_by_http_calls() {
+    let slow = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.read(&mut [0u8; 2048]);
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        format!("http://{addr}/")
+    };
+    let url = slow();
+    let out = Engine::new("local")
+        .run_source(&format!(
+            r#"
+            import muton.http;
+            import muton.net;
+            stdout << muton.net:within(2000, func () {{ return muton.http:get("{url}", 1000); }}) << ";";
+            try {{
+                muton.net:within(400, func () {{
+                    muton.http:get("{url}", 1000);
+                    return muton.http:get("{url}", 1000);
+                }});
+            }} recover (e) {{ stdout << e.code; }}
+            "#
+        ))
+        .unwrap();
+    assert_eq!(out.stdout, "ok;net.timeout");
+}

@@ -13,6 +13,7 @@ pub mod jit;
 pub mod lock;
 pub mod mesh;
 pub mod native;
+mod net_limit;
 pub mod object_graph;
 pub mod pb;
 pub mod scheduler;
@@ -2297,6 +2298,7 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.time"
             | "muton.env"
             | "muton.http"
+            | "muton.net"
     )
 }
 
