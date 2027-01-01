@@ -105,9 +105,12 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 
 ## 8. ルートオブジェクト状態のシリアライゼーション
 
-- `mutonse` は起動時にルートオブジェクト状態（値・可視性 `private`/`protected`/`public`・`public` 名前空間）を Protobuf バイナリスナップショット（`RootStateSnapshot`）から自動復元し、終了時に原子的に保存する（一時ファイル経由のリネーム）。
+- `mutonse` は起動時にルートオブジェクト状態（値・可視性 `private`/`protected`/`public`・`public` 名前空間と、`v0.4.0` からは `func`・`contract`・`const`・`strict`・型・freeze。[ADR-026](design-decisions.md)）を Protobuf バイナリスナップショット（`RootStateSnapshot`）から自動復元し、終了時に原子的に保存する（一時ファイル経由のリネーム）。
 - 複数エンジン・複数ユーザー間の衝突を防ぐため、デフォルト保存先はユーザー別・エンジン ID 別に分離される（Windows: `%LOCALAPPDATA%\muton\state\<engine_id>.bin`、Unix: `$HOME/.muton/state/<engine_id>.bin`、`0700`/`0600`）。優先順位は `--no-state` > `--state <file>` > `--state-dir <dir>` > `MUTON_STATE_DIR` > ユーザー別デフォルト。
 - 他ノードからマウントしたリモートコピー（`mutonse.<other_id>.*`）は保存対象から除外し、前回セッションの REPL 変数は新しいエンジン ID へ自動リマップされる。
+- `func` と `contract` はソースの文字列で保存し、起動時に構文解析し直して登録する。ファイル直下の文は再実行しない。`import` したライブラリは名前で読み直す（`v0.4.0`、ADR-026）。
+- 復元は全部か、なしか。読めない・定義を解析できない・ライブラリが見つからないときは、終了コード 1 で起動を止め、状態ファイルを変えない。つながらないプラグインと、型の合わない値は、イベントログに警告を残して続ける。
+- 状態ファイルには `func` のソースが入る。読み込むだけでは実行されないが、呼べば動く。出どころの分からない状態ファイルを `--state` や `:load` に渡さないこと。
 - CLI オプション：`--state <file>` / `--state-dir <dir>` で保存先を指定、`--no-state` で無効化。REPL からは `:save [file]` / `:load [file]` で手動保存・復元も可能。
 - **オブジェクト単位の基本メソッド（`:serialize` / `:restore`）と `contract Serializable`**:
   - すべてのオブジェクト／名前空間に対し、テキスト形式（`MUTON_TEXT_V1`）または Protobuf バイナリ形式（`MTNB\x01`）で保存・復元できる。

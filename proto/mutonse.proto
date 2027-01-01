@@ -139,6 +139,35 @@ message PersistedObjectEntry {
   string path = 1;
   ValueProto value = 2;
   uint32 visibility = 3; // 0 = Private, 1 = Protected, 2 = Public
+  // Value in the notation of MUTON_TEXT_V1, used instead of `value` for deeply nested arrays.
+  string value_text = 4;
+}
+
+// State file format 2 (ADR-026). Format 1 had fields 1 to 4 only.
+message TypedPath {
+  string path = 1;
+  string type_name = 2; // empty: a contract field without a type
+}
+
+message SourceItem {
+  string owner = 1; // full path of the owning boundary; empty for file-level definitions
+  string name = 2;
+  string source = 3;
+  uint32 line = 4;
+  uint32 column = 5;
+}
+
+message DefinitionSource {
+  string boundary = 1;          // boundary that free variables of the funcs resolve in
+  string source_path = 2;       // for messages only; never read on restore
+  repeated string preamble = 3; // `use <path> as <alias>;`
+  repeated SourceItem items = 4;
+}
+
+message PersistedImport {
+  string name = 1;
+  string base_dir = 2; // directory the library was found in
+  bool optional = 3;   // plugin: restoring continues without it
 }
 
 message RootStateSnapshot {
@@ -146,6 +175,19 @@ message RootStateSnapshot {
   string engine_id = 2;
   repeated PersistedObjectEntry objects = 3;
   repeated string public_namespaces = 4;
+  repeated string const_paths = 5;
+  repeated string strict_paths = 6;
+  repeated string frozen_paths = 7;
+  repeated TypedPath member_types = 8;
+  repeated TypedPath contract_fields = 9;
+  repeated string declared_boundaries = 10;
+  repeated string shared_namespaces = 11;
+  repeated DefinitionSource definitions = 12;
+  uint64 next_script_id = 13;
+  uint64 next_anonymous_id = 14;
+  repeated string engine_roots = 15;
+  repeated string shared_roots = 16;
+  repeated PersistedImport imports = 17;
 }
 
 message ValueList {

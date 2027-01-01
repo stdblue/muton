@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
 use muton_lang::ast::{Expr, ExprKind, Literal, UnaryOp, Visibility};
-use muton_lang::ir::{IrBlock, IrProgram, LockMode, LockTarget};
+use muton_lang::ir::{IrBlock, IrProgram, IrVarDecl, LockMode, LockTarget};
 
 use crate::executor::{FuncRegistry, RuntimeError};
 use crate::jit::{execute_block_with_mode, ExecutionMode};
@@ -47,6 +47,52 @@ pub fn run_program(
     run_program_with_origin(ir, graph, locks, funcs, stdio, mode, anon_counter, None)
 }
 
+/// Value of a member initializer that is known without running anything.
+fn static_init_value(v: &IrVarDecl) -> Option<Value> {
+    v.init_expr.as_ref().and_then(eval_const_init_expr).or_else(|| {
+        v.init_literal.as_ref().map(|lit| match lit {
+            Literal::Int(n) => Value::Int(*n),
+            Literal::Float(f) => Value::Float(*f),
+            Literal::String(s) => Value::str(s.clone()),
+            Literal::Bool(b) => Value::Bool(*b),
+        })
+    })
+}
+
+/// A member that exists already keeps its value when its boundary is declared again. Reject the
+/// declaration if that value cannot be what it says: a const of another value, or another type
+/// (ADR-026 2.5). Checked before anything is registered.
+fn check_redeclared_members(ir: &IrProgram, graph: &ObjectGraph) -> Result<(), RuntimeError> {
+    for m in &ir.modules {
+        let runs_statements = m
+            .funcs
+            .iter()
+            .any(|f| f.name.starts_with(muton_lang::boundary_init::BOUNDARY_INIT_PREFIX));
+        for v in &m.vars {
+            let Some(held) = graph.read(&v.path) else { continue };
+            // Other initializers run and assign; the assignment itself is checked.
+            let Some(new) = static_init_value(v) else { continue };
+            // Statements of a const boundary may have changed the member before it became const.
+            if v.is_const && !(m.is_const && runs_statements) && *held != new {
+                return Err(crate::executor::const_redeclared(&v.path, Some((held, &new))));
+            }
+            if let Some(expected) = &v.explicit_type {
+                if !crate::executor::value_matches_type(held, expected) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "TypeError: '{}' is declared as '{expected}' but already holds {held:?} (a declared member keeps its value)",
+                            v.path
+                        ),
+                    )
+                    .with_hint(format!("convert it first, e.g. 'x = x:{expected};', or start empty with '--no-state'")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Multi-threaded Promise DAG scheduler with optional canonical `source_file` path for
 /// shared-boundary (`//! muton:boundary`) collision detection (Issue #23).
 #[allow(clippy::too_many_arguments)]
@@ -69,6 +115,7 @@ pub fn run_program_with_origin(
     // ADR-022 2.6: a boundary declared in this program must not be used by a block that comes
     // before its declaration in source order. Checked before anything runs.
     check_use_before_declaration(ir, funcs)?;
+    check_redeclared_members(ir, &graph.read().expect("object graph poisoned"))?;
 
     // Pre-execution validation (Issue #23): shared-boundary name collision check.
     // Fails fast before registering any symbols or executing any block.
@@ -239,18 +286,7 @@ pub fn run_program_with_origin(
                         vis_to_mark.push((v.path.clone(), effective));
                     }
                     if g.read(&v.path).is_none() {
-                        let resolved = v
-                            .init_expr
-                            .as_ref()
-                            .and_then(eval_const_init_expr)
-                            .or_else(|| {
-                                v.init_literal.as_ref().map(|lit| match lit {
-                                    Literal::Int(n) => Value::Int(*n),
-                                    Literal::Float(f) => Value::Float(*f),
-                                    Literal::String(s) => Value::str(s.clone()),
-                                    Literal::Bool(b) => Value::Bool(*b),
-                                })
-                            });
+                        let resolved = static_init_value(v);
                         let has_static_init = resolved.is_some();
                         // ADR-022: members initialized by the boundary initializer start from
                         // the zero value of their declared (or inferred) type.

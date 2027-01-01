@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体（[expected-failures.txt](expected-failures.txt) 基準）: v0.3.2 リリース準備の時点で 192 件中 191 PASS / **既知 FAIL 1 件**（将来版 #20）。過去の記録: `feat/json-array`（#29 解消）の時点で 181 件中 180 PASS / **既知 FAIL 1 件**（将来版 #20）。過去の記録: v0.3.1 リリース準備の時点で 181 件中 179 PASS / 既知 FAIL 2 件（将来版 #20、JSON 拡充待ち #29）。過去の記録: `fix/v0.2.5`（#30、#32〜#35 解消）の時点で 171 件中 169 PASS / **既知 FAIL 2 件**（将来版 #20、JSON 拡充待ち #29）。過去の記録: ADR-022（#31 解消）と棚卸しの障害登録（#32〜#35）の時点で 171 件中 164 PASS / 既知 FAIL 7 件（#20、#29、#30、#32〜#35）。v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / 既知 FAIL 3 件。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / 既知 FAIL 1 件（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
+全体（[expected-failures.txt](expected-failures.txt) 基準）: ADR-026 の実装時点で 194 件中 193 PASS / **既知 FAIL 1 件**（将来版 #20）。過去の記録: v0.3.2 リリース準備の時点で 192 件中 191 PASS / **既知 FAIL 1 件**（将来版 #20）。過去の記録: `feat/json-array`（#29 解消）の時点で 181 件中 180 PASS / **既知 FAIL 1 件**（将来版 #20）。過去の記録: v0.3.1 リリース準備の時点で 181 件中 179 PASS / 既知 FAIL 2 件（将来版 #20、JSON 拡充待ち #29）。過去の記録: `fix/v0.2.5`（#30、#32〜#35 解消）の時点で 171 件中 169 PASS / **既知 FAIL 2 件**（将来版 #20、JSON 拡充待ち #29）。過去の記録: ADR-022（#31 解消）と棚卸しの障害登録（#32〜#35）の時点で 171 件中 164 PASS / 既知 FAIL 7 件（#20、#29、#30、#32〜#35）。v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / 既知 FAIL 3 件。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / 既知 FAIL 1 件（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -139,7 +139,9 @@
 | — | `:restore` / `load_json` が型宣言を無視する | `tests/functional/error_handling/restore_type_check.mtn` | 解消（v0.3.2） |
 | — | JSON の `.` を含むキーが入れ子に変わり、`.` と空文字のキーが消え、`=` を含むと止まる | `tests/functional/io_stdlib/json_special_keys.mtn` | 解消（v0.3.2） |
 | — | JSON の `\uXXXX` の 2 つ組が黙って消える | `tests/functional/io_stdlib/json_unicode_escape.mtn` | 解消（v0.3.2） |
-| — | 配列の入れ子が 49 段前後を超える値は、状態ファイルと `:serialize("binary")` に書けるが読み戻せない（Protobuf の再帰上限）。状態ファイルでは全体が復元されない | なし（手動で確認） | 未対応（v0.4.0 の耐久確定で扱う） |
+| — | 配列の入れ子が 49 段前後を超える値は、状態ファイルと `:serialize("binary")` に書けるが読み戻せない（Protobuf の再帰上限）。状態ファイルでは全体が復元されない | `tests/functional/io_stdlib/serialize_binary_deep.mtn`、`crates/mutonse/src/state_file.rs` | 解消（v0.4.0、ADR-026） |
+| — | `loop` の中の `const` が 2 周目でエラーになり、終わった `loop` の `const` が次の `loop` の同名の `const` を妨げる | `tests/functional/basic/const_in_loop.mtn` | 解消（v0.4.0） |
+| — | ファイル直下や取り込んだスクリプトの `var t:integer` は、宣言したセルの外（別の `{}`、REPL の次の行）から違う型を代入できる。状態ファイルにも型が残らない。バウンダリーのメンバーは止まる | なし（`var t:integer = 0; { t = "a"; }` で確認） | 未対応 |
 
 ## 優先度と対応版（2026-12-18 振り分け、master `0564c3e`）
 

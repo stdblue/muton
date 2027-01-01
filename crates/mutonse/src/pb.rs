@@ -188,6 +188,53 @@ pub struct PersistedObjectEntry {
     /// 0 = Private, 1 = Protected, 2 = Public
     #[prost(uint32, tag = "3")]
     pub visibility: u32,
+    /// Value in the notation of `MUTON_TEXT_V1`, used instead of `value` for deeply nested arrays.
+    #[prost(string, tag = "4")]
+    pub value_text: String,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TypedPath {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub type_name: String,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SourceItem {
+    #[prost(string, tag = "1")]
+    pub owner: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub source: String,
+    #[prost(uint32, tag = "4")]
+    pub line: u32,
+    #[prost(uint32, tag = "5")]
+    pub column: u32,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DefinitionSource {
+    #[prost(string, tag = "1")]
+    pub boundary: String,
+    #[prost(string, tag = "2")]
+    pub source_path: String,
+    #[prost(string, repeated, tag = "3")]
+    pub preamble: Vec<String>,
+    #[prost(message, repeated, tag = "4")]
+    pub items: Vec<SourceItem>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PersistedImport {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub base_dir: String,
+    #[prost(bool, tag = "3")]
+    pub optional: bool,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -200,6 +247,32 @@ pub struct RootStateSnapshot {
     pub objects: Vec<PersistedObjectEntry>,
     #[prost(string, repeated, tag = "4")]
     pub public_namespaces: Vec<String>,
+    #[prost(string, repeated, tag = "5")]
+    pub const_paths: Vec<String>,
+    #[prost(string, repeated, tag = "6")]
+    pub strict_paths: Vec<String>,
+    #[prost(string, repeated, tag = "7")]
+    pub frozen_paths: Vec<String>,
+    #[prost(message, repeated, tag = "8")]
+    pub member_types: Vec<TypedPath>,
+    #[prost(message, repeated, tag = "9")]
+    pub contract_fields: Vec<TypedPath>,
+    #[prost(string, repeated, tag = "10")]
+    pub declared_boundaries: Vec<String>,
+    #[prost(string, repeated, tag = "11")]
+    pub shared_namespaces: Vec<String>,
+    #[prost(message, repeated, tag = "12")]
+    pub definitions: Vec<DefinitionSource>,
+    #[prost(uint64, tag = "13")]
+    pub next_script_id: u64,
+    #[prost(uint64, tag = "14")]
+    pub next_anonymous_id: u64,
+    #[prost(string, repeated, tag = "15")]
+    pub engine_roots: Vec<String>,
+    #[prost(string, repeated, tag = "16")]
+    pub shared_roots: Vec<String>,
+    #[prost(message, repeated, tag = "17")]
+    pub imports: Vec<PersistedImport>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]

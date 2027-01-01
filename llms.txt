@@ -84,6 +84,7 @@ var port = muton.env:get_or("PORT", "8080") >> muton.str:trim >> :integer >> rec
 - `foreach` は配列と `stdin:lines` だけ。バウンダリーは `obj:keys` / `obj:values` を明示する。対象は開始時に 1 回だけスナップショットされる。
 - `break` は最内の loop か switch、`continue` は最内の loop。
 - ループ全体で 1 トランザクション。途中で失敗するとループ前の状態へ戻る。1 反復ごとに戻したいときはループ内に `try` を置く。
+- 状態ファイル（`--state`）で再起動すると、値のほか `func`・`const`・型・freeze も戻る（v0.4.0、ADR-026）。2 回目の実行で `const` を違う値にすると `access.readonly` で止まるので、時刻など毎回変わる値は `var` にする。
 
 ## 関数（func）とメッセージ
 

@@ -19,6 +19,7 @@ pub mod object_graph;
 pub mod pb;
 pub mod scheduler;
 pub mod serializer;
+mod state_file;
 pub mod stdio;
 pub mod value;
 pub mod wasm_plugin;
@@ -52,7 +53,6 @@ use crate::value::Value;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_STATE_FILE: &str = ".mutonse_state.bin";
-const STATE_FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -123,7 +123,7 @@ pub struct Engine {
     peers: RwLock<BTreeMap<String, String>>,
     service_catalog: RwLock<BTreeMap<String, ServiceInfo>>,
     search_paths: RwLock<Vec<PathBuf>>,
-    loaded_imports: Mutex<BTreeSet<String>>,
+    loaded_imports: Mutex<BTreeMap<String, ImportOrigin>>,
     state_file: RwLock<Option<PathBuf>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_done: AtomicBool,
@@ -208,7 +208,7 @@ impl Engine {
             peers: RwLock::new(BTreeMap::new()),
             service_catalog: RwLock::new(BTreeMap::new()),
             search_paths: RwLock::new(default_paths),
-            loaded_imports: Mutex::new(BTreeSet::new()),
+            loaded_imports: Mutex::new(BTreeMap::new()),
             state_file: RwLock::new(None),
             shutdown_tx: watch::channel(false).0,
             shutdown_done: AtomicBool::new(false),
@@ -507,7 +507,7 @@ impl Engine {
         default_sid: Option<String>,
     ) -> Result<RunOutput, EngineError> {
         let mut program = muton_lang::parse(source)?;
-        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+        muton_lang::alias::resolve_aliases_keeping_source(&mut program, source, source_file)
             .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
         let sid = header
             .boundary
@@ -588,7 +588,7 @@ impl Engine {
                 .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
         }
         let mut program = muton_lang::parse(source)?;
-        muton_lang::alias::resolve_aliases_and_check_imports(&mut program)
+        muton_lang::alias::resolve_aliases_keeping_source(&mut program, source, None)
             .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
         let boundary = header.boundary.as_deref().unwrap_or("repl");
         let ir =
@@ -775,7 +775,12 @@ impl Engine {
                             })?;
                     }
                     let mut parsed = muton_lang::parse(&src)?;
-                    muton_lang::alias::resolve_aliases_and_check_imports(&mut parsed).map_err(
+                    muton_lang::alias::resolve_aliases_keeping_source(
+                        &mut parsed,
+                        &src,
+                        Some(&canonical_str),
+                    )
+                    .map_err(
                         |e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())),
                     )?;
                     let child_base = canonical.parent().map(Path::to_path_buf);
@@ -902,7 +907,7 @@ impl Engine {
                 .loaded_imports
                 .lock()
                 .expect("loaded_imports poisoned")
-                .contains(&mod_name)
+                .contains_key(&mod_name)
             {
                 continue;
             }
@@ -957,7 +962,7 @@ impl Engine {
                     self.loaded_imports
                         .lock()
                         .expect("loaded_imports poisoned")
-                        .insert(mod_name.clone());
+                        .insert(mod_name.clone(), ImportOrigin::Library(library_root(&file_path, imp)));
                 }
                 Some(ImportSource::WasmFile(wasm_path)) => {
                     self.load_wasm_file(&mod_name, &wasm_path)
@@ -965,20 +970,20 @@ impl Engine {
                     self.loaded_imports
                         .lock()
                         .expect("loaded_imports poisoned")
-                        .insert(mod_name.clone());
+                        .insert(mod_name.clone(), ImportOrigin::Plugin);
                 }
                 Some(ImportSource::GrpcService(endpoint)) => {
                     self.mount_plugin(&mod_name, endpoint);
                     self.loaded_imports
                         .lock()
                         .expect("loaded_imports poisoned")
-                        .insert(mod_name.clone());
+                        .insert(mod_name.clone(), ImportOrigin::Plugin);
                 }
                 None if is_builtin_virtual_import(&mod_name) => {
                     self.loaded_imports
                         .lock()
                         .expect("loaded_imports poisoned")
-                        .insert(mod_name.clone());
+                        .insert(mod_name.clone(), ImportOrigin::Builtin);
                 }
                 None => {
                     loading.remove(&mod_name);
@@ -2147,139 +2152,6 @@ impl Engine {
             .expect("state_file lock poisoned")
             .clone()
     }
-
-    /// Serialize the current local root Object Graph state (values, visibility, public namespaces)
-    /// to a binary Protobuf snapshot file (atomically via a temporary file).
-    pub fn save_state(&self, path: impl AsRef<Path>) -> Result<usize, String> {
-        use prost::Message;
-
-        let path = path.as_ref();
-        let (entries, public_namespaces) = {
-            let g = self.graph.read().expect("object graph poisoned");
-            let snap = g.snapshot();
-            let self_prefix = format!("mutonse.{}.", self.id);
-            let mut entries = Vec::new();
-            for (obj_path, val) in snap {
-                // Exclude remote peer mounts (`mutonse.<other_id>.*`)
-                if obj_path.starts_with("mutonse.") && !obj_path.starts_with(&self_prefix) {
-                    continue;
-                }
-                let vis_code = match g.visibility(&obj_path) {
-                    muton_lang::ast::Visibility::Private => 0,
-                    muton_lang::ast::Visibility::Protected => 1,
-                    muton_lang::ast::Visibility::Public => 2,
-                };
-                entries.push(pb::PersistedObjectEntry {
-                    path: obj_path,
-                    value: Some(mesh::value_to_proto(&val)),
-                    visibility: vis_code,
-                });
-            }
-            (entries, g.public_namespaces())
-        };
-
-        let count = entries.len();
-        let payload = pb::RootStateSnapshot {
-            format_version: STATE_FORMAT_VERSION,
-            engine_id: self.id.clone(),
-            objects: entries,
-            public_namespaces,
-        };
-        let bytes = payload.encode_to_vec();
-
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                auth::ensure_private_dir(parent)?;
-            }
-        }
-        let tmp_path = path.with_extension("tmp");
-        fs::write(&tmp_path, &bytes)
-            .map_err(|e| format!("failed to write state file '{}': {e}", tmp_path.display()))?;
-        auth::restrict_file_permissions(&tmp_path);
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            // Fallback on Windows if rename over existing target fails
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path).map_err(|e2| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "failed to finalize state file '{}' ({err}; retry: {e2})",
-                    path.display()
-                )
-            })?;
-        }
-        auth::restrict_file_permissions(path);
-        Ok(count)
-    }
-
-    /// Restore root Object Graph state from a previously saved Protobuf snapshot file.
-    /// Returns `Ok(0)` if the file does not yet exist.
-    pub fn load_state(&self, path: impl AsRef<Path>) -> Result<usize, String> {
-        use prost::Message;
-
-        let path = path.as_ref();
-        if !path.exists() {
-            return Ok(0);
-        }
-        let bytes = fs::read(path)
-            .map_err(|e| format!("failed to read state file '{}': {e}", path.display()))?;
-        let snap = pb::RootStateSnapshot::decode(bytes.as_slice())
-            .map_err(|e| format!("failed to decode state file '{}': {e}", path.display()))?;
-        if snap.format_version != STATE_FORMAT_VERSION {
-            return Err(format!(
-                "unsupported state file format version {} (expected {})",
-                snap.format_version, STATE_FORMAT_VERSION
-            ));
-        }
-
-        let old_engine_prefix = format!("mutonse.{}.", snap.engine_id);
-        let new_engine_prefix = format!("mutonse.{}.", self.id);
-
-        let mut restored_engine_roots = BTreeSet::new();
-        let mut restored_objects = Vec::with_capacity(snap.objects.len());
-        for entry in snap.objects {
-            let val = entry
-                .value
-                .as_ref()
-                .map(mesh::proto_to_value)
-                .unwrap_or(Value::Void);
-            let vis = match entry.visibility {
-                1 => muton_lang::ast::Visibility::Protected,
-                2 => muton_lang::ast::Visibility::Public,
-                _ => muton_lang::ast::Visibility::Private,
-            };
-            // Remap previous session's engine-scoped paths (`mutonse.<old_id>.*`) to this engine's ID
-            let remapped_path = if !snap.engine_id.is_empty()
-                && entry.path.starts_with(&old_engine_prefix)
-            {
-                let rest = &entry.path[old_engine_prefix.len()..];
-                if matches!(
-                    vis,
-                    muton_lang::ast::Visibility::Public | muton_lang::ast::Visibility::Protected
-                ) {
-                    if let Some(root) = rest.split('.').next() {
-                        if !root.is_empty() && root != "repl" {
-                            restored_engine_roots.insert(root.to_string());
-                        }
-                    }
-                }
-                format!("{new_engine_prefix}{rest}")
-            } else {
-                entry.path
-            };
-            restored_objects.push((remapped_path, val, vis));
-        }
-        if !restored_engine_roots.is_empty() {
-            let mut reg = self.funcs.write().expect("func registry poisoned");
-            reg.engine_roots.extend(restored_engine_roots);
-        }
-
-        let count = self
-            .graph
-            .write()
-            .expect("object graph poisoned")
-            .restore_state(restored_objects, snap.public_namespaces);
-        Ok(count)
-    }
 }
 
 impl Drop for Engine {
@@ -2293,6 +2165,24 @@ impl Drop for Engine {
             }
         }
     }
+}
+
+/// Where a loaded import came from, so that it can be loaded again after a restart (ADR-026).
+enum ImportOrigin {
+    /// `.mtn` library, with the directory the module path is relative to.
+    Library(PathBuf),
+    /// Wasm or gRPC plugin. It may be unavailable when the state is restored.
+    Plugin,
+    Builtin,
+}
+
+/// Directory `module` was found in: `<root>/a/b.mtn` or `<root>/a/b/mod.mtn` for `a.b`.
+fn library_root(file: &Path, module: &[String]) -> PathBuf {
+    let file = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let is_mod_file = file.file_stem().is_some_and(|s| s == "mod")
+        && module.last().is_some_and(|m| m != "mod");
+    let up = module.len() + usize::from(is_mod_file);
+    file.ancestors().nth(up).unwrap_or(Path::new("")).to_path_buf()
 }
 
 enum ImportSource {

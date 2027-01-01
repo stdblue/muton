@@ -27,6 +27,15 @@ fn print_usage() {
     eprintln!("  muton_cli uml    [--kind object|sequence|dag] [--format mermaid|plantuml] <file | -e source>");
 }
 
+/// ADR-026: running without the saved funcs and consts would leave the state unguarded.
+fn exit_on_restore_failure(state_file: &std::path::Path, err: &str) -> ! {
+    eprintln!(
+        "error: failed to restore state from '{}': {err}\n  hint: the file was not changed; start empty with '--no-state'",
+        state_file.display()
+    );
+    process::exit(1);
+}
+
 fn read_source(args: &[String]) -> String {
     match args.first().map(String::as_str) {
         Some("-e") => match args.get(1) {
@@ -740,10 +749,7 @@ fn run_command() {
             engine.enable_live_stdio();
             if let Some(ref sf) = cfg.resolve_state_file(&engine.id) {
                 if let Err(err) = engine.enable_state_file(sf) {
-                    eprintln!(
-                        "warning: failed to restore state from '{}': {err}",
-                        sf.display()
-                    );
+                    exit_on_restore_failure(sf, &err);
                 }
             }
             let run_result = match args.get(i).map(String::as_str) {

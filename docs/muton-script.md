@@ -315,7 +315,7 @@ var port = muton.env:get("PORT")
 - **`public`**: 既存データへのリモートアクセスに加え、**リモートからのオブジェクト拡張（`var mutonse.<id>.<ns>.<name> = ...;`）も許可**する（他ノードからは所有者プレフィックス `mutonse.<owner_id>.*` 付きでマウント）。
 - **`public shared`**: 複数 `mutonse` ノード間で**統合共有名前空間**を宣言する（例：`public shared SharedRoom { var count = 0; }`）。接続ノード間で `mutonse.<id>.` プレフィックスを付けず直接 `SharedRoom.*` として双方向同期される。
 - **不変性（`const` と `contract Freezable`）**:
-  - `const X = 10;` / `const Defaults { ... }` は**解除不可の永続定数**（書き換え・削除・`:unfreeze` はすべて Fail-Fast）。
+  - `const X = 10;` / `const Defaults { ... }` は**解除不可の永続定数**（書き換え・削除・`:unfreeze` はすべて Fail-Fast）。同じ値での再宣言は通り、違う値での再宣言は `access.readonly` で止まる。状態ファイルからの復元後も同じ（`v0.4.0`、[ADR-026](design-decisions.md)）。`{}` やループの中の `const` はその場限りで、ループでは周回ごとに新しい定数になる。
   - 可変オブジェクトは標準ライブラリ `std/muton/freezable.mtn`（`public contract Freezable { func freeze; func unfreeze; func is_frozen; }`）および組み込み `:freeze` / `:unfreeze` / `:is_frozen` により動的に書き込み保護・解除でき、凍結状態も Object Graph（Undo / `try / recover`）で管理される。
 ### 5.4 メッセージングと `func`（ファンクタ）
 - 任意のメモリ空間（オブジェクト）に対し `<target>:<func_name>` / `<target>:<func_name>(args...)` でメッセージ送信できる。

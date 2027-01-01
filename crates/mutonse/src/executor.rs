@@ -122,9 +122,14 @@ impl FuncRegistry {
         }
         None
     }
+    /// Whether funcs of this boundary are L3 (REPL and unnamed scripts) rather than L4.
+    pub(crate) fn is_script_scope(script_id: &str) -> bool {
+        script_id == "repl" || script_id.starts_with("script_")
+    }
+
     /// Register a standalone `func` under its owning boundary (`script_id`).
     pub fn register_standalone(&mut self, origin: &str, func: FuncDecl) {
-        if origin == "repl" || origin.starts_with("script_") {
+        if Self::is_script_scope(origin) {
             self.script_funcs.insert(func.name.clone(), func);
         } else {
             self.imported_funcs
@@ -925,12 +930,18 @@ pub fn execute_block(
 
         let loop_body = &block.body;
         let mut iters: usize = 0;
+        // `const` in the loop body (not in `define`) is a new constant in every iteration.
+        let body_consts = ctx.pending_consts.clone();
 
         loop {
             // ADR-014: Single cooperative safepoint at the loop header (immediately after `define`,
             // before each iteration body). Initial entry, back-edges, and all `continue` paths
             // pass through this point. No fixed iteration limit (Issue #15).
             cooperative_loop_yield(&mut iters);
+            for p in &body_consts {
+                ctx.const_paths.remove(p);
+                ctx.pending_consts.insert(p.clone());
+            }
 
             let mut should_break = false;
             for stmt in loop_body {
@@ -969,6 +980,16 @@ pub fn execute_block(
     for p in ctx.pending_consts {
         new_consts.insert(p);
     }
+    // Names local to this block or to a func are free again once it ends.
+    let block_dot = format!(".block_{}.", block.id);
+    let local: BTreeSet<&String> = block
+        .init_vars
+        .iter()
+        .map(|v| &v.path)
+        .filter(|p| p.contains(&block_dot))
+        .collect();
+    new_consts.retain(|p| !p.starts_with(ARG_RANGE_START) && !local.contains(p));
+    ctx.strict_paths.retain(|p| !local.contains(p));
 
     Ok(BlockExecResult {
         changes,
@@ -1448,6 +1469,19 @@ impl<'f> ExecContext<'f> {
             || matches!(self.funcs.contract_protected_fields.get(path), Some(Some(t)) if t == "float")
     }
 
+    /// True when the running block declares `const <path>` and it is const already: the same
+    /// file run again, possibly after its state was restored. An equal value passes (ADR-026 2.5).
+    fn redeclares_const(&self, path: &str) -> bool {
+        !self.pending_consts.is_empty()
+            && self.pending_consts.contains(path)
+            && crate::object_graph::path_or_ancestor_in(&self.const_paths, path)
+    }
+
+    /// Current value of a redeclared const; `None` if it has none (e.g. after `:undo`).
+    fn held_const(&self, path: &str) -> Option<&Value> {
+        self.memory.get(path).filter(|v| !matches!(v, Value::Void))
+    }
+
     fn check_writable(&self, path: &str) -> Result<(), RuntimeError> {
         if crate::object_graph::path_or_ancestor_in(&self.const_paths, path) {
             return Err(RuntimeError::with_code(
@@ -1635,8 +1669,14 @@ impl<'f> ExecContext<'f> {
             })?;
             let (_, source) = muton_lang::header::parse_header_bytes(&bytes)
                 .map_err(|e| RuntimeError::new(format!("{}: {e}", canonical.display())))?;
-            let parsed = muton_lang::parse(&source)
+            let mut parsed = muton_lang::parse(&source)
                 .map_err(|e| RuntimeError::new(format!("{}: {e}", canonical.display())))?;
+            muton_lang::alias::resolve_aliases_keeping_source(
+                &mut parsed,
+                &source,
+                Some(&canonical_str),
+            )
+            .map_err(|e| RuntimeError::with_code(e.code, format!("{}: {e}", canonical.display())))?;
             (parsed, canonical.parent().map(std::path::Path::to_path_buf))
         };
 
@@ -1832,6 +1872,13 @@ impl<'f> ExecContext<'f> {
                     self.local_loaded_includes.insert(k, v);
                 }
             }
+            self.const_paths.extend(
+                child
+                    .const_paths
+                    .into_iter()
+                    .chain(child.pending_consts)
+                    .filter(|p| !p.starts_with(ARG_RANGE_START)),
+            );
             for sp in child.strict_paths {
                 if !sp.starts_with(ARG_RANGE_START) {
                     self.strict_paths.insert(sp);
@@ -2237,6 +2284,7 @@ impl<'f> ExecContext<'f> {
                     return_type: return_type.clone(),
                     body: body.clone(),
                     span: expr.span,
+                    source: Default::default(),
                 };
                 Ok(Some(CallableSpec {
                     func: std::rc::Rc::new(decl),
@@ -2740,7 +2788,7 @@ impl<'f> ExecContext<'f> {
     #[cold]
     #[inline(never)]
     fn enter_boundary_init(
-        &self,
+        &mut self,
         scope: &str,
         fname: &str,
         child_type_constraints: &mut HashMap<String, String>,
@@ -2751,11 +2799,19 @@ impl<'f> ExecContext<'f> {
                 child_type_constraints.insert(p.clone(), t.clone());
             }
         }
-        self.funcs
+        let consts = self
+            .funcs
             .boundary_init_consts
             .get(&key)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // On a second run these are const already; the initializer may assign equal values.
+        for p in &consts {
+            if crate::object_graph::path_or_ancestor_in(&self.const_paths, p) {
+                self.pending_consts.insert(p.clone());
+            }
+        }
+        consts
     }
 
     /// ADR-022: promote the boundary's deferred `const` paths once its initializer returns.
@@ -3233,9 +3289,23 @@ impl<'f> ExecContext<'f> {
                                 let path = self.resolve_path(target)?;
                                 self.check_lambda_assign_target(&path, target)?;
                                 self.check_assign_target_declared(&path, target)?;
-                                self.check_writable(&path)?;
+                                let redeclared =
+                                    *op == AssignOp::Assign && self.redeclares_const(&path);
+                                if !redeclared {
+                                    self.check_writable(&path)?;
+                                }
                                 if *op == AssignOp::Assign {
                                     if let Some(snap) = self.try_eval_clone_or_reject_boundary(value)? {
+                                        if redeclared {
+                                            let held = capture_entries(&self.memory, &path);
+                                            if held == snap.entries && self.held_const(&path).is_none() {
+                                                val_stack.push(Value::Void);
+                                                return Ok(());
+                                            }
+                                            if !held.is_empty() || self.held_const(&path).is_some() {
+                                                return Err(const_redeclared(&path, None));
+                                            }
+                                        }
                                         self.store_cloned_boundary(&path, snap, false, false, None)?;
                                         val_stack.push(Value::Void);
                                         return Ok(());
@@ -4582,6 +4652,15 @@ impl<'f> ExecContext<'f> {
                                 path
                             ),
                         ));
+                    }
+                    if self.redeclares_const(&path) {
+                        if let Some(held) = self.held_const(&path) {
+                            if op != AssignOp::Assign || *held != rhs {
+                                return Err(const_redeclared(&path, Some((held, &rhs))));
+                            }
+                        } else if !capture_entries(&self.memory, &path).is_empty() {
+                            return Err(const_redeclared(&path, None));
+                        }
                     }
                     let new_val = match op {
                         AssignOp::Assign => rhs,
@@ -6389,6 +6468,29 @@ pub(crate) fn verify_contract_against_deferred(
         }
     }
     Ok(())
+}
+
+/// Members below `path`, by relative path.
+fn capture_entries(memory: &BTreeMap<String, Value>, path: &str) -> Vec<(String, Value)> {
+    let dot = format!("{path}.");
+    memory
+        .range(dot.clone()..)
+        .take_while(|(k, _)| k.starts_with(&dot))
+        .map(|(k, v)| (k[dot.len()..].to_string(), v.clone()))
+        .collect()
+}
+
+/// A const was declared again with another value (ADR-026 2.5).
+pub(crate) fn const_redeclared(path: &str, values: Option<(&Value, &Value)>) -> RuntimeError {
+    let detail = match values {
+        Some((held, new)) => format!(": it holds {held:?}, the declaration says {new:?}"),
+        None => " with another value".to_string(),
+    };
+    RuntimeError::with_code(
+        "access.readonly",
+        format!("cannot redeclare const object '{path}'{detail}"),
+    )
+    .with_hint("a const keeps its value, also in a restored state; use 'var' if it changes between runs, or start empty with '--no-state'")
 }
 
 pub(crate) fn value_matches_type(val: &Value, expected: &str) -> bool {

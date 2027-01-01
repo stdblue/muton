@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::token::Span;
@@ -86,7 +87,9 @@ impl Scope {
     }
 }
 
-struct Resolver {
+struct Resolver<'a> {
+    /// Program text and its file name, when definitions should remember their source (ADR-026).
+    source: Option<(&'a str, Option<&'a str>)>,
     /// All module paths declared by top-level `import` in this file.
     all_imports: BTreeSet<Vec<String>>,
     /// All aliases declared by top-level `import ... as <alias>` in this file.
@@ -97,8 +100,27 @@ struct Resolver {
     seen_import_aliases: BTreeSet<String>,
 }
 
-impl Resolver {
-    fn new(program: &Program) -> Self {
+impl<'a> Resolver<'a> {
+    fn def_source(&self, span: Span, scope: &Scope) -> DefSource {
+        let Some((text, path)) = self.source else {
+            return DefSource::default();
+        };
+        DefSource(text.get(span.start..span.end).map(|text| {
+            Arc::new(DefText {
+                path: path.map(str::to_string),
+                aliases: scope
+                    .aliases
+                    .iter()
+                    .map(|(a, p)| (a.clone(), p.clone()))
+                    .collect(),
+                text: text.to_string(),
+                line: span.line,
+                column: span.column,
+            })
+        }))
+    }
+
+    fn new(program: &Program, source: Option<(&'a str, Option<&'a str>)>) -> Self {
         let mut all_imports = BTreeSet::new();
         let mut all_import_aliases = BTreeMap::new();
         for item in &program.items {
@@ -110,6 +132,7 @@ impl Resolver {
             }
         }
         Self {
+            source,
             all_imports,
             all_import_aliases,
             seen_imports: BTreeSet::new(),
@@ -176,6 +199,7 @@ impl Resolver {
                 }
             }
             Item::Contract(decl) => {
+                decl.source = self.def_source(decl.span, scope);
                 for m in &mut decl.members {
                     match m {
                         ContractMember::Var { type_hint, .. } => {
@@ -199,6 +223,7 @@ impl Resolver {
                 }
             }
             Item::Func(func) => {
+                func.source = self.def_source(func.span, scope);
                 if let Some(tc) = &mut func.target_contract {
                     *tc = scope.expand_chain(tc);
                 }
@@ -519,6 +544,32 @@ fn chain_to_expr(chain: &[String], span: Span) -> Expr {
 /// Statically expand `import ... as` / `use ... as` aliases and verify that top-level
 /// imported libraries are not referenced before their `import` statement (ADR-003, #18).
 pub fn resolve_aliases_and_check_imports(program: &mut Program) -> Result<(), AliasError> {
-    let mut resolver = Resolver::new(program);
-    resolver.resolve_program(program)
+    Resolver::new(program, None).resolve_program(program)
+}
+
+/// Same as `resolve_aliases_and_check_imports`, and keeps the source text of every `func` and
+/// `contract` so that it can be saved (ADR-026). `source` must be the text `program` was parsed from.
+pub fn resolve_aliases_keeping_source(
+    program: &mut Program,
+    source: &str,
+    path: Option<&str>,
+) -> Result<(), AliasError> {
+    Resolver::new(program, Some((source, path))).resolve_program(program)
+}
+
+/// Same as `resolve_aliases_keeping_source` for a definition read back from a state file:
+/// `aliases` are the (already expanded) aliases that were visible where it was written.
+pub fn resolve_saved_definition(
+    program: &mut Program,
+    aliases: &[(String, Vec<String>)],
+    source: &str,
+    path: Option<&str>,
+) -> Result<(), AliasError> {
+    let mut resolver = Resolver::new(program, Some((source, path)));
+    let mut scope = Scope::root();
+    scope.aliases.extend(aliases.iter().cloned());
+    for item in &mut program.items {
+        resolver.resolve_item(item, &mut scope)?;
+    }
+    Ok(())
 }
