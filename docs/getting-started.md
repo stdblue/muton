@@ -111,6 +111,10 @@ cargo run -p muton-cli --bin muton_cli -- attach main_server
 
 保存先の優先順位：`--no-state` > `--state <file>` > `--state-dir <dir>` > 環境変数 `MUTON_STATE_DIR` > ユーザー別デフォルト。
 
+`v0.4.0` からは、値だけでなく `func`・`const`・型・freeze も保存されます。同じファイルを `--state` で 2 回実行すると、2 回目の `const` は同じ値なら通り、違う値ならエラーになります。状態ファイルを復元できないときは終了コード 1 で止まります（ファイルは変わりません）。
+
+状態を使わずに実行するには：
+
 ```powershell
 cargo run -p muton-cli -- run --no-state examples/hello.mtn
 ```

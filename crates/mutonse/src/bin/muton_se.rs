@@ -306,10 +306,14 @@ async fn run() {
                 );
             }
             Ok(_) => {}
-            Err(err) => eprintln!(
-                "warning: failed to restore state from '{}': {err}",
-                sf.display()
-            ),
+            // ADR-026: running without the saved funcs and consts would leave the state unguarded.
+            Err(err) => {
+                eprintln!(
+                    "error: failed to restore state from '{}': {err}\n  hint: the file was not changed; start empty with '--no-state'",
+                    sf.display()
+                );
+                process::exit(1);
+            }
         }
     }
 

@@ -97,6 +97,20 @@ impl ObjectGraph {
         self.shared_namespaces.insert(ns);
     }
 
+    pub fn shared_namespaces(&self) -> &BTreeSet<String> {
+        &self.shared_namespaces
+    }
+
+    /// True until something is attached.
+    pub fn is_pristine(&self) -> bool {
+        self.nodes.len() == 1 && self.current_node().snapshot.is_empty()
+    }
+
+    /// Freeze paths read from a state file, as part of the restored version.
+    pub fn freeze_restored(&mut self, paths: Vec<String>) {
+        self.nodes[self.cursor].frozen_paths.extend(paths);
+    }
+
     pub fn is_shared(&self, path: &str) -> bool {
         path_or_ancestor_in(&self.shared_namespaces, path)
     }
@@ -394,7 +408,7 @@ impl ObjectGraph {
             self.mark_public_namespace(ns);
         }
         if !changes.is_empty() {
-            if self.nodes.len() == 1 && self.nodes[0].snapshot.is_empty() {
+            if self.is_pristine() {
                 self.nodes[0].label = "restored_root".to_string();
                 self.nodes[0].snapshot = changes;
             } else {

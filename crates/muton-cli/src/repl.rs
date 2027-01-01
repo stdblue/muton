@@ -37,7 +37,7 @@ pub fn run_repl(
         match engine.enable_state_file(sf) {
             Ok(n) if n > 0 => restored_info = Some((n, sf.display().to_string())),
             Ok(_) => {}
-            Err(err) => eprintln!("warning: failed to restore state from '{}': {err}", sf.display()),
+            Err(err) => crate::exit_on_restore_failure(sf, &err),
         }
     }
 
