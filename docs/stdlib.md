@@ -47,7 +47,13 @@
   - `to_json`: ネストしたオブジェクト空間を JSON 文字列へ変換
   - `load_json(json_str)`: 外部 JSON 文字列をオブジェクト空間へ展開（`>>` パイプライン対応）
   - `muton.json:or_else(val, fallback)` / `muton.json:is_null(val)`: JSON `null` を非 NULL のプリミティブ値へ明示変換・判定
-- **既知の制約（ADR-021 2.7、KNOWN_ISSUES #29）**: 配列の要素になっているオブジェクトは、JSON 文字列のまま配列に入ります（`o.rows[0].age` は読めず、`to_json` で書き戻すと文字列になります）。要素ごとに `o.rows[0] >> r:load_json;` と読み直してください。JSON 対応の拡充時にライブラリで対応する予定です。
+- **配列内オブジェクトと空オブジェクト `{}`（`KNOWN_ISSUES #29` 解消）**: コア `Value` / ABI を変更せず、`muton.json.NULL` と同様の隔離センチネル（`\u{0000}muton.json.OBJ:...`）で保持します。`load_json` → `to_json` の往復で配列内オブジェクト（トップレベル配列・入れ子配列含む）および空オブジェクト `{}` の JSON 構造がそのまま保たれます（通常の文字列要素 `"{\"a\":1}"` は文字列のまま保持）。要素の中身は `o.rows[0] >> r:load_json;` でオブジェクト空間へ展開して読み取ります（`o.rows[0].age` のようなドットアクセスは対象外）。センチネルは保存用の印で、出力・比較・`:len`・連結・文字列関数・プラグインの引数では JSON の文字列だけが見えます（`v0.3.2`）。`o.rows[0]:string` は印のないただの文字列になり、`to_json` でも文字列として書き出されます。
+
+- **特別なキー（`v0.3.2`）**: `.`・`=`・改行を含むキーや空文字のキーも、そのまま保ちます。`o["a.b"]` は、まず `a.b` というキーを探し、なければ `o.a.b` を指します。`:keys` が返す名前は、そのまま `o[k]` に使えます。
+- **整数から `float` への昇格（JSON の復元だけの特例、`v0.3.2`）**: JSON は整数と小数を区別しないため、JSON の整数は `float` と宣言したメンバーに入ります（`{"f":1}` で `f` は `1.0`）。大きな整数の丸めは `:float` と同じです。
+  - 逆は認めません。JSON の `1.0` は `integer` のメンバーに入らず、`type.mismatch` です。文字列や真偽値からの変換もしません。
+  - `muton.json:to_text` が作った文字列（1 行目が `MUTON_TEXT_V1 json`）を `:restore` する場合も、JSON の復元として扱います。`:serialize` で作ったデータの `:restore`、代入、引数には適用しません（`var f:float = 1;` はエラーのまま）。
+- **型と入れ子（`v0.3.2`）**: `load_json` と `:restore` は、宣言した型と違う値を `type.mismatch`（契約のフィールドは `contract.violation`）で拒否し、その場合は 1 件も書き換えません。入れ子は 1,000 段までで、超えると `value.too_deep` になります。
 
 ### `muton.streamable`（[streamable.mtn](../std/muton/streamable.mtn)）
 任意のオブジェクト空間をストリーム演算子（`<<` / `>>`）の受け手として扱うための標準契約を提供します。
@@ -73,9 +79,16 @@
   - `stdin:lines` — 入力の残り全行を改行付き `string` の `array` として返す（`foreach (var line in stdin:lines)` 対応）。
 
 ### `muton.fs`
-- `muton.fs:exists(path) -> bool`
-- `muton.fs:read(path) -> string`
-- `muton.fs:write(path, content) -> bool`
+外部 I/O であり、ロールバック時には取り消されません（[ADR-019](design-decisions.md)）。
+- **判定**: `exists(path) -> bool`, `is_file(path) -> bool`, `is_dir(path) -> bool`
+- **読み書き**: `read(path) -> string`, `write(path, content) -> bool`, `write_atomic(path, content) -> bool`（同一ディレクトリの一時ファイル書き込み＋`sync_all`＋`rename`＋親ディレクトリの同期。既存ファイルの権限と、可能なら所有者を引き継ぐ。シンボリックリンクはリンクのまま残し、リンク先を置き換える。通常のファイル以外は `io.error`）
+- **ディレクトリ・操作**: `mkdir_all(path) -> bool`, `list_dir(path) -> array`（ソート済みエントリ名一覧）, `rename(from, to) -> bool`, `remove(path) -> bool`, `remove_dir_all(path) -> bool`
+- **エラーコード**: `io.not_found` / `io.permission_denied` / `io.already_exists` / `io.error`
+
+### `muton.path`（純粋パス操作・I/O なし）
+- `join(base, child) -> string`, `join_all(parts_array) -> string`
+- `parent(path) -> string`, `file_name(path) -> string`, `stem(path) -> string`, `extension(path) -> string`（該当なしは `""`）
+- `is_abs(path) -> bool`, `normalize(path) -> string`（`.` / `..` を字句解決）
 
 ### `muton.str`（`crates/muton-str` — SIMD・キャッシュ正規表現）
 Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)$ 正規表現＋文字列ライブラリ（`>>` スレッドファースト対応）。

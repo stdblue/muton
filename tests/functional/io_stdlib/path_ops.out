@@ -1,0 +1,6 @@
+a/b.txt /etc a/b/c.mtn
+dir archive.tar.gz archive.tar gz
+[][][][]
+truefalse
+a/c ../../x /a .
+type.mismatch

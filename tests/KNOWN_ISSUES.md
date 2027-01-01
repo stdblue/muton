@@ -9,7 +9,7 @@
 - 直したら、該当スクリプトの `// 状態:` を更新し、この表の「再現」欄を「解消（コミット）」に書き換えてください。
 - あわせて [expected-failures.txt](expected-failures.txt)（CI が照合する既知 FAIL の一覧）から該当行を消してください。消し忘れると CI が「既知 FAIL が PASS になった」として失敗します。新しい障害を登録するときは逆に行を足します。
 
-全体（[expected-failures.txt](expected-failures.txt) 基準）: v0.3.1 リリース準備の時点で 181 件中 179 PASS / **既知 FAIL 2 件**（将来版 #20、JSON 拡充待ち #29）。過去の記録: `fix/v0.2.5`（#30、#32〜#35 解消）の時点で 171 件中 169 PASS / **既知 FAIL 2 件**（将来版 #20、JSON 拡充待ち #29）。過去の記録: ADR-022（#31 解消）と棚卸しの障害登録（#32〜#35）の時点で 171 件中 164 PASS / 既知 FAIL 7 件（#20、#29、#30、#32〜#35）。v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / 既知 FAIL 3 件。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / 既知 FAIL 1 件（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
+全体（[expected-failures.txt](expected-failures.txt) 基準）: v0.3.2 リリース準備の時点で 192 件中 191 PASS / **既知 FAIL 1 件**（将来版 #20）。過去の記録: `feat/json-array`（#29 解消）の時点で 181 件中 180 PASS / **既知 FAIL 1 件**（将来版 #20）。過去の記録: v0.3.1 リリース準備の時点で 181 件中 179 PASS / 既知 FAIL 2 件（将来版 #20、JSON 拡充待ち #29）。過去の記録: `fix/v0.2.5`（#30、#32〜#35 解消）の時点で 171 件中 169 PASS / **既知 FAIL 2 件**（将来版 #20、JSON 拡充待ち #29）。過去の記録: ADR-022（#31 解消）と棚卸しの障害登録（#32〜#35）の時点で 171 件中 164 PASS / 既知 FAIL 7 件（#20、#29、#30、#32〜#35）。v0.2.3 リリース準備（PR #47）の時点で 156 件中 153 PASS / 既知 FAIL 3 件。以前の記録: develop `426b682` ＋ #28 修正の時点で 124 件中 123 PASS / 既知 FAIL 1 件（将来版 #20）。v0.2.0 の P1・P2 課題は全件解消済み（P2 の最後の #11・#22 は `426b682`）。`426b682` 単体では `err_diagnostic_defaults` が #11 の span 付与で期待値とずれて新しい FAIL になっていたため、期待値を `e.span.line` の確認に改めた。
 
 `b1d66e5` で解消: #1、#2、#5、#6、#21（コード側。`docs/mutonse.md` 4.1 の記述は PR #31（`56dcf69`）で修正し、#21 は完全に解消）。下表の解消行は 100 回実行して全回一致を確認した結果です。
 
@@ -111,10 +111,10 @@
 
 | # | 障害 | 再現スクリプト | 期待 | `4b63d6b` での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 29 | JSON 配列の要素になっているオブジェクトが、JSON 文字列のまま配列に入る。`r.age` で読めず、`to_json` で書き戻すとエスケープされた文字列になり、JSON の形がエラーなしに変わる | `tests/functional/io_stdlib/json_array_of_objects.mtn` | 往復で `"rows":[{"age":30,"name":"a"}, ...]` のまま | `"rows":["{\"age\":30,\"name\":\"a\"}", ...]` | 毎回（未対応。うぇね判断 2026-12-20: いったん仕様として明記し、JSON 対応の拡充時にライブラリレベルで対応） |
+| 29 | JSON 配列の要素になっているオブジェクトが、JSON 文字列のまま配列に入る。`r.age` で読めず、`to_json` で書き戻すとエスケープされた文字列になり、JSON の形がエラーなしに変わる | `tests/functional/io_stdlib/json_array_of_objects.mtn` | 往復で `"rows":[{"age":30,"name":"a"}, ...]` のまま | `"rows":[{"age":30,"name":"a"}, ...]`、`r.name r.age` は `a 30` | 解消（`feat/json-array`: `muton.json` 隔離センチネル `\u{0000}muton.json.OBJ:` で保持。空オブジェクト `{}` も往復保持） |
 | 30 | 空のバウンダリー `o { }` に、添字代入 `o["b"] = v` と func 内の `o.b = v` でメンバーを追加できない（直接の `o.b = v` は v0.2.3 で修正済み） | `tests/functional/basic/empty_boundary_index_and_func_write.mtn` | `3 5` | `3 5` | 解消（`fix/v0.2.5`: `resolve_object_base` / `build_static_name_map` で `declared_boundaries` を参照） |
 
-#29 の補足: 原因は `crates/mutonse/src/native.rs` の `json_node_to_value` が、配列の要素の `JsonNode::Object` を `Value::str(JSON テキスト)` にしていること。`Value`（`value.rs`）には入れ子のマップを表す型が無い。トップレベルとネストしたオブジェクトは `o.meta.n` のようにメンバーへ展開されるので影響しない。回避策は、要素ごとに `o.rows[0] >> r:load_json;` と読み直すこと。v0.2.2 の完了条件「JSON 配列の絞り込み」の代表例（`tests/concept/array_pipeline_seq_equiv`）は、行を配列の配列で表している。
+#29 の補足: 解消後、要素を文字列として使うと内部印が見える退行があり、v0.3.2 で修正した（`json_object_element_text.mtn`）。以下は解消前の記録。原因は `crates/mutonse/src/native.rs` の `json_node_to_value` が、配列の要素の `JsonNode::Object` を `Value::str(JSON テキスト)` にしていること。`Value`（`value.rs`）には入れ子のマップを表す型が無い。トップレベルとネストしたオブジェクトは `o.meta.n` のようにメンバーへ展開されるので影響しない。回避策は、要素ごとに `o.rows[0] >> r:load_json;` と読み直すこと。v0.2.2 の完了条件「JSON 配列の絞り込み」の代表例（`tests/concept/array_pipeline_seq_equiv`）は、行を配列の配列で表している。
 
 #30 の補足: 直接の `o.b = v` は、v0.2.1 の「宣言していない名前への代入を禁止」（ADR-020 4-3）で空のバウンダリーを「存在しない」と判定して止まる退行になっていた。宣言されたバウンダリーを `FuncRegistry.declared_boundaries` に登録し、v0.2.3 で修正した（`tests/functional/basic/empty_boundary_member_add.mtn`）。添字代入と func 内の代入は v0.2.0 でも止まっており、別の経路で空のバウンダリーを見つけられていない。
 
@@ -129,6 +129,17 @@
 | 35 | 型を宣言したバウンダリーのメンバー（`a { var s:string = ""; }`）へ、宣言の外から別の型を代入できる（`a.s = 1;`、バウンダリーの func の中の `s = 1;`）。トップレベルの `var a:integer` は止まる | `tests/functional/basic/typed_boundary_member_write.mtn` | `type.mismatch` が 2 回 | `type.mismatch` が 2 回 | 解消（`fix/v0.2.5`: `FuncRegistry.member_type_constraints` を `AssignRhs` で常時検査） |
 
 #31 の補足: 原因は 2 か所。`crates/mutonse/src/scheduler.rs` が初期値をリテラル・単項マイナス・配列リテラルしか評価せず、それ以外を `Value::Int(0)` にしていたこと。`crates/muton-lang/src/ir.rs` の `collect_module` が `var` 以外の文を `Item::Stmt(_) => {}` で捨てていたこと。`grammar.ebnf` の `module_decl` は `item*` で文を許していた。
+
+## v0.4 前の確認で見つかった障害（2027-01-01、develop `3e318a4`）
+
+| # | 障害 | 再現スクリプト | 状態 |
+| :-- | :-- | :-- | :-- |
+| 64（Issue） | 深い入れ子の JSON・`:restore` のデータで処理系ごと異常終了する | `tests/functional/error_handling/nesting_limit_data.mtn` | 解消（v0.3.2、上限 1,000 段） |
+| 65（Issue） | 深い入れ子のスクリプトや、実行中に作った深い配列で処理系ごと異常終了する | `tests/syntax/nesting_too_deep.mtn`<br>`tests/functional/error_handling/nesting_limit_data.mtn` | 解消（v0.3.2、構文 200 段・連鎖 1,000 個・値 1,000 段） |
+| — | `:restore` / `load_json` が型宣言を無視する | `tests/functional/error_handling/restore_type_check.mtn` | 解消（v0.3.2） |
+| — | JSON の `.` を含むキーが入れ子に変わり、`.` と空文字のキーが消え、`=` を含むと止まる | `tests/functional/io_stdlib/json_special_keys.mtn` | 解消（v0.3.2） |
+| — | JSON の `\uXXXX` の 2 つ組が黙って消える | `tests/functional/io_stdlib/json_unicode_escape.mtn` | 解消（v0.3.2） |
+| — | 配列の入れ子が 49 段前後を超える値は、状態ファイルと `:serialize("binary")` に書けるが読み戻せない（Protobuf の再帰上限）。状態ファイルでは全体が復元されない | なし（手動で確認） | 未対応（v0.4.0 の耐久確定で扱う） |
 
 ## 優先度と対応版（2026-12-18 振り分け、master `0564c3e`）
 

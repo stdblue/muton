@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::executor::RuntimeError;
 use crate::serializer;
-use crate::value::Value;
+use crate::key_path::{decode_key, encode_key};
+use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value, visible_text};
 
 pub type NativeFn = Arc<dyn Fn(&[Value]) -> Result<Value, RuntimeError> + Send + Sync>;
 
@@ -28,6 +29,7 @@ impl NativeRegistry {
     pub fn with_builtins() -> Self {
         let mut reg = Self::default();
         register_fs_builtins(&mut reg);
+        register_path_builtins(&mut reg);
         register_json_builtins(&mut reg);
         register_str_builtins(&mut reg);
         register_math_builtins(&mut reg);
@@ -50,40 +52,353 @@ impl NativeRegistry {
     }
 }
 
+fn map_io_error(op: &str, path: &str, err: std::io::Error) -> RuntimeError {
+    let code = match err.kind() {
+        std::io::ErrorKind::NotFound => "io.not_found",
+        std::io::ErrorKind::PermissionDenied => "io.permission_denied",
+        std::io::ErrorKind::AlreadyExists => "io.already_exists",
+        _ => "io.error",
+    };
+    RuntimeError::with_code(code, format!("{op}('{path}') failed: {err}"))
+}
+
+fn check_arity(fn_name: &str, args: &[Value], expected: usize) -> Result<(), RuntimeError> {
+    if args.len() != expected {
+        Err(RuntimeError::with_code(
+            "call.arity_mismatch",
+            format!("{fn_name} expects {expected} argument(s), got {}", args.len()),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Follow symbolic links at `path` to the file they name, like a plain write does.
+/// The final file does not have to exist.
+fn resolve_link_target(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut cur = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&cur)?;
+                // `join` keeps an absolute link target as is.
+                cur = cur.parent().unwrap_or(std::path::Path::new("")).join(link);
+            }
+            Ok(_) => return Ok(cur),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cur),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
+}
+
+/// Give the temporary file the owner (where allowed) and permissions of the file it replaces.
+fn copy_file_attributes(file: &fs::File, existing: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        let own = file.metadata()?;
+        let mut mode = existing.mode() & 0o7777;
+        if (own.uid(), own.gid()) != (existing.uid(), existing.gid())
+            && fchown(file, Some(existing.uid()), Some(existing.gid())).is_err()
+        {
+            // Without the original owner, setuid/setgid would act for the wrong user.
+            mode &= 0o777;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, existing);
+        Ok(())
+    }
+}
+
+fn write_atomic(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let target = resolve_link_target(path)?;
+    let existing = match fs::metadata(&target) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::other("target is not a regular file"));
+        }
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("target has no valid file name"))?
+        .to_string_lossy();
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.muton-tmp-{}-{seq}", std::process::id()));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if existing.is_some() {
+        // Never readable by others before the original permissions are applied.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    let written = (|| {
+        file.write_all(content)?;
+        if let Some(meta) = &existing {
+            copy_file_attributes(&file, meta)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return written;
+    }
+
+    // Record the rename itself on disk, where directories can be synced.
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        use std::io::ErrorKind;
+        match dir.sync_all() {
+            Err(e) if !matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn register_fs_builtins(reg: &mut NativeRegistry) {
     // muton.fs:exists(path) -> bool
     reg.register("muton.fs", "exists", |args| {
+        check_arity("muton.fs:exists", args, 1)?;
         let path = expect_str_arg("muton.fs:exists", args, 0)?;
         Ok(Value::Bool(std::path::Path::new(path).exists()))
     });
 
+    // muton.fs:is_file(path) -> bool
+    reg.register("muton.fs", "is_file", |args| {
+        check_arity("muton.fs:is_file", args, 1)?;
+        let path = expect_str_arg("muton.fs:is_file", args, 0)?;
+        Ok(Value::Bool(std::path::Path::new(path).is_file()))
+    });
+
+    // muton.fs:is_dir(path) -> bool
+    reg.register("muton.fs", "is_dir", |args| {
+        check_arity("muton.fs:is_dir", args, 1)?;
+        let path = expect_str_arg("muton.fs:is_dir", args, 0)?;
+        Ok(Value::Bool(std::path::Path::new(path).is_dir()))
+    });
+
     // muton.fs:read(path) -> string
     reg.register("muton.fs", "read", |args| {
+        check_arity("muton.fs:read", args, 1)?;
         let path = expect_str_arg("muton.fs:read", args, 0)?;
-        let content = fs::read_to_string(path).map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                "io.not_found"
-            } else {
-                "io.error"
-            };
-            RuntimeError::with_code(code, format!("muton.fs:read('{path}') failed: {e}"))
-        })?;
+        let content = fs::read_to_string(path).map_err(|e| map_io_error("muton.fs:read", path, e))?;
         Ok(Value::str(content))
     });
 
     // muton.fs:write(path, content) -> bool
     reg.register("muton.fs", "write", |args| {
+        check_arity("muton.fs:write", args, 2)?;
         let path = expect_str_arg("muton.fs:write", args, 0)?;
         let content = expect_str_arg("muton.fs:write", args, 1)?;
-        fs::write(path, content).map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                "io.not_found"
-            } else {
-                "io.error"
-            };
-            RuntimeError::with_code(code, format!("muton.fs:write('{path}') failed: {e}"))
-        })?;
+        fs::write(path, content).map_err(|e| map_io_error("muton.fs:write", path, e))?;
         Ok(Value::Bool(true))
+    });
+
+    // muton.fs:write_atomic(path, content) -> bool
+    // Writes to a sibling temporary file, fsyncs, then atomically renames over `path`.
+    // An existing file keeps its permissions, and a symbolic link stays a link (its target is replaced).
+    reg.register("muton.fs", "write_atomic", |args| {
+        check_arity("muton.fs:write_atomic", args, 2)?;
+        let path = expect_str_arg("muton.fs:write_atomic", args, 0)?;
+        let content = expect_str_arg("muton.fs:write_atomic", args, 1)?;
+        write_atomic(std::path::Path::new(path), content.as_bytes())
+            .map_err(|e| map_io_error("muton.fs:write_atomic", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:rename(from, to) -> bool
+    reg.register("muton.fs", "rename", |args| {
+        check_arity("muton.fs:rename", args, 2)?;
+        let from = expect_str_arg("muton.fs:rename", args, 0)?;
+        let to = expect_str_arg("muton.fs:rename", args, 1)?;
+        fs::rename(from, to).map_err(|e| map_io_error("muton.fs:rename", from, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:remove(path) -> bool
+    reg.register("muton.fs", "remove", |args| {
+        check_arity("muton.fs:remove", args, 1)?;
+        let path = expect_str_arg("muton.fs:remove", args, 0)?;
+        fs::remove_file(path).map_err(|e| map_io_error("muton.fs:remove", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:remove_dir_all(path) -> bool
+    reg.register("muton.fs", "remove_dir_all", |args| {
+        check_arity("muton.fs:remove_dir_all", args, 1)?;
+        let path = expect_str_arg("muton.fs:remove_dir_all", args, 0)?;
+        fs::remove_dir_all(path).map_err(|e| map_io_error("muton.fs:remove_dir_all", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:mkdir_all(path) -> bool
+    reg.register("muton.fs", "mkdir_all", |args| {
+        check_arity("muton.fs:mkdir_all", args, 1)?;
+        let path = expect_str_arg("muton.fs:mkdir_all", args, 0)?;
+        fs::create_dir_all(path).map_err(|e| map_io_error("muton.fs:mkdir_all", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:list_dir(path) -> array (sorted entry names)
+    reg.register("muton.fs", "list_dir", |args| {
+        check_arity("muton.fs:list_dir", args, 1)?;
+        let path = expect_str_arg("muton.fs:list_dir", args, 0)?;
+        let iter = fs::read_dir(path).map_err(|e| map_io_error("muton.fs:list_dir", path, e))?;
+        let mut names = Vec::new();
+        for entry in iter {
+            let entry = entry.map_err(|e| map_io_error("muton.fs:list_dir", path, e))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(Value::array(names.into_iter().map(Value::str).collect()))
+    });
+}
+
+fn normalize_path_lexical(raw: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = out.components().next_back() {
+                    match last {
+                        Component::Normal(_) => {
+                            out.pop();
+                        }
+                        Component::RootDir | Component::Prefix(_) => {}
+                        Component::ParentDir | Component::CurDir => out.push(comp.as_os_str()),
+                    }
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        out.to_string_lossy().into_owned()
+    }
+}
+
+fn register_path_builtins(reg: &mut NativeRegistry) {
+    // muton.path:join(base, child) -> string
+    reg.register("muton.path", "join", |args| {
+        check_arity("muton.path:join", args, 2)?;
+        let base = expect_str_arg("muton.path:join", args, 0)?;
+        let child = expect_str_arg("muton.path:join", args, 1)?;
+        let joined = std::path::Path::new(base).join(child);
+        Ok(Value::str(joined.to_string_lossy().into_owned()))
+    });
+
+    // muton.path:join_all(parts_array) -> string
+    reg.register("muton.path", "join_all", |args| {
+        check_arity("muton.path:join_all", args, 1)?;
+        let items = match &args[0] {
+            Value::Array(arr) => arr,
+            other => {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!("muton.path:join_all: argument 1 must be array, got {other:?}"),
+                ));
+            }
+        };
+        let mut out = std::path::PathBuf::new();
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                Value::String(s) => out.push(visible_text(s)),
+                other => {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "muton.path:join_all: element {i} must be string, got {other:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(Value::str(out.to_string_lossy().into_owned()))
+    });
+
+    // muton.path:parent(path) -> string ("" if none)
+    reg.register("muton.path", "parent", |args| {
+        check_arity("muton.path:parent", args, 1)?;
+        let p = expect_str_arg("muton.path:parent", args, 0)?;
+        let res = std::path::Path::new(p)
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:file_name(path) -> string ("" if none)
+    reg.register("muton.path", "file_name", |args| {
+        check_arity("muton.path:file_name", args, 1)?;
+        let p = expect_str_arg("muton.path:file_name", args, 0)?;
+        let res = std::path::Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:stem(path) -> string ("" if none)
+    reg.register("muton.path", "stem", |args| {
+        check_arity("muton.path:stem", args, 1)?;
+        let p = expect_str_arg("muton.path:stem", args, 0)?;
+        let res = std::path::Path::new(p)
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:extension(path) -> string ("" if none)
+    reg.register("muton.path", "extension", |args| {
+        check_arity("muton.path:extension", args, 1)?;
+        let p = expect_str_arg("muton.path:extension", args, 0)?;
+        let res = std::path::Path::new(p)
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Value::str(res))
+    });
+
+    // muton.path:is_abs(path) -> bool
+    reg.register("muton.path", "is_abs", |args| {
+        check_arity("muton.path:is_abs", args, 1)?;
+        let p = expect_str_arg("muton.path:is_abs", args, 0)?;
+        Ok(Value::Bool(std::path::Path::new(p).is_absolute()))
+    });
+
+    // muton.path:normalize(path) -> string
+    reg.register("muton.path", "normalize", |args| {
+        check_arity("muton.path:normalize", args, 1)?;
+        let p = expect_str_arg("muton.path:normalize", args, 0)?;
+        Ok(Value::str(normalize_path_lexical(p)))
     });
 }
 
@@ -93,7 +408,7 @@ fn expect_str_arg<'a>(
     idx: usize,
 ) -> Result<&'a str, RuntimeError> {
     match args.get(idx) {
-        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(Value::String(s)) => Ok(visible_text(s)),
         Some(other) => Err(RuntimeError::with_code(
             "type.mismatch",
             format!(
@@ -114,6 +429,11 @@ fn expect_str_arg<'a>(
 
 /// Isolated sentinel representing JSON `null` within `muton.json` (ADR-011).
 pub const JSON_NULL_SENTINEL: &str = "\u{0000}muton.json.NULL";
+
+/// Isolated sentinel prefix representing nested JSON objects stored inside arrays
+/// (and empty JSON objects `{}`) within `muton.json` without changing core `Value` / ABI
+/// (ADR-011 / ADR-021 / KNOWN_ISSUES #29).
+pub const JSON_OBJ_SENTINEL_PREFIX: &str = "\u{0000}muton.json.OBJ:";
 
 fn register_json_builtins(reg: &mut NativeRegistry) {
     // muton.json:NULL -> isolated JSON null sentinel
@@ -151,8 +471,8 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
     // muton.json:from_text(serialized_text) -> json_string
     reg.register("muton.json", "from_text", |args| {
         let text = expect_str_arg("muton.json:from_text", args, 0)?;
-        let entries = serializer::decode_text(text).map_err(RuntimeError::new)?;
-        let json_node = entries_to_json_node(&entries);
+        let entries = serializer::decode_text(text).map_err(RuntimeError::from_codec)?;
+        let json_node = entries_to_json_node(&entries).map_err(RuntimeError::from_codec)?;
         let mut out = String::new();
         json_node.write_to(&mut out);
         Ok(Value::str(out))
@@ -161,10 +481,10 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
     // muton.json:to_text(json_string) -> serialized_text (`MUTON_TEXT_V1`)
     reg.register("muton.json", "to_text", |args| {
         let json_str = expect_str_arg("muton.json:to_text", args, 0)?;
-        let node = parse_json_node(json_str).map_err(RuntimeError::new)?;
+        let node = parse_json_node(json_str).map_err(RuntimeError::from_codec)?;
         let mut entries = Vec::new();
         flatten_json_node("", &node, &mut entries);
-        Ok(Value::str(serializer::encode_text(&entries)))
+        Ok(Value::str(serializer::encode_json_text(&entries)))
     });
 }
 
@@ -179,6 +499,14 @@ impl JsonNode {
         match v {
             Value::Array(items) => {
                 JsonNode::Array(items.iter().map(JsonNode::from_value).collect())
+            }
+            Value::String(s) => {
+                if let Some(raw_json) = s.strip_prefix(JSON_OBJ_SENTINEL_PREFIX) {
+                    if let Ok(node @ JsonNode::Object(_)) = parse_json_node(raw_json) {
+                        return node;
+                    }
+                }
+                JsonNode::Scalar(v.clone())
             }
             other => JsonNode::Scalar(other.clone()),
         }
@@ -250,16 +578,22 @@ fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn entries_to_json_node(entries: &[(String, Value)]) -> JsonNode {
+fn entries_to_json_node(entries: &[(String, Value)]) -> Result<JsonNode, String> {
     if entries.len() == 1 && entries[0].0 == "." {
-        return JsonNode::from_value(&entries[0].1);
+        return Ok(JsonNode::from_value(&entries[0].1));
     }
     let mut root = BTreeMap::new();
     for (rel, val) in entries {
+        if rel == "." {
+            continue;
+        }
         let segments: Vec<&str> = rel.split('.').collect();
+        if segments.len() > MAX_VALUE_NESTING {
+            return Err(TOO_DEEP.to_string());
+        }
         insert_nested(&mut root, &segments, JsonNode::from_value(val));
     }
-    JsonNode::Object(root)
+    Ok(JsonNode::Object(root))
 }
 
 fn insert_nested(map: &mut BTreeMap<String, JsonNode>, segments: &[&str], val: JsonNode) {
@@ -267,10 +601,10 @@ fn insert_nested(map: &mut BTreeMap<String, JsonNode>, segments: &[&str], val: J
         return;
     };
     if rest.is_empty() {
-        map.insert((*first).to_string(), val);
+        map.insert(decode_key(first).into_owned(), val);
     } else {
         let entry = map
-            .entry((*first).to_string())
+            .entry(decode_key(first).into_owned())
             .or_insert_with(|| JsonNode::Object(BTreeMap::new()));
         if !matches!(entry, JsonNode::Object(_)) {
             *entry = JsonNode::Object(BTreeMap::new());
@@ -284,13 +618,22 @@ fn insert_nested(map: &mut BTreeMap<String, JsonNode>, segments: &[&str], val: J
 fn flatten_json_node(prefix: &str, node: &JsonNode, out: &mut Vec<(String, Value)>) {
     match node {
         JsonNode::Object(map) => {
-            for (k, v) in map {
-                let next = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                flatten_json_node(&next, v, out);
+            if map.is_empty() {
+                let key = if prefix.is_empty() { "." } else { prefix };
+                out.push((
+                    key.to_string(),
+                    Value::str(format!("{JSON_OBJ_SENTINEL_PREFIX}{{}}")),
+                ));
+            } else {
+                for (k, v) in map {
+                    let seg = encode_key(k);
+                    let next = if prefix.is_empty() {
+                        seg.into_owned()
+                    } else {
+                        format!("{prefix}.{seg}")
+                    };
+                    flatten_json_node(&next, v, out);
+                }
             }
         }
         JsonNode::Array(items) => {
@@ -310,7 +653,7 @@ fn json_node_to_value(node: &JsonNode) -> Value {
         JsonNode::Scalar(v) => v.clone(),
         JsonNode::Array(items) => Value::array(items.iter().map(json_node_to_value).collect()),
         JsonNode::Object(_) => {
-            let mut s = String::new();
+            let mut s = String::from(JSON_OBJ_SENTINEL_PREFIX);
             node.write_to(&mut s);
             Value::str(s)
         }
@@ -319,8 +662,10 @@ fn json_node_to_value(node: &JsonNode) -> Value {
 
 fn parse_json_node(input: &str) -> Result<JsonNode, String> {
     let mut p = JsonParser {
+        text: input,
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     p.skip_ws();
     let val = p.parse_value()?;
@@ -332,8 +677,10 @@ fn parse_json_node(input: &str) -> Result<JsonNode, String> {
 }
 
 struct JsonParser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -359,8 +706,15 @@ impl<'a> JsonParser<'a> {
             Some(b't') => self.expect_lit(b"true", JsonNode::Scalar(Value::Bool(true))),
             Some(b'f') => self.expect_lit(b"false", JsonNode::Scalar(Value::Bool(false))),
             Some(b'"') => self.parse_string().map(|s| JsonNode::Scalar(Value::str(s))),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
+            Some(open @ (b'[' | b'{')) => {
+                self.depth += 1;
+                if self.depth > MAX_VALUE_NESTING {
+                    return Err(TOO_DEEP.to_string());
+                }
+                let node = if open == b'[' { self.parse_array() } else { self.parse_object() };
+                self.depth -= 1;
+                node
+            }
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
             Some(c) => Err(format!("invalid JSON: unexpected '{}' at byte {}", c as char, self.pos)),
             None => Err("invalid JSON: unexpected EOF".to_string()),
@@ -402,29 +756,43 @@ impl<'a> JsonParser<'a> {
                     b'b' => out.push('\u{0008}'),
                     b'f' => out.push('\u{000c}'),
                     b'u' => {
-                        if self.pos + 4 > self.bytes.len() {
-                            return Err("invalid JSON: truncated \\u escape".to_string());
+                        let mut code = self.parse_hex4()?;
+                        // Characters above U+FFFF are written as two escapes (RFC 8259, 7).
+                        if (0xD800..0xDC00).contains(&code)
+                            && self.bytes[self.pos..].starts_with(b"\\u")
+                        {
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if (0xDC00..0xE000).contains(&low) {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            }
                         }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|e| e.to_string())?;
-                        let code = u32::from_str_radix(hex, 16)
-                            .map_err(|_| format!("invalid JSON: bad \\u escape '{hex}'"))?;
-                        self.pos += 4;
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
+                        out.push(char::from_u32(code).ok_or_else(|| {
+                            format!("invalid JSON: unpaired surrogate \\u{code:04x}")
+                        })?);
                     }
                     other => return Err(format!("invalid JSON: bad escape \\{}", other as char)),
                 }
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|e| format!("invalid UTF-8 in JSON: {e}"))?;
-                let ch = rest.chars().next().ok_or_else(|| "unexpected EOF".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let rest = &self.text[self.pos..];
+                let run = rest.find(['"', '\\']).unwrap_or(rest.len());
+                out.push_str(&rest[..run]);
+                self.pos += run;
             }
         }
         Err("invalid JSON: unterminated string".to_string())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let hex = self
+            .text
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "invalid JSON: truncated \\u escape".to_string())?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid JSON: bad \\u escape '{hex}'"));
+        }
+        self.pos += 4;
+        u32::from_str_radix(hex, 16).map_err(|e| e.to_string())
     }
 
     fn parse_number(&mut self) -> Result<JsonNode, String> {
@@ -1596,4 +1964,58 @@ fn register_env_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.env", "pid", |_| {
         Ok(Value::Int(std::process::id() as i64))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("muton_write_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+
+        for m in [0o600, 0o640, 0o755] {
+            let f = dir.join("f.txt");
+            fs::write(&f, "old").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(m)).unwrap();
+            write_atomic(&f, b"new").unwrap();
+            assert_eq!(fs::read_to_string(&f).unwrap(), "new");
+            assert_eq!(mode(&f), m);
+        }
+
+        // A new file gets the same permissions as a plain write.
+        fs::write(dir.join("plain"), "x").unwrap();
+        write_atomic(&dir.join("fresh"), b"x").unwrap();
+        assert_eq!(mode(&dir.join("fresh")), mode(&dir.join("plain")));
+
+        // Relative link through another link, and a link whose target does not exist yet.
+        fs::write(dir.join("sub/real.txt"), "old").unwrap();
+        symlink("sub/real.txt", dir.join("l1")).unwrap();
+        symlink("l1", dir.join("l2")).unwrap();
+        write_atomic(&dir.join("l2"), b"via link").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("sub/real.txt")).unwrap(), "via link");
+        symlink("sub/later.txt", dir.join("dangling")).unwrap();
+        write_atomic(&dir.join("dangling"), b"later").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("sub/later.txt")).unwrap(), "later");
+        for l in ["l1", "l2", "dangling"] {
+            assert!(fs::symlink_metadata(dir.join(l)).unwrap().file_type().is_symlink());
+        }
+
+        // Link loops and directories fail without changing anything or leaving temporary files.
+        symlink("loop", dir.join("loop")).unwrap();
+        assert!(write_atomic(&dir.join("loop"), b"x").is_err());
+        assert!(write_atomic(&dir.join("sub"), b"x").is_err());
+        for d in [dir.clone(), dir.join("sub")] {
+            for e in fs::read_dir(d).unwrap() {
+                let name = e.unwrap().file_name().into_string().unwrap();
+                assert!(!name.contains("muton-tmp"), "left {name}");
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

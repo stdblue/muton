@@ -1,0 +1,19 @@
+// 目的: muton.fs のフォルダー作成・一覧・判定・名前変更・削除。別々の {} に書いても、書いた順に実行されること
+// 状態: PASS（v0.3.2）
+import muton.fs;
+import muton.path;
+const BASE = "target/muton-tests-fs-dirs";
+if (muton.fs:exists(BASE)) { muton.fs:remove_dir_all(BASE); }
+var sub = muton.path:join(BASE, "a/b");
+{ muton.fs:mkdir_all(sub); }
+{ muton.fs:mkdir_all(sub); }
+{ stdout << muton.fs:is_dir(sub) << muton.fs:is_file(sub) << muton.fs:exists(sub) << endl; }
+{ muton.fs:write(muton.path:join(sub, "2.txt"), "two"); }
+{ muton.fs:write(muton.path:join(sub, "1.txt"), "one"); }
+{ stdout << muton.fs:list_dir(sub) << " " << muton.fs:is_file(muton.path:join(sub, "1.txt")) << endl; }
+{ muton.fs:rename(muton.path:join(sub, "1.txt"), muton.path:join(sub, "3.txt")); }
+{ stdout << muton.fs:list_dir(sub) << " " << muton.fs:read(muton.path:join(sub, "3.txt")) << endl; }
+{ muton.fs:remove(muton.path:join(sub, "2.txt")); }
+{ stdout << muton.fs:list_dir(sub) << endl; }
+{ muton.fs:remove_dir_all(BASE); }
+{ stdout << muton.fs:exists(BASE) << muton.fs:is_dir(BASE) << endl; }

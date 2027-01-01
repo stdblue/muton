@@ -103,7 +103,7 @@ fn try_call_protobuf_abi(
         sender_engine_id: engine_id.to_string(),
         target_path: target_path.to_string(),
         selector: selector.to_string(),
-        args: args.iter().map(value_to_proto).collect(),
+        args: args.iter().map(|a| value_to_proto(&a.to_visible())).collect(),
     };
     let req_bytes = req.encode_to_vec();
     let req_len = req_bytes.len() as i32;
