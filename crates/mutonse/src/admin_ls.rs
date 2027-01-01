@@ -200,16 +200,18 @@ pub(crate) fn render_ls(
         lines.push((
             path.to_string(),
             format!(
-                "  {}{path} = {}\n",
+                "  {}{} = {}\n",
                 visibility_tag(visibility(path)),
+                crate::key_path::display_path(path),
                 preview_value(val, opts.long)
             ),
         ));
     }
     for (prefix, children) in groups {
         let line = format!(
-            "  {}{prefix}/ ({})\n",
+            "  {}{}/ ({})\n",
             visibility_tag(visibility(&prefix)),
+            crate::key_path::display_path(&prefix),
             children.len()
         );
         lines.push((prefix, line));

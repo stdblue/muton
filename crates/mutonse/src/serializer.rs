@@ -9,7 +9,7 @@ use prost::Message;
 
 use crate::mesh::{proto_to_value, value_to_proto};
 use crate::pb;
-use crate::value::Value;
+use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value};
 
 pub const TEXT_HEADER: &str = "MUTON_TEXT_V1";
 pub const BINARY_MAGIC: &[u8; 5] = b"MTNB\x01";
@@ -356,11 +356,12 @@ fn encode_value_text(val: &Value, out: &mut String) {
 struct TextCursor<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> TextCursor<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self { src, pos: 0, depth: 0 }
     }
 
     fn rest(&self) -> &'a str {
@@ -449,10 +450,15 @@ impl<'a> TextCursor<'a> {
         }
         if rest.starts_with("a:[") {
             self.pos += 3;
+            self.depth += 1;
+            if self.depth > MAX_VALUE_NESTING {
+                return Err(TOO_DEEP.to_string());
+            }
             let mut items = Vec::new();
             self.skip_ws();
             if self.rest().starts_with(']') {
                 self.pos += 1;
+                self.depth -= 1;
                 return Ok(Value::array(items));
             }
             loop {
@@ -462,6 +468,7 @@ impl<'a> TextCursor<'a> {
                     self.pos += 1;
                 } else if self.rest().starts_with(']') {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Value::array(items));
                 } else {
                     return Err(format!("expected ',' or ']' in array near '{}'", self.rest()));

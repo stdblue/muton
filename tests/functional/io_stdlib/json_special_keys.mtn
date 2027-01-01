@@ -1,0 +1,23 @@
+// 目的: `.`・空文字・`=`・改行・前後の空白を含む JSON のキーが、load_json → to_json で形を変えずに戻り、o["キー"] で読み書きできること
+// 状態: PASS（v0.3.2）
+import muton.json;
+o { }
+"{\"\":0,\".\":1,\"a\":{\"b\":2},\"a.b\":3,\"deps\":{\"lodash.merge\":\"4.6\",\"x.y\":{\"z\":true}},\"k=v\":4,\" s \":5,\"n\\nl\":6,\"é 😀\":7}" >> o:load_json;
+stdout << o:to_json << endl;
+stdout << o[""] << o["."] << o["a.b"] << o.a.b << " " << o["k=v"] << o[" s "] << o["n\nl"] << " " << o.deps["lodash.merge"] << " " << o["deps.x.y.z"] << endl;
+foreach (var k in o.deps:keys) { stdout << k << "=" << o.deps[k] << endl; }
+o["a.b"] = 30;
+o.deps["lodash.merge"] = "5.0";
+o["new=key"] = 8;
+stdout << o:delete("k=v") << o:delete(".") << endl;
+stdout << o:to_json << endl;
+// 同名の特別なキーがなければ、o["a.b"] はこれまでどおり o.a.b を指す
+p { q { var r = 1; } }
+p["q.r"] = 2;
+stdout << p.q.r << " " << p:to_json << endl;
+// :serialize / :restore でも保たれる
+c { }
+o:serialize >> c:restore;
+d { }
+o:serialize("binary") >> d:restore;
+stdout << (c:to_json == o:to_json) << (d:to_json == o:to_json) << endl;

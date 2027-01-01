@@ -9,7 +9,8 @@ use muton_lang::uml::{generate_uml, UmlFormat, UmlKind};
 
 use crate::native::NativeRegistry;
 use crate::stdio::StdioContext;
-use crate::value::{Value, visible_text};
+use crate::key_path::{decode_key, display_path, resolve_key};
+use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value, array_nesting, visible_text};
 use crate::wasm_plugin::WasmPlugin;
 
 /// Prevalidated script include entry prepared before execution (ADR-015 section 5, #27).
@@ -244,6 +245,15 @@ impl RuntimeError {
             boundary: String::new(),
             hint: String::new(),
             span: None,
+        }
+    }
+
+    /// Error from a JSON / serialized-text reader, with its own code when the input is nested too deep.
+    pub fn from_codec(msg: String) -> Self {
+        if msg == TOO_DEEP {
+            Self::with_code("value.too_deep", msg)
+        } else {
+            Self::new(msg)
         }
     }
 
@@ -1396,6 +1406,38 @@ impl<'f> ExecContext<'f> {
         .with_hint(
             "captured values are local snapshots; declare a local with 'var', or write back via a named func or the caller's return value",
         )
+    }
+
+    /// Reject a value that does not fit the type declared for `path`
+    /// (variable, boundary member, or contract field).
+    fn check_declared_type(&self, path: &str, val: &Value) -> Result<(), RuntimeError> {
+        for expected in [
+            self.type_constraints.get(path),
+            self.funcs.member_type_constraints.get(path),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !value_matches_type(val, expected) {
+                return Err(RuntimeError::with_code(
+                    "type.mismatch",
+                    format!(
+                        "TypeError: '{path}' expects type '{expected}', got {val:?} (implicit conversion is forbidden; use ':{expected}')"
+                    ),
+                ));
+            }
+        }
+        if let Some(Some(expected)) = self.funcs.contract_protected_fields.get(path) {
+            if !value_matches_type(val, expected) {
+                return Err(RuntimeError::with_code(
+                    "contract.violation",
+                    format!(
+                        "ContractViolation: '{path}' expects contract type '{expected}', got {val:?} (ADR-016)"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check_writable(&self, path: &str) -> Result<(), RuntimeError> {
@@ -4497,7 +4539,7 @@ impl<'f> ExecContext<'f> {
                         });
                         frames.push(Frame::EvalExpr(next));
                     } else {
-                        val_stack.push(Value::array(values));
+                        val_stack.push(nested_array(values)?);
                     }
                     Ok(())
                 }
@@ -4513,7 +4555,7 @@ impl<'f> ExecContext<'f> {
                             ));
                         }
                     };
-                    let path = format!("{base}.{}", visible_text(&key));
+                    let path = resolve_key(&self.memory, &base, visible_text(&key));
                     if self.in_lambda && !path.starts_with(ARG_RANGE_START) {
                         return Err(self.lambda_uncaptured_write_error(&base));
                     }
@@ -4576,39 +4618,7 @@ impl<'f> ExecContext<'f> {
                             eval_binary(bin_op, cur, rhs)?
                         }
                     };
-                    if let Some(expected) = self.type_constraints.get(&path) {
-                        if !value_matches_type(&new_val, expected) {
-                            return Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!(
-                                    "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                                    path, expected, new_val, expected
-                                ),
-                            ));
-                        }
-                    }
-                    if let Some(expected) = self.funcs.member_type_constraints.get(&path) {
-                        if !value_matches_type(&new_val, expected) {
-                            return Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!(
-                                    "TypeError: '{}' expects type '{}', got {:?} (implicit conversion is forbidden; use ':{}')",
-                                    path, expected, new_val, expected
-                                ),
-                            ));
-                        }
-                    }
-                    if let Some(Some(expected)) = self.funcs.contract_protected_fields.get(&path) {
-                        if !value_matches_type(&new_val, expected) {
-                            return Err(RuntimeError::with_code(
-                                "contract.violation",
-                                format!(
-                                    "ContractViolation: '{}' expects contract type '{}', got {:?} (ADR-016)",
-                                    path, expected, new_val
-                                ),
-                            ));
-                        }
-                    }
+                    self.check_declared_type(&path, &new_val)?;
                     if !path.starts_with(ARG_RANGE_START) && !self.memory.contains_key(&path) {
                         self.ext_map_valid = false;
                     }
@@ -4934,11 +4944,11 @@ impl<'f> ExecContext<'f> {
                             })?;
                             val_stack.push(val);
                         } else {
-                            let full_path = format!("{base}.{}", visible_text(&key));
+                            let full_path = resolve_key(&self.memory, &base, visible_text(&key));
                             let val = self.memory.get(&full_path).cloned().ok_or_else(|| {
                                 RuntimeError::with_code(
                                     "name.undefined",
-                                    format!("undefined object key '{full_path}'"),
+                                    format!("undefined object key '{}'", display_path(&full_path)),
                                 )
                             })?;
                             val_stack.push(val);
@@ -5517,8 +5527,7 @@ impl<'f> ExecContext<'f> {
                     .memory
                     .keys()
                     .filter(|k| *k == &prefix || k.starts_with(&prefix_dot))
-                    .cloned()
-                    .map(Value::str)
+                    .map(|k| Value::str(display_path(k)))
                     .collect();
                 Value::array(keys)
             }
@@ -5538,7 +5547,7 @@ impl<'f> ExecContext<'f> {
                     .memory
                     .keys()
                     .filter_map(|k| k.strip_prefix(&prefix_dot))
-                    .map(|rel| Value::str(rel.to_string()))
+                    .map(|rel| Value::str(decode_key(rel)))
                     .collect();
                 Value::array(keys)
             }
@@ -5558,7 +5567,7 @@ impl<'f> ExecContext<'f> {
                         ))
                     }
                 };
-                let full_key = format!("{prefix}.{key}");
+                let full_key = resolve_key(&self.memory, &prefix, key);
                 self.check_writable(&full_key)?;
                 if self.funcs.contract_protected_fields.contains_key(&full_key) {
                     return Err(RuntimeError::with_code(
@@ -5593,6 +5602,11 @@ impl<'f> ExecContext<'f> {
                 })?;
                 match self.memory.get_mut(&prefix) {
                     Some(Value::Array(items)) => {
+                        if let Value::Array(inner) = &item {
+                            if array_nesting(inner).is_none_or(|d| d >= MAX_VALUE_NESTING) {
+                                return Err(RuntimeError::with_code("value.too_deep", TOO_DEEP));
+                            }
+                        }
                         Arc::make_mut(items).push(item);
                         let new_len = items.len() as i64;
                         self.mutated_paths.insert(prefix);
@@ -5611,10 +5625,14 @@ impl<'f> ExecContext<'f> {
             "restore" => {
                 self.check_writable(&prefix)?;
                 let restored =
-                    crate::serializer::restore_object(&prefix, args).map_err(RuntimeError::new)?;
+                    crate::serializer::restore_object(&prefix, args).map_err(RuntimeError::from_codec)?;
                 let count = restored.len() as i64;
+                // Check everything first, so that a rejected entry leaves nothing half restored.
+                for (full_path, val) in &restored {
+                    self.check_writable(full_path)?;
+                    self.check_declared_type(full_path, val)?;
+                }
                 for (full_path, val) in restored {
-                    self.check_writable(&full_path)?;
                     if !full_path.starts_with(ARG_RANGE_START)
                         && !self.memory.contains_key(&full_path)
                     {
@@ -5925,7 +5943,7 @@ impl<'f> ExecContext<'f> {
                     }
                     out.push(v);
                 }
-                Ok(Value::array(out))
+                nested_array(out)
             }
             "map_indexed" => {
                 check_arity(2)?;
@@ -5942,7 +5960,7 @@ impl<'f> ExecContext<'f> {
                     }
                     out.push(v);
                 }
-                Ok(Value::array(out))
+                nested_array(out)
             }
             "filter" => {
                 check_arity(2)?;
@@ -6060,7 +6078,7 @@ impl<'f> ExecContext<'f> {
                     .enumerate()
                     .map(|(i, v)| Value::array(vec![Value::Int(i as i64), v.clone()]))
                     .collect();
-                Ok(Value::array(out))
+                nested_array(out)
             }
             "sort" | "sort_desc" => {
                 check_arity(1)?;
@@ -6172,6 +6190,14 @@ fn validate_sort_keys(keyed: &[(Value, Value)]) -> Result<(), RuntimeError> {
         }
     }
     Ok(())
+}
+
+/// Build an array whose elements may be arrays, keeping the nesting within the limit.
+fn nested_array(items: Vec<Value>) -> Result<Value, RuntimeError> {
+    if array_nesting(&items).is_none() {
+        return Err(RuntimeError::with_code("value.too_deep", TOO_DEEP));
+    }
+    Ok(Value::array(items))
 }
 
 fn cmp_validated_keys(a: &Value, b: &Value) -> std::cmp::Ordering {

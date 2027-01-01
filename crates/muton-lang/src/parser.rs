@@ -21,11 +21,18 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Deepest nesting of blocks and expressions in a script. Parsing and the later passes recurse
+/// once per level, so a deeper script would overflow the stack and abort the engine.
+const MAX_NESTING: usize = 200;
+/// Most operators (`+`, `<<`, `>>`, `.`, `:msg`, ...) chained at one level of an expression.
+const MAX_CHAIN: usize = 1_000;
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     in_returnable_depth: usize,
     in_module_depth: usize,
+    nesting: usize,
 }
 
 impl Parser {
@@ -35,6 +42,7 @@ impl Parser {
             pos: 0,
             in_returnable_depth: 0,
             in_module_depth: 0,
+            nesting: 0,
         }
     }
 
@@ -178,6 +186,10 @@ impl Parser {
     }
 
     fn parse_item(&mut self) -> Result<Item, ParseError> {
+        self.nested(Self::parse_item_inner)
+    }
+
+    fn parse_item_inner(&mut self) -> Result<Item, ParseError> {
         match &self.peek().kind {
             TokenKind::KwImport => {
                 if self.in_module_depth > 0 {
@@ -635,6 +647,37 @@ impl Parser {
         Ok((mods, span))
     }
 
+    /// Run `parse` one nesting level deeper.
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.nesting >= MAX_NESTING {
+            return Err(ParseError {
+                message: format!("nesting is too deep (limit: {MAX_NESTING} levels)"),
+                span: self.peek().span,
+            });
+        }
+        self.nesting += 1;
+        let res = parse(self);
+        self.nesting -= 1;
+        res
+    }
+
+    /// Count one more operator in a chain, which makes the expression tree one level deeper.
+    fn chain(&self, count: &mut usize) -> Result<(), ParseError> {
+        *count += 1;
+        if *count > MAX_CHAIN {
+            return Err(ParseError {
+                message: format!(
+                    "too many chained operators in one expression (limit: {MAX_CHAIN}); split it into several statements"
+                ),
+                span: self.peek().span,
+            });
+        }
+        Ok(())
+    }
+
     fn parse_brace_stmts(&mut self) -> Result<(Vec<Stmt>, Span), ParseError> {
         let open = self.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
@@ -683,6 +726,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        self.nested(Self::parse_stmt_inner)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, ParseError> {
         if matches!(self.peek().kind, TokenKind::KwWarding | TokenKind::KwUnwarded) {
             let (modifiers, mod_span) = self.parse_block_modifiers()?;
             let start = mod_span.unwrap();
@@ -1342,6 +1389,10 @@ impl Parser {
     }
 
     fn parse_assign_expr(&mut self) -> Result<Expr, ParseError> {
+        self.nested(Self::parse_assign_expr_inner)
+    }
+
+    fn parse_assign_expr_inner(&mut self) -> Result<Expr, ParseError> {
         let left = self.parse_stream_expr()?;
         let op = match self.peek().kind {
             TokenKind::Eq => Some(AssignOp::Assign),
@@ -1379,7 +1430,9 @@ impl Parser {
 
     fn parse_stream_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_or_expr()?;
+        let mut chained = 0;
         while self.eat(&TokenKind::StreamOut).is_some() {
+            self.chain(&mut chained)?;
             let right = self.parse_or_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1396,7 +1449,9 @@ impl Parser {
 
     fn parse_or_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_and_expr()?;
+        let mut chained = 0;
         while self.eat(&TokenKind::OrOr).is_some() {
+            self.chain(&mut chained)?;
             let right = self.parse_and_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1413,7 +1468,9 @@ impl Parser {
 
     fn parse_and_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_equality_expr()?;
+        let mut chained = 0;
         while self.eat(&TokenKind::AndAnd).is_some() {
+            self.chain(&mut chained)?;
             let right = self.parse_equality_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1430,6 +1487,7 @@ impl Parser {
 
     fn parse_equality_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_relational_expr()?;
+        let mut chained = 0;
         loop {
             let op = match self.peek().kind {
                 TokenKind::EqEq => BinaryOp::Eq,
@@ -1437,6 +1495,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.chain(&mut chained)?;
             let right = self.parse_relational_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1453,6 +1512,7 @@ impl Parser {
 
     fn parse_relational_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_pipe_expr()?;
+        let mut chained = 0;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Lt => BinaryOp::Lt,
@@ -1462,6 +1522,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.chain(&mut chained)?;
             let right = self.parse_pipe_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1478,7 +1539,9 @@ impl Parser {
 
     fn parse_pipe_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_shift_expr()?;
+        let mut chained = 0;
         while self.eat(&TokenKind::Pipe).is_some() {
+            self.chain(&mut chained)?;
             if self.eat(&TokenKind::KwRecover).is_some() {
                 let err_var = if self.eat(&TokenKind::LParen).is_some() {
                     let (name, _) = self.expect_ident()?;
@@ -1532,6 +1595,7 @@ impl Parser {
 
     fn parse_shift_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_add_expr()?;
+        let mut chained = 0;
         loop {
             let op = match self.peek().kind {
                 TokenKind::BitShl => BinaryOp::Shl,
@@ -1539,6 +1603,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.chain(&mut chained)?;
             let right = self.parse_add_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1555,6 +1620,7 @@ impl Parser {
 
     fn parse_add_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_mul_expr()?;
+        let mut chained = 0;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Plus => BinaryOp::Add,
@@ -1562,6 +1628,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.chain(&mut chained)?;
             let right = self.parse_mul_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1578,6 +1645,7 @@ impl Parser {
 
     fn parse_mul_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_unary_expr()?;
+        let mut chained = 0;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => BinaryOp::Mul,
@@ -1586,6 +1654,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            self.chain(&mut chained)?;
             let right = self.parse_unary_expr()?;
             let span = left.span.merge(right.span);
             left = Expr {
@@ -1610,7 +1679,7 @@ impl Parser {
                     TokenKind::Bang => UnaryOp::Not,
                     _ => unreachable!(),
                 };
-                let expr = self.parse_unary_expr()?;
+                let expr = self.nested(Self::parse_unary_expr)?;
                 let span = tok.span.merge(expr.span);
                 Ok(Expr {
                     kind: ExprKind::Unary {
@@ -1626,7 +1695,14 @@ impl Parser {
 
     fn parse_postfix_expr(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary_expr()?;
+        let mut chained = 0;
         loop {
+            if matches!(
+                self.peek().kind,
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::Dot | TokenKind::Colon
+            ) {
+                self.chain(&mut chained)?;
+            }
             match self.peek().kind {
                 TokenKind::LBracket => {
                     self.bump();

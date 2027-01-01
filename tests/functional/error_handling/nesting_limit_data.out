@@ -1,0 +1,13 @@
+true
+json value.too_deep
+json object value.too_deep
+restore value.too_deep
+json value.too_deep
+json object value.too_deep
+restore value.too_deep
+literal value.too_deep
+2001 true
+push value.too_deep 0
+map value.too_deep
+enumerate value.too_deep
+2

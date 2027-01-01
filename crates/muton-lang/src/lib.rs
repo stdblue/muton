@@ -1077,4 +1077,35 @@ q:restore("target/test.bin");
             ir.blocks[1].depends_on
         );
     }
+
+    #[test]
+    fn too_deep_scripts_are_rejected_instead_of_overflowing_the_stack() {
+        // Unoptimized builds use far larger stack frames than the 2 MB of a test thread allows for.
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(reject_too_deep_scripts)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn reject_too_deep_scripts() {
+        let wrap = |n: usize, open: &str, mid: &str, close: &str| {
+            format!("{}{mid}{}", open.repeat(n), close.repeat(n))
+        };
+        for deep in [
+            wrap(50_000, "(", "1", ")") + ";",
+            wrap(50_000, "[", "1", "]") + ";",
+            wrap(50_000, "{", "", "}"),
+            wrap(50_000, "m {", "", "}"),
+            wrap(50_000, "if (true) {", "", "}"),
+            "!".repeat(50_000) + "true;",
+            "1".to_string() + &" + 1".repeat(50_000) + ";",
+            "a".to_string() + &":string".repeat(50_000) + ";",
+            "a".to_string() + &" >> f".repeat(50_000) + ";",
+        ] {
+            let err = crate::parse(&deep).unwrap_err().to_string();
+            assert!(err.contains("limit:"), "{err}");
+        }
+    }
 }

@@ -1,0 +1,16 @@
+// 目的: :restore と load_json が、宣言した型と違う値を受け付けないこと。拒否したときは 1 件も書き換えないこと
+// 状態: PASS（v0.3.2）
+import muton.json;
+public contract Conf { var port:integer; }
+o { var a:integer = 1; var k:integer = 2; var f:float = 1.5; var free = 0; }
+c : Conf { var port = 80; }
+"MUTON_TEXT_V1\na=i:10\nk=i:20\n" >> o:restore;
+stdout << o.a << " " << o.k << endl;
+"MUTON_TEXT_V1\na=i:11\nk=s:\"x\"\n" >> o:restore >> recover (err) { stdout << err.code << endl; return 0; };
+stdout << o.a << " " << o.k << endl;
+try { "{\"k\":\"x\"}" >> o:load_json; } recover (err) { stdout << err.code << endl; }
+try { "{\"f\":1}" >> o:load_json; } recover (err) { stdout << err.code << endl; }
+try { "{\"k\":null}" >> o:load_json; } recover (err) { stdout << err.code << endl; }
+try { "{\"port\":\"80\"}" >> c:load_json; } recover (err) { stdout << err.code << endl; }
+"{\"free\":\"any\",\"extra\":[1]}" >> o:load_json;
+stdout << o.k << " " << o.f << " " << o.free << " " << o.extra << " " << c.port << endl;
