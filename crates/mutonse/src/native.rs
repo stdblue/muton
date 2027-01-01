@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::executor::RuntimeError;
 use crate::serializer;
-use crate::value::Value;
+use crate::value::{Value, visible_text};
 
 pub type NativeFn = Arc<dyn Fn(&[Value]) -> Result<Value, RuntimeError> + Send + Sync>;
 
@@ -72,9 +72,110 @@ fn check_arity(fn_name: &str, args: &[Value], expected: usize) -> Result<(), Run
     }
 }
 
-fn register_fs_builtins(reg: &mut NativeRegistry) {
+/// Follow symbolic links at `path` to the file they name, like a plain write does.
+/// The final file does not have to exist.
+fn resolve_link_target(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut cur = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&cur)?;
+                // `join` keeps an absolute link target as is.
+                cur = cur.parent().unwrap_or(std::path::Path::new("")).join(link);
+            }
+            Ok(_) => return Ok(cur),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cur),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
+}
+
+/// Give the temporary file the owner (where allowed) and permissions of the file it replaces.
+fn copy_file_attributes(file: &fs::File, existing: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        let own = file.metadata()?;
+        let mut mode = existing.mode() & 0o7777;
+        if (own.uid(), own.gid()) != (existing.uid(), existing.gid())
+            && fchown(file, Some(existing.uid()), Some(existing.gid())).is_err()
+        {
+            // Without the original owner, setuid/setgid would act for the wrong user.
+            mode &= 0o777;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, existing);
+        Ok(())
+    }
+}
+
+fn write_atomic(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    let target = resolve_link_target(path)?;
+    let existing = match fs::metadata(&target) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::other("target is not a regular file"));
+        }
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("target has no valid file name"))?
+        .to_string_lossy();
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.muton-tmp-{}-{seq}", std::process::id()));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if existing.is_some() {
+        // Never readable by others before the original permissions are applied.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    let written = (|| {
+        file.write_all(content)?;
+        if let Some(meta) = &existing {
+            copy_file_attributes(&file, meta)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return written;
+    }
+
+    // Record the rename itself on disk, where directories can be synced.
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        use std::io::ErrorKind;
+        match dir.sync_all() {
+            Err(e) if !matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn register_fs_builtins(reg: &mut NativeRegistry) {
     // muton.fs:exists(path) -> bool
     reg.register("muton.fs", "exists", |args| {
         check_arity("muton.fs:exists", args, 1)?;
@@ -115,42 +216,13 @@ fn register_fs_builtins(reg: &mut NativeRegistry) {
 
     // muton.fs:write_atomic(path, content) -> bool
     // Writes to a sibling temporary file, fsyncs, then atomically renames over `path`.
+    // An existing file keeps its permissions, and a symbolic link stays a link (its target is replaced).
     reg.register("muton.fs", "write_atomic", |args| {
-        use std::io::Write;
         check_arity("muton.fs:write_atomic", args, 2)?;
-        let path_str = expect_str_arg("muton.fs:write_atomic", args, 0)?;
+        let path = expect_str_arg("muton.fs:write_atomic", args, 0)?;
         let content = expect_str_arg("muton.fs:write_atomic", args, 1)?;
-        let target = std::path::Path::new(path_str);
-        let file_name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| {
-                RuntimeError::with_code(
-                    "io.error",
-                    format!("muton.fs:write_atomic('{path_str}'): target has no valid file name"),
-                )
-            })?;
-        let parent = match target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => std::path::Path::new("."),
-        };
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.muton-tmp-{}-{seq}", std::process::id()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, target)?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(map_io_error("muton.fs:write_atomic", path_str, e));
-        }
+        write_atomic(std::path::Path::new(path), content.as_bytes())
+            .map_err(|e| map_io_error("muton.fs:write_atomic", path, e))?;
         Ok(Value::Bool(true))
     });
 
@@ -256,7 +328,7 @@ fn register_path_builtins(reg: &mut NativeRegistry) {
         let mut out = std::path::PathBuf::new();
         for (i, item) in items.iter().enumerate() {
             match item {
-                Value::String(s) => out.push(s.as_str()),
+                Value::String(s) => out.push(visible_text(s)),
                 other => {
                     return Err(RuntimeError::with_code(
                         "type.mismatch",
@@ -335,7 +407,7 @@ fn expect_str_arg<'a>(
     idx: usize,
 ) -> Result<&'a str, RuntimeError> {
     match args.get(idx) {
-        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(Value::String(s)) => Ok(visible_text(s)),
         Some(other) => Err(RuntimeError::with_code(
             "type.mismatch",
             format!(
@@ -407,8 +479,7 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
 
     // muton.json:to_text(json_string) -> serialized_text (`MUTON_TEXT_V1`)
     reg.register("muton.json", "to_text", |args| {
-        let raw = expect_str_arg("muton.json:to_text", args, 0)?;
-        let json_str = raw.strip_prefix(JSON_OBJ_SENTINEL_PREFIX).unwrap_or(raw);
+        let json_str = expect_str_arg("muton.json:to_text", args, 0)?;
         let node = parse_json_node(json_str).map_err(RuntimeError::new)?;
         let mut entries = Vec::new();
         flatten_json_node("", &node, &mut entries);
@@ -1863,4 +1934,58 @@ fn register_env_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.env", "pid", |_| {
         Ok(Value::Int(std::process::id() as i64))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("muton_write_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+
+        for m in [0o600, 0o640, 0o755] {
+            let f = dir.join("f.txt");
+            fs::write(&f, "old").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(m)).unwrap();
+            write_atomic(&f, b"new").unwrap();
+            assert_eq!(fs::read_to_string(&f).unwrap(), "new");
+            assert_eq!(mode(&f), m);
+        }
+
+        // A new file gets the same permissions as a plain write.
+        fs::write(dir.join("plain"), "x").unwrap();
+        write_atomic(&dir.join("fresh"), b"x").unwrap();
+        assert_eq!(mode(&dir.join("fresh")), mode(&dir.join("plain")));
+
+        // Relative link through another link, and a link whose target does not exist yet.
+        fs::write(dir.join("sub/real.txt"), "old").unwrap();
+        symlink("sub/real.txt", dir.join("l1")).unwrap();
+        symlink("l1", dir.join("l2")).unwrap();
+        write_atomic(&dir.join("l2"), b"via link").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("sub/real.txt")).unwrap(), "via link");
+        symlink("sub/later.txt", dir.join("dangling")).unwrap();
+        write_atomic(&dir.join("dangling"), b"later").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("sub/later.txt")).unwrap(), "later");
+        for l in ["l1", "l2", "dangling"] {
+            assert!(fs::symlink_metadata(dir.join(l)).unwrap().file_type().is_symlink());
+        }
+
+        // Link loops and directories fail without changing anything or leaving temporary files.
+        symlink("loop", dir.join("loop")).unwrap();
+        assert!(write_atomic(&dir.join("loop"), b"x").is_err());
+        assert!(write_atomic(&dir.join("sub"), b"x").is_err());
+        for d in [dir.clone(), dir.join("sub")] {
+            for e in fs::read_dir(d).unwrap() {
+                let name = e.unwrap().file_name().into_string().unwrap();
+                assert!(!name.contains("muton-tmp"), "left {name}");
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

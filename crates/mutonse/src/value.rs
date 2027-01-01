@@ -21,7 +21,29 @@ pub enum Value {
     Void,
 }
 
+/// Text of a stored string as scripts see it.
+///
+/// `muton.json` marks an object kept inside an array (and an empty object) with
+/// `JSON_OBJ_SENTINEL_PREFIX` so that `to_json` can tell it from a plain string.
+/// The mark is storage-only: everything that reads the text goes through here
+/// and sees only the JSON text. Copying, `:serialize`, state files and the mesh
+/// keep the mark.
+pub fn visible_text(s: &str) -> &str {
+    s.strip_prefix(crate::native::JSON_OBJ_SENTINEL_PREFIX)
+        .unwrap_or(s)
+}
+
 impl Value {
+    /// Copy of this value with every string replaced by its visible text
+    /// (for arguments handed to plugins, which do not know the JSON mark).
+    pub fn to_visible(&self) -> Value {
+        match self {
+            Value::String(s) if visible_text(s).len() != s.len() => Value::str(visible_text(s)),
+            Value::Array(items) => Value::array(items.iter().map(Value::to_visible).collect()),
+            other => other.clone(),
+        }
+    }
+
     /// Build a string value.
     pub fn str(s: impl Into<String>) -> Value {
         Value::String(Arc::new(s.into()))
@@ -61,20 +83,20 @@ impl Value {
                     }
                 }
                 Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
-                Value::String(s) => s
+                Value::String(s) => visible_text(s)
                     .parse::<i64>()
                     .map(Value::Int)
-                    .map_err(|e| format!("cannot convert string '{s}' to integer: {e}")),
+                    .map_err(|e| format!("cannot convert string '{}' to integer: {e}", visible_text(s))),
                 other => Err(format!("cannot cast {other:?} to integer")),
             },
             "float" => match self {
                 Value::Float(v) => Ok(Value::Float(*v)),
                 Value::Int(v) => Ok(Value::Float(*v as f64)),
                 Value::Bool(b) => Ok(Value::Float(if *b { 1.0 } else { 0.0 })),
-                Value::String(s) => s
+                Value::String(s) => visible_text(s)
                     .parse::<f64>()
                     .map(Value::Float)
-                    .map_err(|e| format!("cannot convert string '{s}' to float: {e}")),
+                    .map_err(|e| format!("cannot convert string '{}' to float: {e}", visible_text(s))),
                 other => Err(format!("cannot cast {other:?} to float")),
             },
             "string" => match self {
@@ -87,7 +109,8 @@ impl Value {
                     "true" => Ok(Value::Bool(true)),
                     "false" => Ok(Value::Bool(false)),
                     _ => Err(format!(
-                        "cannot convert string '{s}' to bool (expected \"true\" or \"false\")"
+                        "cannot convert string '{}' to bool (expected \"true\" or \"false\")",
+                        visible_text(s)
                     )),
                 },
                 Value::Void => Err("cannot convert void to bool".to_string()),
@@ -103,7 +126,7 @@ impl fmt::Display for Value {
         match self {
             Value::Int(v) => write!(f, "{v}"),
             Value::Float(v) => write!(f, "{v}"),
-            Value::String(s) => write!(f, "{s}"),
+            Value::String(s) => write!(f, "{}", visible_text(s)),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Array(elems) => {
                 write!(f, "[")?;

@@ -1,0 +1,10 @@
+// 目的: muton.path の結合・分解・正規化（ファイルには触れない）。該当する部分がなければ "" を返すこと
+// 状態: PASS（v0.3.2）。区切り文字は Linux / macOS の `/`
+import muton.path;
+stdout << muton.path:join("a", "b.txt") << " " << muton.path:join("a", "/etc") << " " << (["a", "b", "c.mtn"] >> muton.path:join_all) << endl;
+var p = "dir/archive.tar.gz";
+stdout << muton.path:parent(p) << " " << muton.path:file_name(p) << " " << muton.path:stem(p) << " " << muton.path:extension(p) << endl;
+stdout << "[" << muton.path:parent("a") << "][" << muton.path:extension("Makefile") << "][" << muton.path:extension(".bashrc") << "][" << muton.path:file_name("/") << "]" << endl;
+stdout << muton.path:is_abs("/a") << muton.path:is_abs("a") << endl;
+stdout << muton.path:normalize("a/./b/../c") << " " << muton.path:normalize("../../x") << " " << muton.path:normalize("/../a") << " " << muton.path:normalize("a/..") << endl;
+try { ["a", 1] >> muton.path:join_all; } recover (err) { stdout << err.code << endl; }

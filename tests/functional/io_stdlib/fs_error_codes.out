@@ -1,0 +1,11 @@
+read io.not_found
+write io.not_found
+write_atomic io.not_found
+list_dir io.not_found
+rename io.not_found
+remove io.not_found
+remove_dir_all io.not_found
+mkdir_all io.already_exists
+arity call.arity_mismatch
+type type.mismatch
+falsefalsefalse x

@@ -47,7 +47,7 @@
   - `to_json`: ネストしたオブジェクト空間を JSON 文字列へ変換
   - `load_json(json_str)`: 外部 JSON 文字列をオブジェクト空間へ展開（`>>` パイプライン対応）
   - `muton.json:or_else(val, fallback)` / `muton.json:is_null(val)`: JSON `null` を非 NULL のプリミティブ値へ明示変換・判定
-- **配列内オブジェクトと空オブジェクト `{}`（`KNOWN_ISSUES #29` 解消）**: コア `Value` / ABI を変更せず、`muton.json.NULL` と同様の隔離センチネル（`\u{0000}muton.json.OBJ:...`）で保持します。`load_json` → `to_json` の往復で配列内オブジェクト（トップレベル配列・入れ子配列含む）および空オブジェクト `{}` の JSON 構造がそのまま保たれます（通常の文字列要素 `"{\"a\":1}"` は文字列のまま保持）。要素の中身は `o.rows[0] >> r:load_json;` でオブジェクト空間へ展開して読み取ります（`o.rows[0].age` のようなドットアクセスは対象外）。
+- **配列内オブジェクトと空オブジェクト `{}`（`KNOWN_ISSUES #29` 解消）**: コア `Value` / ABI を変更せず、`muton.json.NULL` と同様の隔離センチネル（`\u{0000}muton.json.OBJ:...`）で保持します。`load_json` → `to_json` の往復で配列内オブジェクト（トップレベル配列・入れ子配列含む）および空オブジェクト `{}` の JSON 構造がそのまま保たれます（通常の文字列要素 `"{\"a\":1}"` は文字列のまま保持）。要素の中身は `o.rows[0] >> r:load_json;` でオブジェクト空間へ展開して読み取ります（`o.rows[0].age` のようなドットアクセスは対象外）。センチネルは保存用の印で、出力・比較・`:len`・連結・文字列関数・プラグインの引数では JSON の文字列だけが見えます（`v0.3.2`）。`o.rows[0]:string` は印のないただの文字列になり、`to_json` でも文字列として書き出されます。
 
 ### `muton.streamable`（[streamable.mtn](../std/muton/streamable.mtn)）
 任意のオブジェクト空間をストリーム演算子（`<<` / `>>`）の受け手として扱うための標準契約を提供します。
@@ -75,7 +75,7 @@
 ### `muton.fs`
 外部 I/O であり、ロールバック時には取り消されません（[ADR-019](design-decisions.md)）。
 - **判定**: `exists(path) -> bool`, `is_file(path) -> bool`, `is_dir(path) -> bool`
-- **読み書き**: `read(path) -> string`, `write(path, content) -> bool`, `write_atomic(path, content) -> bool`（同一ディレクトリの一時ファイル書き込み＋`sync_all`＋`rename`）
+- **読み書き**: `read(path) -> string`, `write(path, content) -> bool`, `write_atomic(path, content) -> bool`（同一ディレクトリの一時ファイル書き込み＋`sync_all`＋`rename`＋親ディレクトリの同期。既存ファイルの権限と、可能なら所有者を引き継ぐ。シンボリックリンクはリンクのまま残し、リンク先を置き換える。通常のファイル以外は `io.error`）
 - **ディレクトリ・操作**: `mkdir_all(path) -> bool`, `list_dir(path) -> array`（ソート済みエントリ名一覧）, `rename(from, to) -> bool`, `remove(path) -> bool`, `remove_dir_all(path) -> bool`
 - **エラーコード**: `io.not_found` / `io.permission_denied` / `io.already_exists` / `io.error`
 
