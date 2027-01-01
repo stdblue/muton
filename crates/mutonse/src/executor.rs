@@ -9,7 +9,7 @@ use muton_lang::uml::{generate_uml, UmlFormat, UmlKind};
 
 use crate::native::NativeRegistry;
 use crate::stdio::StdioContext;
-use crate::value::Value;
+use crate::value::{Value, visible_text};
 use crate::wasm_plugin::WasmPlugin;
 
 /// Prevalidated script include entry prepared before execution (ADR-015 section 5, #27).
@@ -4135,7 +4135,7 @@ impl<'f> ExecContext<'f> {
                                     ),
                                 ));
                             }
-                            if matched_case_idx.is_none() && target == case_val {
+                            if matched_case_idx.is_none() && values_equal(&target, &case_val) {
                                 matched_case_idx = Some(idx);
                             }
                             seen_labels.push(case_val);
@@ -4174,7 +4174,7 @@ impl<'f> ExecContext<'f> {
                     match (first_val, second_arg) {
                         (None, None) => match v {
                             Value::Int(code) => return Err(RuntimeError::bailed(code, "")),
-                            Value::String(msg) => return Err(RuntimeError::bailed(-1, msg.as_str())),
+                            Value::String(msg) => return Err(RuntimeError::bailed(-1, visible_text(&msg))),
                             other => {
                                 return Err(RuntimeError::with_code(
                                     "type.mismatch",
@@ -4194,7 +4194,7 @@ impl<'f> ExecContext<'f> {
                         }
                         (Some(first), None) => match (first, v) {
                             (Value::Int(code), Value::String(msg)) => {
-                                return Err(RuntimeError::bailed(code, msg.as_str()));
+                                return Err(RuntimeError::bailed(code, visible_text(&msg)));
                             }
                             (a, b) => {
                                 return Err(RuntimeError::with_code(
@@ -4513,7 +4513,7 @@ impl<'f> ExecContext<'f> {
                             ));
                         }
                     };
-                    let path = format!("{base}.{key}");
+                    let path = format!("{base}.{}", visible_text(&key));
                     if self.in_lambda && !path.starts_with(ARG_RANGE_START) {
                         return Err(self.lambda_uncaptured_write_error(&base));
                     }
@@ -4549,7 +4549,10 @@ impl<'f> ExecContext<'f> {
                                 unreachable!()
                             };
                             if let (Value::String(cur), Value::String(r)) = (&mut *slot, &rhs) {
-                                Arc::make_mut(cur).push_str(r);
+                                if visible_text(cur).len() != cur.len() {
+                                    *cur = Arc::new(visible_text(cur).to_string());
+                                }
+                                Arc::make_mut(cur).push_str(visible_text(r));
                             }
                             slot.clone()
                         }
@@ -4931,7 +4934,7 @@ impl<'f> ExecContext<'f> {
                             })?;
                             val_stack.push(val);
                         } else {
-                            let full_path = format!("{base}.{key}");
+                            let full_path = format!("{base}.{}", visible_text(&key));
                             let val = self.memory.get(&full_path).cloned().ok_or_else(|| {
                                 RuntimeError::with_code(
                                     "name.undefined",
@@ -5158,7 +5161,7 @@ impl<'f> ExecContext<'f> {
                                     return Ok(());
                                 }
                                 Value::String(s) if selector == "len" => {
-                                    val_stack.push(Value::Int(s.chars().count() as i64));
+                                    val_stack.push(Value::Int(visible_text(&s).chars().count() as i64));
                                     return Ok(());
                                 }
                                 _ => {}
@@ -5547,7 +5550,7 @@ impl<'f> ExecContext<'f> {
                     ));
                 }
                 let key = match args.first() {
-                    Some(Value::String(s)) => s.as_str(),
+                    Some(Value::String(s)) => visible_text(s),
                     _ => {
                         return Err(RuntimeError::with_code(
                             "type.mismatch",
@@ -5574,7 +5577,7 @@ impl<'f> ExecContext<'f> {
             }
             "len" => match self.memory.get(&prefix) {
                 Some(Value::Array(items)) => Value::Int(items.len() as i64),
-                Some(Value::String(s)) => Value::Int(s.chars().count() as i64),
+                Some(Value::String(s)) => Value::Int(visible_text(s).chars().count() as i64),
                 _ => {
                     let count = self
                         .memory
@@ -6177,7 +6180,7 @@ fn cmp_validated_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
         (Value::Int(x), Value::Float(y)) => (*x as f64).total_cmp(y),
         (Value::Float(x), Value::Int(y)) => x.total_cmp(&(*y as f64)),
-        (Value::String(x), Value::String(y)) => x.as_str().cmp(y.as_str()),
+        (Value::String(x), Value::String(y)) => visible_text(x).cmp(visible_text(y)),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
     }
@@ -6445,7 +6448,14 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + b as f64)),
-            (Value::String(a), Value::String(b)) => Ok(Value::str(Arc::unwrap_or_clone(a) + b.as_str())),
+            (Value::String(a), Value::String(b)) => {
+                let a = if visible_text(&a).len() == a.len() {
+                    Arc::unwrap_or_clone(a)
+                } else {
+                    visible_text(&a).to_string()
+                };
+                Ok(Value::str(a + visible_text(&b)))
+            }
             (l, r) => Err(RuntimeError::with_code(
                 "type.mismatch",
                 format!("cannot add {l:?} and {r:?}"),
@@ -6587,6 +6597,7 @@ fn values_equal(left: &Value, right: &Value) -> bool {
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(x, y))
         }
+        (Value::String(a), Value::String(b)) => visible_text(a) == visible_text(b),
         _ => left == right,
     }
 }
@@ -6613,7 +6624,7 @@ fn compare_ord<F: FnOnce(std::cmp::Ordering) -> bool>(
             .ok_or_else(|| {
                 RuntimeError::with_code("math.invalid_comparison", "cannot compare NaN")
             })?,
-        (Value::String(a), Value::String(b)) => a.cmp(&b),
+        (Value::String(a), Value::String(b)) => visible_text(&a).cmp(visible_text(&b)),
         (l, r) => {
             return Err(RuntimeError::with_code(
                 "type.mismatch",

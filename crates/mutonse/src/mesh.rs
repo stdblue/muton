@@ -1247,7 +1247,7 @@ async fn call_with_limits(
         sender_engine_id,
         target_path,
         selector,
-        args: args.iter().map(value_to_proto).collect(),
+        args: args.iter().map(|a| value_to_proto(&a.to_visible())).collect(),
     };
 
     let started = tokio::time::Instant::now();

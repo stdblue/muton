@@ -1,0 +1,18 @@
+// 目的: muton.fs の失敗を err.code で区別できること
+// 状態: PASS（v0.3.2）
+import muton.fs;
+const NONE = "target/muton-tests-fs-none/x";
+const FILE = "target/muton-tests-fs-codes.txt";
+muton.fs:write(FILE, "x");
+try { muton.fs:read(NONE); } recover (err) { stdout << "read " << err.code << endl; }
+try { muton.fs:write(NONE, "x"); } recover (err) { stdout << "write " << err.code << endl; }
+try { muton.fs:write_atomic(NONE, "x"); } recover (err) { stdout << "write_atomic " << err.code << endl; }
+try { muton.fs:list_dir(NONE); } recover (err) { stdout << "list_dir " << err.code << endl; }
+try { muton.fs:rename(NONE, FILE); } recover (err) { stdout << "rename " << err.code << endl; }
+try { muton.fs:remove(NONE); } recover (err) { stdout << "remove " << err.code << endl; }
+try { muton.fs:remove_dir_all(NONE); } recover (err) { stdout << "remove_dir_all " << err.code << endl; }
+try { muton.fs:mkdir_all(FILE); } recover (err) { stdout << "mkdir_all " << err.code << endl; }
+try { muton.fs:write_atomic(FILE); } recover (err) { stdout << "arity " << err.code << endl; }
+try { muton.fs:read(1); } recover (err) { stdout << "type " << err.code << endl; }
+stdout << muton.fs:exists(NONE) << muton.fs:is_file(NONE) << muton.fs:is_dir(NONE) << " " << muton.fs:read(FILE) << endl;
+muton.fs:remove(FILE);

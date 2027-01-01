@@ -1,0 +1,17 @@
+// 目的: muton.fs:write_atomic の新規作成と上書き。一時ファイルを残さず、try の中で書いた内容はロールバックされない（ADR-019）
+// 状態: PASS（v0.3.2）。権限とシンボリックリンクの保持は Rust の単体テスト（native.rs）で確かめる
+import muton.fs;
+const BASE = "target/muton-tests-fs-atomic";
+const FILE = "target/muton-tests-fs-atomic/conf.txt";
+if (muton.fs:exists(BASE)) { muton.fs:remove_dir_all(BASE); }
+muton.fs:mkdir_all(BASE);
+stdout << muton.fs:write_atomic(FILE, "v1") << " " << muton.fs:read(FILE) << endl;
+try {
+    muton.fs:write_atomic(FILE, "v2");
+    bail "stop";
+} recover (err) {
+    stdout << err.message << " " << muton.fs:read(FILE) << endl;
+}
+try { muton.fs:write_atomic(BASE, "x"); } recover (err) { stdout << err.code << endl; }
+stdout << muton.fs:list_dir(BASE) << endl;
+muton.fs:remove_dir_all(BASE);

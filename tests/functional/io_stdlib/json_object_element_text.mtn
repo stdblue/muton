@@ -1,0 +1,29 @@
+// 目的: JSON 配列の中のオブジェクトと空オブジェクトを文字列として使うと、JSON の文字列だけが見えること（内部印が出力・比較・長さ・連結・文字列関数に出ない）。往復の形は保つ
+// 状態: PASS（v0.3.2）
+import muton.json;
+import muton.str;
+import muton.array;
+o { }
+"{\"e\":{},\"rows\":[{\"a\":1},{\"a\":2}]}" >> o:load_json;
+var row = o.rows[0];
+var text = "{\"a\":1}";
+stdout << row << " " << o.e << " " << o.rows << endl;
+stdout << row:len << " " << (row == text) << (text == row) << (o.rows == [text, "{\"a\":2}"]) << " " << (row < o.rows[1]) << endl;
+var joined = row + "!";
+var appended = "";
+appended += row;
+var head = o.rows[1];
+head += row;
+stdout << joined << " " << joined:len << " " << appended:len << " " << head << " " << head:len << endl;
+stdout << muton.str:len(row) << " " << muton.str:starts_with(row, "{") << " " << muton.str:join(o.rows, "|") << " " << ([row] >> muton.str:format("<{}>")) << endl;
+switch (row) {
+    case "{\"a\":1}": { stdout << "case" << endl; }
+    default: { stdout << "default" << endl; }
+}
+try { bail row; } recover (err) { stdout << err.message << " " << err.message:len << endl; }
+stdout << o:to_json << endl;
+// :string で取り出したものと、文字列操作の結果は、ただの文字列になる
+p { var copied = []; var plain = []; }
+p.copied:push(row);
+p.plain:push(row:string);
+stdout << p:to_json << endl;
