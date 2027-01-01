@@ -1,0 +1,8 @@
+{"":0," s ":5,".":1,"a":{"b":2},"a.b":3,"deps":{"lodash.merge":"4.6","x.y":{"z":true}},"k=v":4,"n\nl":6,"é 😀":7}
+0132 456 4.6 true
+lodash.merge=4.6
+x.y.z=true
+truetrue
+{"":0," s ":5,"a":{"b":2},"a.b":30,"deps":{"lodash.merge":"5.0","x.y":{"z":true}},"n\nl":6,"new=key":8,"é 😀":7}
+2 {"q":{"r":2}}
+truetrue

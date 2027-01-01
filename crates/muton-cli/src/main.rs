@@ -166,7 +166,23 @@ fn launch_profile_session(
     }
 }
 
+/// The main thread has only 1 MB of stack on Windows. Parsing and freeing deep scripts and values
+/// (within the engine's nesting limits) needs more, so the command runs on its own thread.
+const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() {
+    let worker = thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(run_command)
+        .expect("failed to start the command thread");
+    if worker.join().is_err() {
+        // The panic message is already printed.
+        process::exit(101);
+    }
+}
+
+fn run_command() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0].starts_with('-') {
         let mut profile_name = mutonse::auth::DEFAULT_PROFILE_NAME.to_string();

@@ -46,8 +46,30 @@ fn print_usage() {
     eprintln!("  -h, --help             Show this help message");
 }
 
-#[tokio::main]
-async fn main() {
+/// The main thread has only 1 MB of stack on Windows, and parsing and freeing deep scripts and
+/// values (within the engine's nesting limits) needs more, here and on the gRPC worker threads.
+const STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn main() {
+    let server = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_BYTES)
+                .build()
+                .expect("failed to build tokio runtime")
+                .block_on(run())
+        })
+        .expect("failed to start the engine thread");
+    if server.join().is_err() {
+        // The panic message is already printed.
+        process::exit(101);
+    }
+}
+
+async fn run() {
     let args: Vec<String> = env::args().skip(1).collect();
 
     // First pass: check for --help, --profile, and --permanent so CLI flags can override profile values.

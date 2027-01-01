@@ -190,7 +190,7 @@ use very.long.path as short;            // 静的別名
 - `muton.http`（v0.3.0、ADR-023）: `get(url, ms) post(url, body, ms) request(method, url, body, ms)` は本文の string、`status(url, ms)` はステータスコードの integer を返す。`ms` は合計の期限（ミリ秒、省略不可）。`http://` だけ（`https://` は未対応）。失敗は `e.code` で分かる: 未送信 `net.unreachable` `net.connect_timeout`、結果不明 `net.timeout` `net.response_lost`、相手の失敗 `http.status`（非 2xx）、不正な URL・応答 `net.protocol_error`。
 - `muton.net`（v0.3.1、ADR-024）: `within(ms, f)`。`muton.net:within(5000, func [url, body]() { return ext.curl:post(url, body); })` のように、渡した関数の中の通信をまとめて `ms` ミリ秒以内に制限する。超えると `net.timeout`。計算は打ち切らない。`timeout` 構文は無い。
 - `muton.env`（読み取り専用）: `get get_or has keys cwd os arch args pid`、`muton.env["PATH"]`。
-- `muton.json`: `obj:to_json`、`json >> obj:load_json`、`muton.json.NULL`、`muton.json:or_else(v, 代替)`、`muton.json:is_null(v)`。配列の中のオブジェクトは `o.rows[0].age` では読めず、`o.rows[0] >> r:load_json;` で読み直す。文字列として使うと JSON の文字列に見え、`to_json` ではオブジェクトのまま戻る（v0.3.2）。`:string` を付けるとただの文字列になる。
+- `muton.json`: `obj:to_json`、`json >> obj:load_json`、`muton.json.NULL`、`muton.json:or_else(v, 代替)`、`muton.json:is_null(v)`。配列の中のオブジェクトは `o.rows[0].age` では読めず、`o.rows[0] >> r:load_json;` で読み直す。文字列として使うと JSON の文字列に見え、`to_json` ではオブジェクトのまま戻る（v0.3.2）。`:string` を付けるとただの文字列になる。`.` を含むキーは `o["a.b"]` で読む。宣言した型と違う値は `type.mismatch`（特例: JSON の整数は `float` のメンバーに入る。`load_json` だけ）、入れ子が 1,000 段を超えると `value.too_deep`。
 - メンバー名には型キーワードを使える（`o.string`、`o.array`。JSON のキーも読める）。`var string = 1;` のような宣言はできない。
 - `muton.serializable`: `obj:serialize` / `obj:serialize("binary")` / `obj:serialize("text", path)`、`obj:restore(data_or_path)`、`to_text to_binary save_text save_binary load`。
 - `muton.collection`、`muton.freezable`、`muton.streamable`: 上記の契約と補助関数。

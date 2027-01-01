@@ -1,0 +1,10 @@
+// 目的: JSON の \uXXXX を正しく読むこと。U+10000 以上の文字（2 つ組）が消えず、組になっていないものはエラーになること
+// 状態: PASS（v0.3.2）
+import muton.json;
+o { }
+"{\"s\":\"\\u3042\\ud83d\\ude00!\"}" >> o:load_json;
+stdout << o.s << " " << o.s:len << endl;
+foreach (var bad in ["{\"s\":\"\\ud83d\"}", "{\"s\":\"\\ude00\"}", "{\"s\":\"\\u+123\"}"]) {
+    try { bad >> o:load_json; stdout << "loaded" << endl; } recover (err) { stdout << "error" << endl; }
+}
+stdout << o.s << endl;

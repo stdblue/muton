@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::executor::RuntimeError;
 use crate::serializer;
-use crate::value::{Value, visible_text};
+use crate::key_path::{decode_key, encode_key};
+use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value, visible_text};
 
 pub type NativeFn = Arc<dyn Fn(&[Value]) -> Result<Value, RuntimeError> + Send + Sync>;
 
@@ -470,8 +471,8 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
     // muton.json:from_text(serialized_text) -> json_string
     reg.register("muton.json", "from_text", |args| {
         let text = expect_str_arg("muton.json:from_text", args, 0)?;
-        let entries = serializer::decode_text(text).map_err(RuntimeError::new)?;
-        let json_node = entries_to_json_node(&entries);
+        let entries = serializer::decode_text(text).map_err(RuntimeError::from_codec)?;
+        let json_node = entries_to_json_node(&entries).map_err(RuntimeError::from_codec)?;
         let mut out = String::new();
         json_node.write_to(&mut out);
         Ok(Value::str(out))
@@ -480,10 +481,10 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
     // muton.json:to_text(json_string) -> serialized_text (`MUTON_TEXT_V1`)
     reg.register("muton.json", "to_text", |args| {
         let json_str = expect_str_arg("muton.json:to_text", args, 0)?;
-        let node = parse_json_node(json_str).map_err(RuntimeError::new)?;
+        let node = parse_json_node(json_str).map_err(RuntimeError::from_codec)?;
         let mut entries = Vec::new();
         flatten_json_node("", &node, &mut entries);
-        Ok(Value::str(serializer::encode_text(&entries)))
+        Ok(Value::str(serializer::encode_json_text(&entries)))
     });
 }
 
@@ -577,9 +578,9 @@ fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn entries_to_json_node(entries: &[(String, Value)]) -> JsonNode {
+fn entries_to_json_node(entries: &[(String, Value)]) -> Result<JsonNode, String> {
     if entries.len() == 1 && entries[0].0 == "." {
-        return JsonNode::from_value(&entries[0].1);
+        return Ok(JsonNode::from_value(&entries[0].1));
     }
     let mut root = BTreeMap::new();
     for (rel, val) in entries {
@@ -587,9 +588,12 @@ fn entries_to_json_node(entries: &[(String, Value)]) -> JsonNode {
             continue;
         }
         let segments: Vec<&str> = rel.split('.').collect();
+        if segments.len() > MAX_VALUE_NESTING {
+            return Err(TOO_DEEP.to_string());
+        }
         insert_nested(&mut root, &segments, JsonNode::from_value(val));
     }
-    JsonNode::Object(root)
+    Ok(JsonNode::Object(root))
 }
 
 fn insert_nested(map: &mut BTreeMap<String, JsonNode>, segments: &[&str], val: JsonNode) {
@@ -597,10 +601,10 @@ fn insert_nested(map: &mut BTreeMap<String, JsonNode>, segments: &[&str], val: J
         return;
     };
     if rest.is_empty() {
-        map.insert((*first).to_string(), val);
+        map.insert(decode_key(first).into_owned(), val);
     } else {
         let entry = map
-            .entry((*first).to_string())
+            .entry(decode_key(first).into_owned())
             .or_insert_with(|| JsonNode::Object(BTreeMap::new()));
         if !matches!(entry, JsonNode::Object(_)) {
             *entry = JsonNode::Object(BTreeMap::new());
@@ -622,10 +626,11 @@ fn flatten_json_node(prefix: &str, node: &JsonNode, out: &mut Vec<(String, Value
                 ));
             } else {
                 for (k, v) in map {
+                    let seg = encode_key(k);
                     let next = if prefix.is_empty() {
-                        k.clone()
+                        seg.into_owned()
                     } else {
-                        format!("{prefix}.{k}")
+                        format!("{prefix}.{seg}")
                     };
                     flatten_json_node(&next, v, out);
                 }
@@ -657,8 +662,10 @@ fn json_node_to_value(node: &JsonNode) -> Value {
 
 fn parse_json_node(input: &str) -> Result<JsonNode, String> {
     let mut p = JsonParser {
+        text: input,
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     p.skip_ws();
     let val = p.parse_value()?;
@@ -670,8 +677,10 @@ fn parse_json_node(input: &str) -> Result<JsonNode, String> {
 }
 
 struct JsonParser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -697,8 +706,15 @@ impl<'a> JsonParser<'a> {
             Some(b't') => self.expect_lit(b"true", JsonNode::Scalar(Value::Bool(true))),
             Some(b'f') => self.expect_lit(b"false", JsonNode::Scalar(Value::Bool(false))),
             Some(b'"') => self.parse_string().map(|s| JsonNode::Scalar(Value::str(s))),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
+            Some(open @ (b'[' | b'{')) => {
+                self.depth += 1;
+                if self.depth > MAX_VALUE_NESTING {
+                    return Err(TOO_DEEP.to_string());
+                }
+                let node = if open == b'[' { self.parse_array() } else { self.parse_object() };
+                self.depth -= 1;
+                node
+            }
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
             Some(c) => Err(format!("invalid JSON: unexpected '{}' at byte {}", c as char, self.pos)),
             None => Err("invalid JSON: unexpected EOF".to_string()),
@@ -740,29 +756,43 @@ impl<'a> JsonParser<'a> {
                     b'b' => out.push('\u{0008}'),
                     b'f' => out.push('\u{000c}'),
                     b'u' => {
-                        if self.pos + 4 > self.bytes.len() {
-                            return Err("invalid JSON: truncated \\u escape".to_string());
+                        let mut code = self.parse_hex4()?;
+                        // Characters above U+FFFF are written as two escapes (RFC 8259, 7).
+                        if (0xD800..0xDC00).contains(&code)
+                            && self.bytes[self.pos..].starts_with(b"\\u")
+                        {
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if (0xDC00..0xE000).contains(&low) {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            }
                         }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|e| e.to_string())?;
-                        let code = u32::from_str_radix(hex, 16)
-                            .map_err(|_| format!("invalid JSON: bad \\u escape '{hex}'"))?;
-                        self.pos += 4;
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
+                        out.push(char::from_u32(code).ok_or_else(|| {
+                            format!("invalid JSON: unpaired surrogate \\u{code:04x}")
+                        })?);
                     }
                     other => return Err(format!("invalid JSON: bad escape \\{}", other as char)),
                 }
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|e| format!("invalid UTF-8 in JSON: {e}"))?;
-                let ch = rest.chars().next().ok_or_else(|| "unexpected EOF".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let rest = &self.text[self.pos..];
+                let run = rest.find(['"', '\\']).unwrap_or(rest.len());
+                out.push_str(&rest[..run]);
+                self.pos += run;
             }
         }
         Err("invalid JSON: unterminated string".to_string())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let hex = self
+            .text
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "invalid JSON: truncated \\u escape".to_string())?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid JSON: bad \\u escape '{hex}'"));
+        }
+        self.pos += 4;
+        u32::from_str_radix(hex, 16).map_err(|e| e.to_string())
     }
 
     fn parse_number(&mut self) -> Result<JsonNode, String> {

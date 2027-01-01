@@ -1,0 +1,33 @@
+// 目的: 深い入れ子のデータを読んだり作ったりしても処理系ごと落ちず、value.too_deep として recover できること（#64、#65）
+// 状態: PASS（v0.3.2）。上限は 1,000 段
+import muton.json;
+import muton.array;
+func nest(n, open, close) {
+    var a = ""; var b = "";
+    for (var i = 0; i < n; i += 1) { a += open; b += close; }
+    return a + b;
+}
+o { }
+nest(1000, "[", "]") >> o:load_json;
+stdout << (o:to_json == nest(1000, "[", "]")) << endl;
+foreach (var n in [1001, 100000]) {
+    try { nest(n, "[", "]") >> o:load_json; } recover (err) { stdout << "json " << err.code << endl; }
+    try { nest(n, "{\"a\":[", "]}") >> o:load_json; } recover (err) { stdout << "json object " << err.code << endl; }
+    try { "MUTON_TEXT_V1\nk=" + nest(n, "a:[", "]") >> o:restore; } recover (err) { stdout << "restore " << err.code << endl; }
+}
+var a = [1];
+var depth = 1;
+try {
+    loop { a = [a]; depth += 1; }
+} recover (err) { stdout << "literal " << err.code << endl; }
+for (var i = 1; i < 1000; i += 1) { a = [a]; }
+stdout << a:string:len << " " << (a == a) << endl;
+var outer = [];
+try { outer:push(a); } recover (err) { stdout << "push " << err.code << " " << outer:len << endl; }
+try { [1] >> muton.array:map(func [a](x) { return a; }); } recover (err) { stdout << "map " << err.code << endl; }
+try { a >> muton.array:enumerate; } recover (err) { stdout << "enumerate " << err.code << endl; }
+// 同じ配列を何度も含む値は、段数だけを数える（中身の個数で遅くならない）
+var twin = [1];
+for (var i = 0; i < 200; i += 1) { twin = [twin, twin]; }
+stdout << twin:len << endl;
+twin = [];

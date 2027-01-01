@@ -10,6 +10,7 @@ pub mod executor;
 pub mod hlc;
 pub mod http_client;
 pub mod jit;
+mod key_path;
 pub mod lock;
 pub mod mesh;
 pub mod native;
