@@ -160,6 +160,164 @@ impl FuncRegistry {
                 .is_some_and(|m| !m.is_empty())
     }
 
+    /// Return true if any `FuncRegistry` metadata or definition is owned by `prefix` or `prefix.*`.
+    pub fn has_boundary(&self, prefix: &str) -> bool {
+        let matches = |p: &str| p == prefix || p.strip_prefix(prefix).is_some_and(|r| r.starts_with('.'));
+        self.declared_boundaries.iter().any(|p| matches(p))
+            || self.module_funcs.keys().any(|(m, _)| matches(m))
+            || self.script_func_origins.values().any(|o| matches(o))
+            || self.member_type_constraints.keys().any(|p| matches(p))
+            || self.contract_protected_fields.keys().any(|p| matches(p))
+            || self.engine_roots.iter().any(|p| matches(p))
+            || self.shared_roots.iter().any(|p| matches(p))
+    }
+
+    /// Remove and return all definitions and metadata owned by `prefix` or `prefix.*` (ADR-027).
+    pub fn extract_boundary_funcs(
+        &mut self,
+        prefix: &str,
+    ) -> crate::object_graph::DisposedBoundaryFuncs {
+        let matches = |p: &str| p == prefix || p.strip_prefix(prefix).is_some_and(|r| r.starts_with('.'));
+        let mut out = crate::object_graph::DisposedBoundaryFuncs::default();
+
+        let mod_keys: Vec<(String, String)> = self
+            .module_funcs
+            .keys()
+            .filter(|(m, _)| matches(m))
+            .cloned()
+            .collect();
+        for k in mod_keys {
+            if let Some(f) = self.module_funcs.remove(&k) {
+                out.module_funcs.insert(k, f);
+            }
+        }
+        let mod_origin_keys: Vec<(String, String)> = self
+            .module_func_origins
+            .keys()
+            .filter(|(m, _)| matches(m))
+            .cloned()
+            .collect();
+        for k in mod_origin_keys {
+            if let Some(o) = self.module_func_origins.remove(&k) {
+                out.module_func_origins.insert(k, o);
+            }
+        }
+        let script_keys: Vec<String> = self
+            .script_func_origins
+            .iter()
+            .filter(|(_, origin)| matches(origin))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in script_keys {
+            if let Some(origin) = self.script_func_origins.remove(&name) {
+                out.script_func_origins.insert(name.clone(), origin);
+            }
+            if let Some(func) = self.script_funcs.remove(&name) {
+                out.script_funcs.insert(name, func);
+            }
+        }
+        let sym_keys: Vec<String> = self
+            .script_symbols
+            .keys()
+            .filter(|k| matches(k))
+            .cloned()
+            .collect();
+        for k in sym_keys {
+            if let Some(v) = self.script_symbols.remove(&k) {
+                out.script_symbols.insert(k, v);
+            }
+        }
+        let inc_keys: Vec<String> = self
+            .loaded_includes
+            .keys()
+            .filter(|k| matches(k))
+            .cloned()
+            .collect();
+        for k in inc_keys {
+            if let Some(v) = self.loaded_includes.remove(&k) {
+                out.loaded_includes.insert(k, v);
+            }
+        }
+        self.declared_boundaries.retain(|p| {
+            if matches(p) {
+                out.declared_boundaries.insert(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let type_keys: Vec<String> = self
+            .member_type_constraints
+            .keys()
+            .filter(|p| matches(p))
+            .cloned()
+            .collect();
+        for k in type_keys {
+            if let Some(v) = self.member_type_constraints.remove(&k) {
+                out.member_type_constraints.insert(k, v);
+            }
+        }
+        let contract_keys: Vec<String> = self
+            .contract_protected_fields
+            .keys()
+            .filter(|p| matches(p))
+            .cloned()
+            .collect();
+        for k in contract_keys {
+            if let Some(v) = self.contract_protected_fields.remove(&k) {
+                out.contract_protected_fields.insert(k, v);
+            }
+        }
+        self.engine_roots.retain(|p| {
+            if matches(p) {
+                out.engine_roots.insert(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.shared_roots.retain(|p| {
+            if matches(p) {
+                out.shared_roots.insert(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let ir_keys: Vec<String> = self
+            .boundary_irs
+            .keys()
+            .filter(|p| matches(p))
+            .cloned()
+            .collect();
+        for k in ir_keys {
+            if let Some(v) = self.boundary_irs.remove(&k) {
+                out.boundary_irs.insert(k, v);
+            }
+        }
+        self.boundary_init_consts.retain(|(m, _), _| !matches(m));
+        self.boundary_init_types.retain(|(m, _), _| !matches(m));
+        out
+    }
+
+    /// Restore definitions and metadata removed by `extract_boundary_funcs` (used on `:undo`).
+    pub fn restore_boundary_funcs(&mut self, funcs: crate::object_graph::DisposedBoundaryFuncs) {
+        self.module_funcs.extend(funcs.module_funcs);
+        self.module_func_origins.extend(funcs.module_func_origins);
+        self.script_funcs.extend(funcs.script_funcs);
+        self.script_func_origins.extend(funcs.script_func_origins);
+        self.script_symbols.extend(funcs.script_symbols);
+        self.loaded_includes.extend(funcs.loaded_includes);
+        self.declared_boundaries.extend(funcs.declared_boundaries);
+        self.member_type_constraints
+            .extend(funcs.member_type_constraints);
+        self.contract_protected_fields
+            .extend(funcs.contract_protected_fields);
+        self.engine_roots.extend(funcs.engine_roots);
+        self.shared_roots.extend(funcs.shared_roots);
+        self.boundary_irs.extend(funcs.boundary_irs);
+    }
+
     /// Resolve an unqualified standalone `func` following L3 (Script) > L4 (Imported).
     /// Fails fast with `AmbiguousMessage` if multiple sibling imported modules define `name`.
     pub fn resolve_global(&self, name: &str, target_hint: &str) -> Result<Option<FuncDecl>, String> {

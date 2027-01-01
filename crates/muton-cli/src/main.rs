@@ -631,9 +631,11 @@ fn run_command() {
             let mut state_file_override: Option<String> = None;
             let mut state_dir_override: Option<String> = None;
             let mut no_state_override: Option<bool> = None;
+            let mut oneshot = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--oneshot" => oneshot = true,
                     "--profile" => {
                         i += 1;
                         profile_name = args.get(i).cloned();
@@ -670,6 +672,10 @@ fn run_command() {
                 i += 1;
             }
             if let Some(target) = attach_target {
+                if oneshot {
+                    eprintln!("error: --oneshot is not yet supported with --attach");
+                    process::exit(1);
+                }
                 let source = match args.get(i).map(String::as_str) {
                     Some("-e") => read_source(&args[i..]),
                     Some(path) => match fs::read(path) {
@@ -755,9 +761,19 @@ fn run_command() {
             let run_result = match args.get(i).map(String::as_str) {
                 Some("-e") => {
                     let source = read_source(&args[i..]);
-                    engine.run_source(&source)
+                    if oneshot {
+                        engine.run_source_oneshot(&source)
+                    } else {
+                        engine.run_source(&source)
+                    }
                 }
-                Some(path) => engine.run_file(path),
+                Some(path) => {
+                    if oneshot {
+                        engine.run_file_oneshot(path)
+                    } else {
+                        engine.run_file(path)
+                    }
+                }
                 None => {
                     eprintln!("error: missing file path or '-e <source>'");
                     process::exit(1);

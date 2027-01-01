@@ -389,6 +389,10 @@ pub fn run_program_with_origin(
             || !strict_to_mark.is_empty()
         {
             let mut g = graph.write().expect("object graph poisoned");
+            // Explicit boundary declaration starts a fresh living generation (ADR-027).
+            for m in &ir.modules {
+                g.clear_disposed(&m.full_name());
+            }
             for ns in public_ns_to_mark {
                 g.mark_public_namespace(ns);
             }
@@ -408,7 +412,14 @@ pub fn run_program_with_origin(
                 for (k, v) in &init_changes {
                     all_attached.push((k.clone(), v.clone()));
                 }
-                g.attach("init_modules", init_changes);
+                let frozen = g.frozen_paths();
+                g.attach_full_with_history(
+                    "init_modules",
+                    init_changes,
+                    BTreeSet::new(),
+                    frozen,
+                    is_repl,
+                );
             }
         }
     }
@@ -574,15 +585,19 @@ pub fn run_program_with_origin(
                                 for sp in res.new_stricts {
                                     g.mark_strict(sp);
                                 }
+                                // Never let delayed writes resurrect a disposed boundary (ADR-027).
+                                res.changes.retain(|k, _| !g.is_disposed(k));
+                                res.deleted.retain(|k| !g.is_disposed(k));
                                 if !res.changes.is_empty()
                                     || !res.deleted.is_empty()
                                     || res.frozen_changed
                                 {
-                                    g.attach_full(
+                                    g.attach_full_with_history(
                                         &block.label,
                                         res.changes,
                                         res.deleted,
                                         res.frozen_paths,
+                                        is_repl,
                                     );
                                 }
                             }
