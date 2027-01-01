@@ -484,7 +484,7 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
         let node = parse_json_node(json_str).map_err(RuntimeError::from_codec)?;
         let mut entries = Vec::new();
         flatten_json_node("", &node, &mut entries);
-        Ok(Value::str(serializer::encode_text(&entries)))
+        Ok(Value::str(serializer::encode_json_text(&entries)))
     });
 }
 

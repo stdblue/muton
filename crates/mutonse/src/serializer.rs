@@ -12,6 +12,9 @@ use crate::pb;
 use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value};
 
 pub const TEXT_HEADER: &str = "MUTON_TEXT_V1";
+/// Header of text made from JSON (`muton.json:to_text`). JSON has one number type, so only data
+/// under this header may put an integer into a member declared as `float`.
+pub const TEXT_HEADER_JSON: &str = "MUTON_TEXT_V1 json";
 pub const BINARY_MAGIC: &[u8; 5] = b"MTNB\x01";
 pub const BINARY_HEX_PREFIX: &str = "MTNB1:";
 
@@ -45,7 +48,16 @@ pub fn extract_entries(
 
 /// Encode entries to the human-readable `MUTON_TEXT_V1` text format.
 pub fn encode_text(entries: &[(String, Value)]) -> String {
-    let mut out = String::from(TEXT_HEADER);
+    encode_text_with(TEXT_HEADER, entries)
+}
+
+/// Same as `encode_text`, marked as coming from JSON.
+pub fn encode_json_text(entries: &[(String, Value)]) -> String {
+    encode_text_with(TEXT_HEADER_JSON, entries)
+}
+
+fn encode_text_with(header: &str, entries: &[(String, Value)]) -> String {
+    let mut out = String::from(header);
     out.push('\n');
     for (rel, val) in entries {
         out.push_str(rel);
@@ -56,6 +68,11 @@ pub fn encode_text(entries: &[(String, Value)]) -> String {
     out
 }
 
+/// Whether serialized text was made from JSON.
+fn is_json_text(input: &str) -> bool {
+    input.lines().next().is_some_and(|l| l.trim() == TEXT_HEADER_JSON)
+}
+
 /// Decode entries from the `MUTON_TEXT_V1` text format.
 pub fn decode_text(input: &str) -> Result<Vec<(String, Value)>, String> {
     let mut lines = input.lines();
@@ -63,7 +80,7 @@ pub fn decode_text(input: &str) -> Result<Vec<(String, Value)>, String> {
         .next()
         .map(str::trim)
         .ok_or_else(|| "empty serialized text payload".to_string())?;
-    if header != TEXT_HEADER {
+    if header != TEXT_HEADER && header != TEXT_HEADER_JSON {
         return Err(format!(
             "invalid text serialization header '{header}' (expected '{TEXT_HEADER}')"
         ));
@@ -185,12 +202,18 @@ pub fn serialize_object(
 }
 
 /// High-level handler for `<target>:restore(...)`.
-/// Returns `(full_path, Value)` pairs to write into memory and mark as mutated.
+/// Returns `(full_path, Value)` pairs to write into memory and mark as mutated, and whether
+/// the data came from JSON.
 pub fn restore_object(
     prefix: &str,
     args: &[Value],
-) -> Result<Vec<(String, Value)>, String> {
+) -> Result<(Vec<(String, Value)>, bool), String> {
     let (explicit_fmt, source) = parse_restore_args(args)?;
+    let mut from_json = false;
+    let mut decode_text = |text: &str| {
+        from_json = is_json_text(text);
+        self::decode_text(text)
+    };
 
     let entries = if let Some(fmt) = explicit_fmt {
         match fmt {
@@ -244,7 +267,7 @@ pub fn restore_object(
         };
         out.push((full_path, val));
     }
-    Ok(out)
+    Ok((out, from_json))
 }
 
 fn parse_serialize_args(args: &[Value]) -> Result<(SerializeFormat, Option<String>), String> {

@@ -11,7 +11,7 @@
 - **`muton.path`**（PR #61）: `join` / `join_all` / `parent` / `file_name` / `stem` / `extension` / `is_abs` / `normalize`。ファイルには触れません。
 
 ### 破壊的変更（Breaking Changes）
-- **`:restore` / `load_json` が型宣言を守る**: 宣言した型（`var k:integer`、契約のフィールド）と違う値が来ると `type.mismatch` / `contract.violation` で止まり、1 件も書き換えません。これまでは黙って別の型が入っていました。JSON の `1` は `float` のメンバーには入りません。
+- **`:restore` / `load_json` が型宣言を守る**: 宣言した型（`var k:integer`、契約のフィールド）と違う値が来ると `type.mismatch` / `contract.violation` で止まり、1 件も書き換えません。これまでは黙って別の型が入っていました。ただし JSON の整数だけは、`float` のメンバーに入ります（`1` は `1.0` になる）。JSON が整数と小数を区別しないための特例で、`:serialize` で作ったデータの `:restore` や代入では認めません。
 - **入れ子の上限**（Issue #64、#65）: 深い入れ子で処理系ごと異常終了していたため、上限を設けました。
   - 配列と JSON・`:restore` のデータは 1,000 段まで。超えると `recover` できるエラー `value.too_deep` になります。
   - スクリプトの入れ子は 200 段、1 つの式でつなげる演算子・メッセージは 1,000 個まで。超えると構文エラーになります。

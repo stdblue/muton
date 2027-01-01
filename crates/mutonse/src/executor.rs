@@ -1440,6 +1440,14 @@ impl<'f> ExecContext<'f> {
         Ok(())
     }
 
+    /// Whether `path` is declared as `float` (by its own type or its contract).
+    fn declares_float(&self, path: &str) -> bool {
+        let is_float = |t: &String| t == "float";
+        self.type_constraints.get(path).is_some_and(is_float)
+            || self.funcs.member_type_constraints.get(path).is_some_and(is_float)
+            || matches!(self.funcs.contract_protected_fields.get(path), Some(Some(t)) if t == "float")
+    }
+
     fn check_writable(&self, path: &str) -> Result<(), RuntimeError> {
         if crate::object_graph::path_or_ancestor_in(&self.const_paths, path) {
             return Err(RuntimeError::with_code(
@@ -5624,12 +5632,17 @@ impl<'f> ExecContext<'f> {
                 .map_err(RuntimeError::new)?,
             "restore" => {
                 self.check_writable(&prefix)?;
-                let restored =
+                let (mut restored, from_json) =
                     crate::serializer::restore_object(&prefix, args).map_err(RuntimeError::from_codec)?;
                 let count = restored.len() as i64;
                 // Check everything first, so that a rejected entry leaves nothing half restored.
-                for (full_path, val) in &restored {
+                for (full_path, val) in &mut restored {
                     self.check_writable(full_path)?;
+                    if let (true, Value::Int(n)) = (from_json, &*val) {
+                        if self.declares_float(full_path) {
+                            *val = Value::Float(*n as f64);
+                        }
+                    }
                     self.check_declared_type(full_path, val)?;
                 }
                 for (full_path, val) in restored {
