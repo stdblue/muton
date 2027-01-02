@@ -1,0 +1,8 @@
+// 目的: muton.csv の読み書き。引用符・改行・区切り文字を含む欄が往復で変わらない
+// 状態: PASS（v0.4.1）
+import muton.csv;
+var rows = [["名前", "値"], ["a,b", "1\n2"], ["\"q\"", ""]];
+var text = muton.csv:format(rows);
+stdout << text << (muton.csv:parse(text) == rows) << "\n";
+stdout << muton.csv:parse_with("x\ty\n1\t2\n", "\t") << muton.csv:format_with([[1, 2.5, true]], ";");
+try { muton.csv:parse("a\n\"b"); } recover (x) { stdout << x.code << " " << x.message << "\n"; }

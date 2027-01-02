@@ -1,0 +1,22 @@
+80 b h
+port = 80
+rate = 1.0
+tags = ["a", "b"]
+
+[db]
+host = "h"
+1[x, 15]1 true
+a: 1
+base:
+  k: 1
+list:
+  - x
+  - 15
+none: ~
+sub:
+  k: 1
+text: "0o17"
+type.mismatch 80
+value.invalid_format
+value.invalid_format
+value.invalid_format

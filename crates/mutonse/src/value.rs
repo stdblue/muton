@@ -209,7 +209,7 @@ impl Value {
     pub fn cast_to(&self, type_name: &str) -> Result<Value, CastError> {
         match type_name {
             "byte" => self.cast_to_byte().map(Value::Byte),
-            "byte[]" => match self {
+            "byte[]" | "bytes" => match self {
                 Value::Bytes(_) => Ok(self.clone()),
                 Value::Array(items) => items
                     .iter()

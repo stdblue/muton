@@ -1,0 +1,14 @@
+// 目的: muton.http:request_with_headers で任意のヘッダーを送る。改行の混入と予約済みのヘッダーは送る前に拒否する
+// 状態: PASS（v0.4.1）
+import muton.http;
+import muton.str;
+var base = "http://127.0.0.1:" + (stdin:read_line >> muton.str:trim);
+stdout << muton.http:request_with_headers("POST", base + "/headers", [["X-Request-Id", "id-1"], ["Content-Type", "application/json"]], "{}", 5000) << "\n";
+func bad(headers) {
+    try { muton.http:request_with_headers("GET", base + "/count-bad", headers, "", 5000); } recover (e) { stdout << e.code << "\n"; }
+}
+bad([["X-A", "1\r\nX-B: 2"]]);
+bad([["X A", "1"]]);
+bad([["Host", "example.com"]]);
+bad([["X-A", 1]]);
+stdout << muton.http:get(base + "/hits/count-bad", 5000) << "\n";

@@ -600,7 +600,7 @@ checksum = "685a9ac4b61f4e728e1d2c6a7844609c16527aeb5e6c865915c08e619c16410f"
 
 [[package]]
 name = "muton-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "muton-lang",
  "mutonse",
@@ -609,15 +609,15 @@ dependencies = [
 
 [[package]]
 name = "muton-lang"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "muton-math"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "muton-plugin-curl"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "mutonse",
  "tokio",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "muton-plugin-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "mutonse",
  "tokio",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "muton-plugin-os-windows"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "mutonse",
  "tokio",
@@ -646,14 +646,14 @@ dependencies = [
 
 [[package]]
 name = "muton-str"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "regex",
 ]
 
 [[package]]
 name = "mutonse"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "hyper-util",

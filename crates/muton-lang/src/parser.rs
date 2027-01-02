@@ -1019,7 +1019,13 @@ impl Parser {
             let (name, end) = self.parse_element_type(name, tok.span)?;
             Ok((vec![name], end))
         } else {
-            self.parse_qualified_ident()
+            let (parts, span) = self.parse_qualified_ident()?;
+            // `bytes` is another name of `byte[]` where a type is written, and an ordinary name
+            // everywhere else (ADR-028).
+            if parts == ["bytes"] {
+                return Ok((vec!["byte[]".to_string()], span));
+            }
+            Ok((parts, span))
         }
     }
 
@@ -2034,7 +2040,7 @@ fn check_byte_literal(target: &Expr, selector: &str) -> Result<(), ParseError> {
     };
     match (selector, &target.kind) {
         ("byte", _) => check(target),
-        ("byte[]", ExprKind::Array(elems)) => elems.iter().try_for_each(check),
+        ("byte[]" | "bytes", ExprKind::Array(elems)) => elems.iter().try_for_each(check),
         _ => Ok(()),
     }
 }

@@ -1671,6 +1671,17 @@ impl RemoteClient {
 #[cfg(test)]
 mod liveness_tests {
     use super::*;
+
+    #[test]
+    fn versions_that_read_bytes() {
+        for (version, reads) in [
+            ("0.4.1", true), ("0.4.10", true), ("0.5.0", true), ("1.0.0", true), ("0.4.1-rc1", true),
+            ("0.4.0", false), ("0.3.9", false), ("", false), ("unknown", false),
+        ] {
+            assert_eq!(version_reads_bytes(version), reads, "{version}");
+        }
+    }
+
     use pb::muton_plugin_server::{MutonPlugin, MutonPluginServer};
     use std::time::Duration;
 

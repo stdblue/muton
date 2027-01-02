@@ -3069,6 +3069,7 @@ fn is_pure_readonly_message(
                 | "array"
                 | "byte"
                 | "byte[]"
+                | "bytes"
         )
     {
         return true;
@@ -3112,7 +3113,7 @@ fn infer_binding_type(binding: &VarBinding) -> InferredType {
             "bool" => InferredType::Bool,
             "array" => InferredType::Array,
             "byte" => InferredType::Byte,
-            "byte[]" => InferredType::Bytes,
+            "byte[]" | "bytes" => InferredType::Bytes,
             _ => InferredType::Named(joined),
         };
     }
@@ -3141,7 +3142,7 @@ fn infer_expr_type(expr: &Expr) -> InferredType {
             "bool" => InferredType::Bool,
             "array" => InferredType::Array,
             "byte" => InferredType::Byte,
-            "byte[]" => InferredType::Bytes,
+            "byte[]" | "bytes" => InferredType::Bytes,
             _ => InferredType::Dynamic,
         },
         _ => InferredType::Dynamic,

@@ -4453,6 +4453,14 @@ impl<'f> ExecContext<'f> {
                                     })?
                                 }
                             };
+                            // A label is a literal, and a byte has no literal of its own. It is
+                            // compared as a number, like `==` does (ADR-028).
+                            let case_val = match (&target, &case_val) {
+                                (Value::Byte(_), Value::Int(_)) => case_val
+                                    .cast_to("byte")
+                                    .map_err(|e| RuntimeError::with_code(e.code, e.message))?,
+                                _ => case_val,
+                            };
                             if std::mem::discriminant(&target) != std::mem::discriminant(&case_val)
                             {
                                 return Err(RuntimeError::with_code(
@@ -5460,7 +5468,7 @@ impl<'f> ExecContext<'f> {
                         if matches!(
                             selector.as_str(),
                             "integer" | "float" | "string" | "bool" | "array" | "byte" | "byte[]"
-                                | "accessor"
+                                | "bytes" | "accessor"
                         ) {
                             let cast = val
                                 .cast_to(&selector)
@@ -6041,7 +6049,7 @@ impl<'f> ExecContext<'f> {
             "id" if is_engine_target(&prefix, &self.engine_id) => {
                 Value::str(self.engine_id.clone())
             }
-            "integer" | "float" | "string" | "bool" | "array" | "byte" | "byte[]" | "accessor"
+            "integer" | "float" | "string" | "bool" | "array" | "byte" | "byte[]" | "bytes" | "accessor"
                 if args.is_empty() =>
             {
                 if let Some(val) = self.memory.get(&prefix) {

@@ -1,0 +1,8 @@
+// 目的: byte / byte[] / array<byte> / bytes を、型を書けるすべての場所に書ける（ADR-028）
+// 状態: PASS（v0.4.1）
+contract C { var a:byte; const b:byte[]; func f(x:array<byte>):bytes; }
+func g(x:bytes, y:byte):array<byte> { return x; }
+var a:byte = 1:byte, b:byte[] = []:byte[], c:array<byte>= [1]:bytes;
+var bytes = [1, 0xFF] >> :byte[];
+var d = bytes[0]:byte;
+o.byte = 1;

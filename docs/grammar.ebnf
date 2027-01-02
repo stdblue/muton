@@ -53,7 +53,7 @@ line_comment  := "//" ( any_char - newline )* ;
 block_comment := "/*" ( any_char - "*/" )* "*/" ;
 
 (* キーワード（ADR-011: "null", "accessor" を削除 / ADR-003, 010: "use", "as", "shared", "bail" を追加） *)
-type_keyword := "integer" | "float" | "string" | "bool" | "array" ;
+type_keyword := "integer" | "float" | "string" | "bool" | "array" | "byte" ;
 ctrl_keyword := "loop" | "define" | "condition" | "if" | "else"
               | "switch" | "case" | "default" | "for" | "foreach" | "in"
               | "while" | "do" | "continue" | "break" | "return" | "bail"
@@ -139,7 +139,10 @@ statement := use_stmt
            | ';' ;
 
 (* 変数宣言: 動的型付け ＋ オプショナルな厳格型制約 ＋ ADR-011 初期化必須化 *)
-type_annotation := ':' ( type_keyword | qualified_ident ) ;
+(* ADR-028: バイト列は byte[] / array<byte> / bytes の 3 通り（同じ型）。bytes は予約語ではなく、
+   型の位置と、メッセージの位置で func bytes<T> が無いときにだけ型名として読む *)
+bytes_type      := "byte" '[' ']' | "array" '<' "byte" '>' | "bytes" ;
+type_annotation := ':' ( bytes_type | type_keyword | qualified_ident ) ;
 var_binding     := qualified_ident type_annotation? '=' expr ;
 (* ADR-018: strict は var にだけ付けられる（strict const は構文エラー） *)
 var_decl        := visibility? ( "strict"? "var" | "const" ) var_binding ( ',' var_binding )* ';' ;
@@ -206,8 +209,11 @@ pipe_rhs  := ':' selector_path ( '(' arg_list? ')' )?
            | "recover" ( '(' identifier ')' )? '{' statement* '}'
            | postfix_expr ;
 
+(* ADR-028: 直前が整数リテラル（byte[] では配列リテラルの要素）なら 0〜255 かを構文解析で検査する *)
+byte_cast := "byte" | "byte" '[' ']' ;
+
 (* ':' 直後の '.' は常に明示修飾名前空間 (ADR-002) として解釈する *)
-selector_path := ( identifier '.' )* ( identifier | type_keyword ) ;
+selector_path := byte_cast | ( identifier '.' )* ( identifier | type_keyword ) ;
 
 (* 整数ビットシフト (左結合) *)
 shift_expr := add_expr ( ( "<<<" | ">>>" ) add_expr )* ;

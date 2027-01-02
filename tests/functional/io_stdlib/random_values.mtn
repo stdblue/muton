@@ -1,0 +1,16 @@
+// 目的: muton.random の範囲と形。並列の {} で作った UUID が重ならない
+// 状態: PASS（v0.4.1）
+import muton.random;
+import muton.str;
+var ok = true;
+for (var i = 0; i < 300; i += 1) {
+    var n = muton.random:integer(-2, 2);
+    var f = muton.random:float();
+    if (n < -2 || n > 2 || f < 0.0 || f >= 1.0) { ok = false; }
+}
+stdout << ok << " " << muton.random:integer(7, 7) << "\n";
+var a = ""; var b = "";
+{ a = muton.random:uuid(); }
+{ b = muton.random:uuid(); }
+stdout << (a == b) << muton.str:match(a, "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$") << "\n";
+try { muton.random:integer(2, 1); } recover (x) { stdout << x.code << "\n"; }

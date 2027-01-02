@@ -1,0 +1,19 @@
+// 目的: byte / byte[] への変換は必ず明示する。暗黙の変換は止まり、範囲外は value.out_of_range（ADR-028）
+// 状態: PASS（v0.4.1）
+func e(name, f) { try { f(); stdout << name << ": 止まらない\n"; } recover (x) { stdout << name << ": " << x.code << "\n"; } }
+var n = 300; var xs = [1, 2]; var b = 7:byte;
+
+stdout << 0xFF:byte << " " << 0b101:byte << " " << 3.0:byte << " " << "65":integer:byte << " " << (300 - 100):byte << "\n";
+stdout << b:integer << " " << b:float + 0.5 << " " << b:string + "!" << " " << 0:byte:bool << b:bool << "\n";
+e("整数をそのまま", func []() { var x:byte = 3; });
+e("16進をそのまま", func []() { var x:byte = 0xFF; });
+e("byte から integer", func [b]() { var x:integer = b; });
+e("配列をそのまま", func [xs]() { var x:byte[] = xs; });
+e("範囲外", func [n]() { var x = n:byte; });
+e("負", func [n]() { var x = (0 - n):byte; });
+e("小数", func []() { var x = 1.5:byte; });
+e("真偽値", func []() { var x = true:byte; });
+e("文字列", func []() { var x = "65":byte; });
+e("文字列を byte[]", func []() { var x = "abc":byte[]; });
+e("整数を byte[]", func [n]() { var x = n:byte[]; });
+try { var x = [1, n]:byte[]; } recover (x) { stdout << x.code << " " << x.message << "\n"; }

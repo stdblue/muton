@@ -46,7 +46,7 @@ impl MutonPlugin for WindowsOsPluginService {
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
         let req = request.into_inner();
         let selector = req.selector;
-        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
+        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect::<Result<_, _>>().map_err(Status::invalid_argument)?;
 
         let result = tokio::task::spawn_blocking(move || dispatch(&selector, &args))
             .await

@@ -1,0 +1,15 @@
+// 目的: muton.bytes の UTF-8・16進・整数配列との変換、連結、切り出し（ADR-028）
+// 状態: PASS（v0.4.1）
+import muton.bytes;
+func e(f) { try { f(); stdout << "止まらない\n"; } recover (x) { stdout << x.code << "\n"; } }
+var raw = "あ" >> muton.bytes:from_utf8;
+stdout << raw << (raw >> muton.bytes:to_utf8) << " " << muton.bytes:to_hex(raw) << "\n";
+stdout << muton.bytes:from_hex("00fF") << muton.bytes:to_array(raw) << "\n";
+stdout << muton.bytes:concat(raw, [1]:byte[]) << muton.bytes:slice(raw, 1, 3) << muton.bytes:slice(raw, 3, 3) << "\n";
+stdout << (muton.bytes:to_array(raw)[0]:integer + 1000) << "\n";
+e(func [raw]() { muton.bytes:to_utf8(muton.bytes:slice(raw, 0, 2)); });
+e(func []() { muton.bytes:from_hex("0"); });
+e(func []() { muton.bytes:from_hex("zz"); });
+e(func [raw]() { muton.bytes:slice(raw, 0, 4); });
+e(func [raw]() { muton.bytes:slice(raw, 2, 1); });
+e(func []() { muton.bytes:to_utf8("x"); });

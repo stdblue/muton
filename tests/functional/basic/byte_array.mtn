@@ -1,0 +1,30 @@
+// 目的: byte[] の添字・foreach・:push・比較・値渡しと、array との関係（ADR-028）
+// 状態: PASS（v0.4.1）
+import muton.array;
+import muton.bytes;
+func e(name, f) { try { f(); stdout << name << ": 止まらない\n"; } recover (x) { stdout << name << ": " << x.code << "\n"; } }
+func plain(x:array):array { return x; }
+
+var b:byte[] = [3, 1, 2]:byte[];
+var copy = b;
+copy:push(9:byte);
+stdout << b << copy << " " << b:len << copy:count << "\n";
+var sum = 0;
+foreach (var x in copy) { sum += x; }
+stdout << sum << " " << b[0] + 1:byte << " " << [10, 20, 30][b[1]] << "\n";
+stdout << (b == [3, 1, 2]) << ([3, 1, 2]:byte[] == b) << (b == copy) << "\n";
+
+var c = plain(b);
+e("array として受け取っても byte だけ", func [c]() { c:push("x"); });
+e("byte でない :push", func [b]() { b:push(1); });
+e("範囲外の添字", func [b]() { var x = b[3]; });
+stdout << muton.array:sort(b) << muton.array:reverse(b) << muton.array:filter(b, func (x) { return x > 1; }) << "\n";
+var kept:byte[] = muton.array:sort_desc(b);
+var mapped = b >> muton.array:map(func (x) { return x + 300; });
+stdout << kept << mapped << "\n";
+
+// try のロールバックと {} のスナップショット
+try { b:push(7:byte); bail "戻す"; } recover (x) { stdout << b << "\n"; }
+{ b:push(4:byte); }
+{ b:push(5:byte); }
+stdout << b << "\n";

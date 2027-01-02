@@ -1,0 +1,14 @@
+250 28 4 128 25
+300 201.5 512 150 255
+truetruefalsetruefalse
+和: math.overflow
+差: math.overflow
+積: math.overflow
+左シフト: math.overflow
+符号: math.overflow
+ゼロ除算: math.division_by_zero
+条件: type.mismatch
+255 byte overflow in 255 + 1
+255 type.mismatch
+case 101
+範囲外のラベル: value.out_of_range
