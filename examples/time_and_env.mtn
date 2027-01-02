@@ -1,4 +1,4 @@
-// muton v0.1.3 Example: UTC Calendar/Time arithmetic (fixed-arity, ADR-012) + muton.env as Dictionary
+// muton Example: UTC Calendar/Time arithmetic (fixed-arity, ADR-012) + muton.env as Dictionary
 import muton.collection;
 import muton.time;
 import muton.env;

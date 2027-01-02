@@ -177,9 +177,49 @@ fn is_timeout_io(err: &std::io::Error) -> bool {
     )
 }
 
+/// Headers the client sets itself, because they describe the connection and the body length.
+const RESERVED_HEADERS: [&str; 5] =
+    ["host", "connection", "content-length", "transfer-encoding", "expect"];
+
+/// Header lines to send, or an error for names and values that would break the request.
+fn header_lines(headers: &[(String, String)]) -> Result<String, RuntimeError> {
+    let invalid = |msg: String| RuntimeError::with_code("net.protocol_error", msg);
+    let mut out = String::new();
+    for (name, value) in headers {
+        // RFC 9110 5.6.2 (token)
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(invalid(format!("invalid HTTP header name {name:?}")));
+        }
+        if RESERVED_HEADERS.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+            return Err(invalid(format!("HTTP header '{name}' is set by muton.http itself")));
+        }
+        // The value is not shown: it may be a credential.
+        if value.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(invalid(format!("the value of HTTP header '{name}' contains a control character")));
+        }
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    Ok(out)
+}
+
 pub fn send_request(
     method: &str,
     url: &str,
+    body: &str,
+    timeout_ms: i64,
+    cancel: Option<&AtomicBool>,
+) -> Result<HttpResponse, RuntimeError> {
+    send_request_with_headers(method, url, &[], body, timeout_ms, cancel)
+}
+
+pub fn send_request_with_headers(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
     body: &str,
     timeout_ms: i64,
     cancel: Option<&AtomicBool>,
@@ -202,6 +242,7 @@ pub fn send_request(
         ));
     }
     let parsed = parse_http_url(url)?;
+    let mut extra = header_lines(headers)?;
     let own_deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     let deadline = crate::net_limit::current().map_or(own_deadline, |limit| limit.min(own_deadline));
 
@@ -253,19 +294,16 @@ pub fn send_request(
     let _ = stream.set_nodelay(true);
 
     // 2. Write HTTP/1.1 request (after connect succeeds, any failure conservatively treats outcome as unknown)
-    let req_bytes = if body.is_empty() && matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE") {
-        format!(
-            "{method_upper} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            parsed.target, parsed.host_header
-        )
-    } else {
-        format!(
-            "{method_upper} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            parsed.target,
-            parsed.host_header,
-            body.len()
-        )
-    };
+    if !(body.is_empty() && matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE")) {
+        if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-type")) {
+            extra.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        }
+        extra.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    let req_bytes = format!(
+        "{method_upper} {} HTTP/1.1\r\nHost: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+        parsed.target, parsed.host_header
+    );
 
     check_cancelled(cancel, url)?;
     let write_budget = remaining_budget(deadline, url)?;

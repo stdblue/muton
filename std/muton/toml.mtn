@@ -1,0 +1,13 @@
+// muton standard TOML library (`import muton.toml;`)
+//
+// Works like `muton.json`: an object is written as TOML text, and TOML text is loaded into an object.
+
+import muton.serializable;
+
+public func to_toml<T : Serializable> {
+    return muton.toml:from_text(T:serialize);
+}
+
+public func load_toml<T : Serializable>(toml_str) {
+    return T:restore(muton.toml:to_text(toml_str));
+}

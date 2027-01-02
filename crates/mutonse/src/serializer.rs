@@ -9,13 +9,16 @@ use prost::Message;
 
 use crate::pb;
 use crate::state_file::{entry_value, object_entry};
-use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value};
+use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value, from_hex, to_hex};
 
 pub const TEXT_HEADER: &str = "MUTON_TEXT_V1";
 /// Header of text made from JSON (`muton.json:to_text`). JSON has one number type, so only data
 /// under this header may put an integer into a member declared as `float`.
 pub const TEXT_HEADER_JSON: &str = "MUTON_TEXT_V1 json";
 pub const BINARY_MAGIC: &[u8; 5] = b"MTNB\x01";
+/// Used instead when a `byte` or `byte[]` is inside, so that versions before 0.4.1, which would
+/// read those as nothing, reject the data.
+pub const BINARY_MAGIC_BYTES: &[u8; 5] = b"MTNB\x02";
 pub const BINARY_HEX_PREFIX: &str = "MTNB1:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,16 +116,22 @@ pub fn encode_binary(object_name: &str, entries: &[(String, Value)]) -> Vec<u8> 
             .collect(),
         ..Default::default()
     };
-    let mut buf = Vec::with_capacity(BINARY_MAGIC.len() + snap.encoded_len());
-    buf.extend_from_slice(BINARY_MAGIC);
+    let has_bytes = entries.iter().any(|(_, val)| val.has_bytes());
+    let magic = if has_bytes { BINARY_MAGIC_BYTES } else { BINARY_MAGIC };
+    let mut buf = Vec::with_capacity(magic.len() + snap.encoded_len());
+    buf.extend_from_slice(magic);
     snap.encode(&mut buf).expect("protobuf encode to Vec never fails");
     buf
 }
 
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.starts_with(BINARY_MAGIC) || bytes.starts_with(BINARY_MAGIC_BYTES)
+}
+
 /// Decode entries from raw Protobuf binary bytes prefixed with `BINARY_MAGIC`.
 pub fn decode_binary(bytes: &[u8]) -> Result<Vec<(String, Value)>, String> {
-    if !bytes.starts_with(BINARY_MAGIC) {
-        return Err("invalid binary serialization header (expected MTNB\\x01)".to_string());
+    if !is_binary(bytes) {
+        return Err("invalid binary serialization header (expected MTNB\\x01 or MTNB\\x02)".to_string());
     }
     let snap = pb::RootStateSnapshot::decode(&bytes[BINARY_MAGIC.len()..])
         .map_err(|e| format!("failed to decode binary object payload: {e}"))?;
@@ -135,29 +144,14 @@ pub fn decode_binary(bytes: &[u8]) -> Result<Vec<(String, Value)>, String> {
 }
 
 pub fn encode_binary_hex(object_name: &str, entries: &[(String, Value)]) -> String {
-    let bytes = encode_binary(object_name, entries);
-    let mut out = String::with_capacity(BINARY_HEX_PREFIX.len() + bytes.len() * 2);
-    out.push_str(BINARY_HEX_PREFIX);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    format!("{BINARY_HEX_PREFIX}{}", to_hex(&encode_binary(object_name, entries)))
 }
 
 pub fn decode_binary_hex(s: &str) -> Result<Vec<(String, Value)>, String> {
     let hex = s
         .strip_prefix(BINARY_HEX_PREFIX)
         .ok_or_else(|| "missing binary hex prefix 'MTNB1:'".to_string())?;
-    if hex.len() % 2 != 0 {
-        return Err("invalid binary hex payload length".to_string());
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for chunk in hex.as_bytes().chunks(2) {
-        let pair = std::str::from_utf8(chunk).map_err(|e| e.to_string())?;
-        let b = u8::from_str_radix(pair, 16)
-            .map_err(|_| format!("invalid hex byte '{pair}' in binary payload"))?;
-        bytes.push(b);
-    }
+    let bytes = from_hex(hex).map_err(|e| format!("invalid hex in binary payload: {e}"))?;
     decode_binary(&bytes)
 }
 
@@ -230,7 +224,7 @@ pub fn restore_object(
     } else if Path::new(&source).exists() {
         let bytes = fs::read(&source)
             .map_err(|e| format!("failed to read serialized file '{source}': {e}"))?;
-        if bytes.starts_with(BINARY_MAGIC) {
+        if is_binary(&bytes) {
             decode_binary(&bytes)?
         } else {
             let text = String::from_utf8(bytes)
@@ -365,6 +359,15 @@ fn encode_value_text(val: &Value, out: &mut String) {
             }
             out.push('"');
         }
+        Value::Byte(b) => {
+            out.push_str("y:");
+            out.push_str(&b.to_string());
+        }
+        Value::Bytes(items) => {
+            out.push_str("x:\"");
+            out.push_str(&to_hex(items));
+            out.push('"');
+        }
         Value::Array(items) => {
             out.push_str("a:[");
             for (i, item) in items.iter().enumerate() {
@@ -432,6 +435,21 @@ impl<'a> TextCursor<'a> {
                 .parse::<i64>()
                 .map_err(|e| format!("invalid integer '{token}': {e}"))?;
             return Ok(Value::Int(n));
+        }
+        if rest.starts_with("y:") {
+            self.pos += 2;
+            let token = self.take_until_delim();
+            let b = token
+                .parse::<u8>()
+                .map_err(|e| format!("invalid byte '{token}': {e}"))?;
+            return Ok(Value::Byte(b));
+        }
+        if let Some(hex) = rest.strip_prefix("x:\"") {
+            let (hex, _) = hex
+                .split_once('"')
+                .ok_or_else(|| "unterminated bytes in serialized text".to_string())?;
+            self.pos += hex.len() + 4;
+            return from_hex(hex).map(Value::bytes).map_err(|e| format!("invalid bytes: {e}"));
         }
         if rest.starts_with("f:") {
             self.pos += 2;

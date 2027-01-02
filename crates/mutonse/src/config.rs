@@ -38,6 +38,9 @@ pub struct RuntimeConfig {
     pub state_file: Option<String>,
     /// Explicit directory for per-engine state snapshots (`--state-dir <dir>` / `state_dir = <dir>`).
     pub state_dir: Option<String>,
+    /// Undo history limit (`--history-limit <n>` / `history_limit = <n>`). `0` means no limit,
+    /// `None` the default of `object_graph::DEFAULT_MAX_HISTORY` (ADR-027).
+    pub history_limit: Option<usize>,
     /// Disable startup state restore and shutdown auto-save (`--no-state` / `state_file = none`).
     pub no_state: bool,
     /// Optional explicit log level (`off|error|warn|info|debug|trace`).
@@ -62,6 +65,7 @@ impl Default for RuntimeConfig {
             mode: ExecutionMode::Interpreter,
             state_file: None,
             state_dir: None,
+            history_limit: None,
             no_state: false,
             log_level: None,
             verbose: false,
@@ -75,6 +79,13 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Apply `history_limit` to `engine`, if it is set.
+    pub fn apply_history_limit(&self, engine: &crate::Engine) {
+        if let Some(n) = self.history_limit {
+            engine.set_max_history((n > 0).then_some(n));
+        }
+    }
+
     /// Load a `RuntimeConfig` from a `key = value` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
@@ -152,6 +163,14 @@ impl RuntimeConfig {
                     } else {
                         cfg.no_state = false;
                         cfg.state_dir = Some(val.to_string());
+                    }
+                }
+                "history_limit" => {
+                    if !val.is_empty() {
+                        cfg.history_limit = Some(
+                            parse_history_limit(val)
+                                .map_err(|e| format!("config line {line_no}: {e}"))?,
+                        );
                     }
                 }
                 "log_level" | "loglevel" => {
@@ -335,6 +354,9 @@ impl RuntimeConfig {
         if let Some(ref sd) = self.state_dir {
             writeln!(out, "state_dir = {sd}").unwrap();
         }
+        if let Some(n) = self.history_limit {
+            writeln!(out, "history_limit = {n}").unwrap();
+        }
         if let Some(lv) = self.log_level {
             writeln!(out, "log_level = {}", lv.as_str()).unwrap();
         }
@@ -357,6 +379,13 @@ impl RuntimeConfig {
         }
         out
     }
+}
+
+/// Value of `--history-limit` / `history_limit`: a number of history entries, `0` for no limit.
+pub fn parse_history_limit(val: &str) -> Result<usize, String> {
+    val.parse().map_err(|_| {
+        format!("invalid history limit '{val}' (expected a number of entries, or 0 for no limit)")
+    })
 }
 
 /// Find the profile name associated with `engine_id`, if any.
@@ -454,6 +483,7 @@ mod tests {
             search_paths: vec!["./std".to_string(), "./lib".to_string()],
             peers: vec!["http://127.0.0.1:50052".to_string()],
             load_scripts: vec!["./boot.mtn".to_string()],
+            history_limit: Some(250),
         };
         let serialized = orig.to_conf_string();
         let parsed = RuntimeConfig::parse_str(&serialized).unwrap();

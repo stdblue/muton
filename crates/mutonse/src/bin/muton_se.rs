@@ -35,6 +35,7 @@ fn print_usage() {
     eprintln!("  --state <file>         Explicit root state snapshot file");
     eprintln!("  --state-dir <dir>      Directory for per-engine state files (<dir>/<engine_id>.bin)");
     eprintln!("                         (default: per-user muton state dir or MUTON_STATE_DIR)");
+    eprintln!("  --history-limit <n>    Undo history entries to keep (default: 100, 0 = no limit)");
     eprintln!("  --no-state             Disable startup state restore and shutdown auto-save");
     eprintln!("  --search-path <dir>    Add a module search directory (repeatable)");
     eprintln!("  --peer <url|id>        Connect to a peer muton_se in --permanent mode (repeatable)");
@@ -186,6 +187,20 @@ async fn run() {
                 cfg.no_state = false;
                 cfg.state_dir = Some(v.clone());
             }
+            "--history-limit" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing number after '--history-limit'");
+                    process::exit(1);
+                };
+                match mutonse::config::parse_history_limit(v) {
+                    Ok(n) => cfg.history_limit = Some(n),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
             "--no-state" => {
                 cfg.no_state = true;
                 cfg.state_file = None;
@@ -271,6 +286,7 @@ async fn run() {
         None => Engine::spawn_with_mode(cfg.mode),
     });
 
+    cfg.apply_history_limit(&engine);
     for dir in &cfg.search_paths {
         engine.add_search_path(dir);
     }
@@ -318,9 +334,11 @@ async fn run() {
     }
 
     // Execute any `--load` (or positional) script files first.
+    let mut exit_code = 0;
     for script in &cfg.load_scripts {
         match engine.run_file(script) {
             Ok(out) => {
+                exit_code = out.exit_code.unwrap_or(0);
                 if !out.stdout.is_empty() {
                     print!("{}", out.stdout);
                 }
@@ -330,6 +348,14 @@ async fn run() {
             }
             Err(err) => {
                 eprintln!("{err}");
+                // The blocks that did commit stay committed (ADR-025).
+                if let Some(ref sf) = resolved_state_file {
+                    if engine.has_state() {
+                        if let Err(err) = engine.save_state(sf) {
+                            eprintln!("error: failed to save state to '{}': {err}", sf.display());
+                        }
+                    }
+                }
                 process::exit(1);
             }
         }
@@ -344,6 +370,9 @@ async fn run() {
                     sf.display()
                 );
             }
+        }
+        if exit_code != 0 {
+            process::exit(exit_code as i32);
         }
         return;
     }

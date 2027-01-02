@@ -165,6 +165,9 @@ pub struct ExecSnippetResponse {
     pub error: String,
     #[prost(bool, tag = "7")]
     pub oneshot: bool,
+    /// Code of `muton.process:exit`, 0 if the script ended normally (ADR-029).
+    #[prost(uint32, tag = "8")]
+    pub exit_code: u32,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -287,7 +290,7 @@ pub struct ValueList {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ValueProto {
-    #[prost(oneof = "value_proto::Kind", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "value_proto::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub kind: Option<value_proto::Kind>,
 }
 
@@ -306,6 +309,10 @@ pub mod value_proto {
         NullVal(bool),
         #[prost(message, tag = "6")]
         ArrayVal(super::ValueList),
+        #[prost(bytes = "vec", tag = "7")]
+        BytesVal(Vec<u8>),
+        #[prost(uint32, tag = "8")]
+        ByteVal(u32),
     }
 }
 

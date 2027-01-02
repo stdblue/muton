@@ -1,0 +1,25 @@
+// 目的: byte 同士の演算は byte のまま、0〜255 を外れたら math.overflow。integer・float との演算と比較は数として扱う（ADR-028）
+// 状態: PASS（v0.4.1）
+import muton.math;
+func e(name, f) { try { f(); stdout << name << ": 止まらない\n"; } recover (x) { stdout << name << ": " << x.code << "\n"; } }
+
+var a:byte = 200:byte;
+var b = 101:byte;
+stdout << 200:byte + 50:byte << " " << a / 7:byte << " " << a % 7:byte << " " << (1:byte <<< 7:byte) << " " << (a >>> 3:byte) << "\n";
+stdout << a + 100 << " " << a + 1.5 << " " << (1:byte <<< 9) << " " << ((a:integer + b) / 2):byte << " " << muton.math:bit_and(511, 0xFF):byte << "\n";
+stdout << (a == 200) << (200.0 == a) << (a == "200") << (a < 201) << (b >= a) << "\n";
+
+e("和", func [a]() { var x = a + 100:byte; });
+e("差", func []() { var x = 1:byte - 2:byte; });
+e("積", func [a]() { var x = a * 2:byte; });
+e("左シフト", func []() { var x = 1:byte <<< 8:byte; });
+e("符号", func [a]() { var x = -a; });
+e("ゼロ除算", func [a]() { var x = a / 0:byte; });
+e("条件", func [a]() { if (a) { } });
+
+a += 55:byte;
+try { a += 1:byte; } recover (x) { stdout << a << " " << x.message << "\n"; }
+try { a += 1; } recover (x) { stdout << a << " " << x.code << "\n"; }
+
+switch (b) { case 1, 101: { stdout << "case 101\n"; } default: { stdout << "default\n"; } }
+e("範囲外のラベル", func [b]() { switch (b) { case 300: { } default: { } } });

@@ -1,0 +1,6 @@
+// import の別名（ADR-003 / ADR-015）
+// 仕様: `import 名前 as 別名;` で静的な別名を付けられる。ファイルパス指定と `use ... as` も同様。
+import muton.io.console;
+import muton.str as s;
+
+stdout << s:upper("muton") << endl;

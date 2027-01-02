@@ -17,7 +17,11 @@ use crate::value::{Value, array_nesting};
 use crate::{Engine, ImportOrigin, auth, event_log, serializer};
 
 /// Format 1 held values, visibility and public namespaces only. It can still be read.
-const STATE_FORMAT_VERSION: u32 = 2;
+///
+/// Format 3 has the same fields as 2 and is written only if a `byte` or `byte[]` is inside.
+/// Versions before 0.4.1 would read those as nothing; they reject format 3 instead (ADR-028).
+const STATE_FORMAT_VERSION: u32 = 3;
+const STATE_FORMAT_WITHOUT_BYTES: u32 = 2;
 
 /// Envelope wrapping newly written state files so truncation, trailing garbage,
 /// and bit flips are detected before decoding:
@@ -202,7 +206,7 @@ pub(crate) fn object_entry(path: String, val: &Value, visibility: u32) -> pb::Pe
 
 pub(crate) fn entry_value(entry: &pb::PersistedObjectEntry) -> Result<Value, String> {
     if entry.value_text.is_empty() {
-        Ok(entry.value.as_ref().map_or(Value::Void, proto_to_value))
+        Ok(entry.value.as_ref().map_or(Ok(Value::Void), proto_to_value)?)
     } else {
         serializer::decode_value(&entry.value_text)
     }
@@ -409,12 +413,16 @@ impl Engine {
         let local = |paths: &mut dyn Iterator<Item = &String>| -> Vec<String> {
             paths.filter(|p| is_local(p)).cloned().collect()
         };
+        let snapshot = &g.current_node().snapshot;
+        let has_bytes = snapshot.iter().any(|(p, v)| is_local(p) && v.has_bytes())
+            || reg
+                .member_type_constraints
+                .iter()
+                .any(|(p, t)| is_local(p) && matches!(t.as_str(), "byte" | "byte[]"));
         pb::RootStateSnapshot {
-            format_version: STATE_FORMAT_VERSION,
+            format_version: if has_bytes { STATE_FORMAT_VERSION } else { STATE_FORMAT_WITHOUT_BYTES },
             engine_id: self.id.clone(),
-            objects: g
-                .current_node()
-                .snapshot
+            objects: snapshot
                 .iter()
                 .filter(|(p, _)| is_local(p))
                 .map(|(p, v)| object_entry(p.clone(), v, visibility_code(g.visibility(p))))

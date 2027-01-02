@@ -113,6 +113,8 @@ cargo run -p muton-cli --bin muton_cli -- attach main_server
 
 `v0.4.0` からは、値だけでなく `func`・`const`・型・freeze も保存されます。同じファイルを `--state` で 2 回実行すると、2 回目の `const` は同じ値なら通り、違う値ならエラーになります。状態ファイルを復元できないときは終了コード 1 で止まります（ファイルは変わりません）。
 
+失敗したときは、確定済みの `{}` の変更だけが保存されます（`v0.4.1`）。終了コードを自分で選ぶには `muton.process:exit(code)` を使います。
+
 一度だけ動かして一時状態を残したくないときは `muton_cli run --oneshot <file>` を使います。ファイル直下の変数と `func` は終了時に消え、`public` / `protected` のドット区切りの名前と `public shared` は残ります。`--attach <ID>` と組み合わせると、常駐エンジンの側で同じように片付けます。
 
 状態を使わずに実行するには：

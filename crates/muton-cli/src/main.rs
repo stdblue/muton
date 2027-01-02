@@ -20,7 +20,7 @@ fn print_usage() {
     eprintln!("  muton_cli attach [--token <token>] <ID | pipe://... | http://host:port>");
     eprintln!("  muton_cli stop   [--profile <name>] [--token <token>] [<ID | endpoint>... | --all]");
     eprintln!("  muton_cli logs   [--profile <name>] [--token <token>] [-n <count>] [<ID | endpoint>]");
-    eprintln!("  muton_cli repl   [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--state <file> | --state-dir <dir> | --no-state]");
+    eprintln!("  muton_cli repl   [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--history-limit <n>] [--state <file> | --state-dir <dir> | --no-state]");
     eprintln!("  muton_cli run    [--oneshot] [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
     eprintln!("  muton_cli parse  <file | -e source>");
     eprintln!("  muton_cli ir     <file | -e source>");
@@ -34,6 +34,21 @@ fn exit_on_restore_failure(state_file: &std::path::Path, err: &str) -> ! {
         state_file.display()
     );
     process::exit(1);
+}
+
+/// Save what the script committed before `process::exit`, which skips the save on drop.
+/// Returns false if there was something to save and it failed.
+fn save_confirmed_state(engine: &mutonse::Engine, state_file: Option<&std::path::Path>) -> bool {
+    let Some(path) = state_file.filter(|_| engine.has_state()) else {
+        return true;
+    };
+    match engine.save_state(path) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("error: failed to save state to '{}': {err}", path.display());
+            false
+        }
+    }
 }
 
 fn read_source(args: &[String]) -> String {
@@ -523,6 +538,7 @@ fn run_command() {
             let mut state_file_override: Option<String> = None;
             let mut state_dir_override: Option<String> = None;
             let mut no_state_override: Option<bool> = None;
+            let mut history_limit_override: Option<usize> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -569,6 +585,17 @@ fn run_command() {
                         no_state_override = Some(false);
                         state_dir_override = args.get(i).cloned();
                     }
+                    "--history-limit" => {
+                        i += 1;
+                        let val = args.get(i).map(String::as_str).unwrap_or("");
+                        match mutonse::config::parse_history_limit(val) {
+                            Ok(n) => history_limit_override = Some(n),
+                            Err(err) => {
+                                eprintln!("error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                    }
                     "--no-state" => {
                         no_state_override = Some(true);
                         state_file_override = None;
@@ -579,6 +606,10 @@ fn run_command() {
                     }
                 }
                 i += 1;
+            }
+            if attach_target.is_some() && history_limit_override.is_some() {
+                eprintln!("error: '--history-limit' cannot be used with '--attach' (set it when starting the engine)");
+                process::exit(1);
             }
             if let Some(target) = attach_target {
                 repl::run_remote_repl(&target, token.as_deref(), false);
@@ -612,6 +643,9 @@ fn run_command() {
                 if let Some(ns) = no_state_override {
                     cfg.no_state = ns;
                 }
+                if history_limit_override.is_some() {
+                    cfg.history_limit = history_limit_override;
+                }
                 repl::run_repl(
                     cfg.engine_id,
                     cfg.listen,
@@ -619,6 +653,7 @@ fn run_command() {
                     cfg.state_file,
                     cfg.state_dir,
                     cfg.no_state,
+                    cfg.history_limit,
                 );
             }
         }
@@ -710,6 +745,9 @@ fn run_command() {
                     Ok(out) => {
                         print!("{}", out.stdout);
                         eprint!("{}", out.stderr);
+                        if out.exit_code != 0 {
+                            process::exit(out.exit_code);
+                        }
                     }
                     Err(err) => {
                         eprintln!("{err}");
@@ -753,7 +791,8 @@ fn run_command() {
             }
             // ADR-019 / #13: emit stdout/stderr immediately without waiting for block completion
             engine.enable_live_stdio();
-            if let Some(ref sf) = cfg.resolve_state_file(&engine.id) {
+            let state_file = cfg.resolve_state_file(&engine.id);
+            if let Some(ref sf) = state_file {
                 if let Err(err) = engine.enable_state_file(sf) {
                     exit_on_restore_failure(sf, &err);
                 }
@@ -784,9 +823,15 @@ fn run_command() {
                     for w in &out.warnings {
                         eprintln!("{w}");
                     }
+                    if let Some(code) = out.exit_code.filter(|c| *c != 0) {
+                        let saved = save_confirmed_state(&engine, state_file.as_deref());
+                        process::exit(if saved { code as i32 } else { 1 });
+                    }
                 }
                 Err(err) => {
                     eprintln!("{err}");
+                    // The blocks that did commit stay committed (ADR-025).
+                    save_confirmed_state(&engine, state_file.as_deref());
                     process::exit(1);
                 }
             }

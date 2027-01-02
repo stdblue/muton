@@ -1,0 +1,10 @@
+[3, 1, 2][3, 1, 2, 9] 34
+15 4 20
+truetruefalse
+array として受け取っても byte だけ: type.mismatch
+byte でない :push: type.mismatch
+範囲外の添字: runtime.error
+[1, 2, 3][2, 1, 3][3, 2]
+[3, 2, 1][303, 301, 302]
+[3, 1, 2]
+[3, 1, 2, 4, 5]

@@ -9,7 +9,6 @@
 //   - バウンダリーはそのまま辞書。`obj["key"]` と muton.collection の get_or / has / set。
 //   - 参照（ポインタ）は無い。代入は常に値のコピー。
 //   - 命名は snake_case。contract 名だけ PascalCase。
-// v0.1.3: 期待どおり動作
 import muton.io.console;
 import muton.collection;
 

@@ -24,6 +24,9 @@ tower = "0.4"
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.13"
 wasmi = "0.40"
+toml = "1.2"
+flate2 = "1"
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 wat = "1"

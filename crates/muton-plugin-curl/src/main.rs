@@ -19,7 +19,7 @@ impl MutonPlugin for CurlPluginService {
         request: Request<pb::CallMessageRequest>,
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
         let req = request.into_inner();
-        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
+        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect::<Result<_, _>>().map_err(Status::invalid_argument)?;
 
         // `curl` blocks until it finishes; keep the async workers free to answer liveness checks.
         let result = tokio::task::spawn_blocking(move || match req.selector.as_str() {

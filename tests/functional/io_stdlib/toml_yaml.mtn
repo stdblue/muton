@@ -1,0 +1,15 @@
+// 目的: muton.toml と muton.yaml をオブジェクトへ読み込み、書き出す
+// 状態: PASS（v0.4.1）
+import muton.toml;
+import muton.yaml;
+import muton.json;
+warding conf { var port:integer = 0; var rate:float = 0.0; }
+"port = 80\nrate = 1.0\ntags = [\"a\", \"b\"]\n[db]\nhost = \"h\"\n" >> conf:load_toml;
+stdout << conf.port << " " << conf.tags[1] << " " << conf.db.host << "\n" << conf:to_toml;
+warding y { var a = 0; }
+"a: 1\nlist:\n  - x\n  - 0o17\nnone: null\ntext: \"0o17\"\nbase: &b {k: 1}\nsub: *b\n" >> y:load_yaml;
+stdout << y.a << y.list << y.sub.k << " " << muton.json:is_null(y.none) << "\n" << y:to_yaml;
+try { "port = \"x\"" >> conf:load_toml; } recover (x) { stdout << x.code << " " << conf.port << "\n"; }
+try { "a = " >> conf:load_toml; } recover (x) { stdout << x.code << "\n"; }
+try { "a: [1" >> y:load_yaml; } recover (x) { stdout << x.code << "\n"; }
+try { y:to_toml; } recover (x) { stdout << x.code << "\n"; }

@@ -127,6 +127,8 @@ message ExecSnippetResponse {
   string error = 6;
   // True if the engine honoured `oneshot`. Engines older than v0.4.0 never set it.
   bool oneshot = 7;
+  // Code of muton.process:exit, 0 if the script ended normally (ADR-029).
+  uint32 exit_code = 8;
 }
 
 message ExecCommandRequest {
@@ -206,5 +208,9 @@ message ValueProto {
     bool bool_val = 4;
     bool null_val = 5;
     ValueList array_val = 6;
+    // Since v0.4.1 (ADR-028). Send these only to a receiver that knows them: v0.4.1 or later,
+    // or a caller that sent the metadata `muton-reads-bytes`. An older one reads them as nothing.
+    bytes bytes_val = 7;
+    uint32 byte_val = 8; // 0 to 255
   }
 }

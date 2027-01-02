@@ -1,4 +1,4 @@
-// muton v0.1.3 Example: Transactional try / retry / recover, `bail`, structured `err`,
+// muton Example: Transactional try / retry / recover, `bail`, structured `err`,
 // and `switch` with `const` paths & multi-case labels (ADR-010 / ADR-013)
 import muton.collection;
 import muton.json;

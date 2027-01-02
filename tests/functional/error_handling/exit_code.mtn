@@ -1,0 +1,10 @@
+// 目的: muton.process:exit(code) は、そこまでの変更を残してスクリプトを終える。try・recover・func の中でも捕まらず、後の {} は動かない（ADR-029、#38）
+// 状態: PASS（v0.4.1）
+import muton.process;
+func stop(code) { stdout << "終わる\n"; muton.process:exit(code); }
+try { muton.process:exit(256); } recover (e) { stdout << e.code << "\n"; }
+{
+    try { retry (3) { stop(7); } } recover (e) { stdout << "ここは通らない\n"; }
+    stdout << "ここも通らない\n";
+}
+{ stdout << "後の {} も動かない\n"; }

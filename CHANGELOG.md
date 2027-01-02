@@ -3,6 +3,30 @@
 > [!WARNING]
 > **ver. 0.x 系は破壊的な変更を含みます。** 安定版（v1.0.0）到達までは仕様・API が変更される可能性があるため、常に最新バージョンをご利用ください。
 
+## v0.4.1 — 外部のデータ形式をそのまま読み書きできる
+
+### 新機能
+- **バイトの型 `byte` とバイト列の型 `byte[]`**（[ADR-028](docs/design-decisions.md)、うぇね決定 2027-01-02）: `array<byte>` と `bytes` は `byte[]` の別の書き方です。変換は `1:byte`、`[1, 2]:byte[]` のように必ず明示します。使い方は [言語仕様 4.3](docs/muton-script.md) にまとめました。
+- **バイナリと圧縮**: `muton.fs:read_bytes` で UTF-8 でないファイルも読め、`write` / `write_atomic` は `byte[]` も書けます。`muton.compress` は gzip と zlib、`muton.bytes` は UTF-8・16 進との変換です。
+- **CSV / TOML / YAML**: `muton.csv`、`muton.toml`、`muton.yaml`。
+- **`muton.process:exit(code)`**（Issue #38、[ADR-029](docs/design-decisions.md)）: スクリプトを任意の終了コードで終えます。
+- **`muton.fs:append` / `size` / `modified`**: 複数のプロセスから追記しても、互いの行を消しません。
+- **`muton.random`**: `uuid` / `integer(min, max)` / `float`。
+- **`muton.http:request_with_headers`**: 任意のヘッダーを付けて送れます。
+- **`--history-limit <n>`**（`repl`・`muton_se`、設定ファイルでは `history_limit`）: Undo 履歴の上限を変えます。`0` は無制限です。
+
+### 破壊的変更（Breaking Changes）
+- **`byte` が予約語になりました。** `var byte = 1;` は構文エラーです。メンバー名（`o.byte`）は使えます。
+- **型の位置に書いた `byte` と `bytes` が検査されるようになりました。** これまでは知らない型名として素通りしていました。
+- **ファイル直下の型宣言が、別の `{}`・`func`・REPL の次の行・再起動後でも効きます。** `var n:integer = 0; { n = "a"; }` は `type.mismatch` で止まります。これまでは黙って別の型が入っていました。
+- **知らない種類の値を通信で受け取るとエラーになります。** これまでは値なしになっていました。`ValueProto` の `kind` を空のまま返す自作プラグインは、`null_val` を入れてください。
+- **Rust API**: `mesh::proto_to_value` は `Result` を返します。自作の gRPC プラグインは直す必要があります。
+- `byte` / `byte[]` を含む状態ファイルは、`v0.4.0` では読めません（黙って失わず、エラーで止まります）。含まなければ今までどおり読めます。
+
+### 不具合修正
+- 失敗した `muton_cli run --state` が、確定済みの `{}` の変更も保存しない不具合を直しました。
+- `muton.json` の配列内オブジェクトにある `1.0` が、読み書きで `1` に変わることがある不具合を直しました。
+
 ## v0.4.0 — 再起動しても、同じ守りで続けられる
 
 ### 新機能

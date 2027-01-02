@@ -7,7 +7,6 @@
 //   - muton.fs:read / write / exists。失敗し得る I/O は `>> recover` で代替値を用意する。
 //   - muton.time の関数は固定長引数。現在時刻の整形は `muton.time:now >> muton.time:iso`。
 //   - muton.env は読み取り専用の辞書。書き込みは拒否される。
-// v0.1.3: 期待どおり動作
 import muton.io.console;
 import muton.json;
 import muton.fs;

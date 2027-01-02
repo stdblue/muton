@@ -133,12 +133,11 @@ fn try_call_protobuf_abi(
         .map_err(|e| RuntimeError::new(format!("Wasm Protobuf decode failed: {e}")))?;
 
     if resp.ok {
-        Ok(Some(
-            resp.result
-                .as_ref()
-                .map(proto_to_value)
-                .unwrap_or(Value::Void),
-        ))
+        resp.result
+            .as_ref()
+            .map_or(Ok(Value::Void), proto_to_value)
+            .map(Some)
+            .map_err(RuntimeError::new)
     } else {
         Err(RuntimeError::new(resp.error))
     }
@@ -211,8 +210,10 @@ fn value_to_wasm(
 ) -> Result<Val, RuntimeError> {
     match (ty, val) {
         (ValType::I32, Value::Int(n)) => Ok(Val::I32(*n as i32)),
+        (ValType::I32, Value::Byte(b)) => Ok(Val::I32(i32::from(*b))),
         (ValType::I32, Value::Bool(b)) => Ok(Val::I32(if *b { 1 } else { 0 })),
         (ValType::I64, Value::Int(n)) => Ok(Val::I64(*n)),
+        (ValType::I64, Value::Byte(b)) => Ok(Val::I64(i64::from(*b))),
         (ValType::I64, Value::Bool(b)) => Ok(Val::I64(if *b { 1 } else { 0 })),
         (ValType::F32, Value::Float(f)) => Ok(Val::F32((*f as f32).into())),
         (ValType::F32, Value::Int(n)) => Ok(Val::F32((*n as f32).into())),

@@ -5,7 +5,7 @@ LLM が他の言語の癖でまとん（muton script）を書き間違えやす�
 - `// ❌ BAD` で始まるコードブロックは **書いてはいけない例** です。手本として真似しないでください。
 - `// ⚠️ AVOID` で始まるコードブロックは、動くが推奨しない書き方です。
 - `// ✅ GOOD` で始まるコードブロックが正しい書き方です。
-- 各 BAD の「v0.1.3:」は実際に `muton_cli` v0.1.3 で実行したときの結果です。GOOD はすべて v0.1.3 でそのまま動きます（`scripts/check-llm-docs.sh` で検証）。
+- 各 BAD の「結果:」は実際に `muton_cli` v0.4.1 で実行したときの結果です。GOOD はすべて v0.4.1 でそのまま動きます（`scripts/check-llm-docs.sh` で検証）。
 
 言語の要点は [llms.txt](../../llms.txt)、慣用的なサンプルは [examples/llm/](../../examples/llm/README.md) を見てください。
 
@@ -16,7 +16,7 @@ LLM が他の言語の癖でまとん（muton script）を書き間違えやす�
 ### 1.1 インクリメント `++` / `--`（ADR-013 で廃止）
 
 ```muton
-// ❌ BAD: ++ は廃止。v0.1.3: LexError '++' operator is removed
+// ❌ BAD: ++ は廃止。結果: LexError '++' operator is removed
 var i = 0;
 i++;
 ```
@@ -31,7 +31,7 @@ stdout << i << endl;
 ### 1.2 単項 `~` とビット演算子（ADR-013）
 
 ```muton
-// ❌ BAD: 単項 ~ は廃止。v0.1.3: LexError unary '~' operator is removed
+// ❌ BAD: 単項 ~ は廃止。結果: LexError unary '~' operator is removed
 var m = ~5;
 ```
 
@@ -46,7 +46,7 @@ stdout << m << " " << both << endl;
 ### 1.3 class / object / module
 
 ```muton
-// ❌ BAD: class / object / module キーワードは無い。v0.1.3: ParseError
+// ❌ BAD: class / object / module キーワードは無い。結果: ParseError
 object counter {
     var n = 0;
 }
@@ -65,12 +65,12 @@ stdout << counter.n << endl;
 ### 1.4 null と Nullable（ADR-011）
 
 ```muton
-// ❌ BAD: null は無い。v0.1.3: undefined variable 'null'
+// ❌ BAD: null は無い。結果: undefined variable 'null'
 var nick = null;
 ```
 
 ```muton
-// ❌ BAD: T? も無い。v0.1.3: LexError unexpected character '?'
+// ❌ BAD: T? も無い。結果: LexError unexpected character '?'
 var nick : string? = "a";
 ```
 
@@ -93,12 +93,12 @@ stdout << nick << endl;
 ### 1.5 throw / 例外 / assert（ADR-010）
 
 ```muton
-// ❌ BAD: throw は無い。v0.1.3: ParseError
+// ❌ BAD: throw は無い。結果: ParseError
 throw "invalid port";
 ```
 
 ```muton
-// ❌ BAD: assert は言語に無い。v0.1.3: undefined function
+// ❌ BAD: assert は言語に無い。結果: undefined function
 var port = 0;
 assert(port > 0);
 ```
@@ -116,18 +116,18 @@ try {
 ### 1.6 ラムダ・三項演算子・elif・文字列補間
 
 ```muton
-// ❌ BAD: 無名関数は無い。v0.1.3: ParseError
+// ❌ BAD: ラムダは呼び出しの引数にだけ書ける。変数には入れられない（ADR-020）。結果: ParseError
 var f = func(a) { return a; };
 ```
 
 ```muton
-// ❌ BAD: 三項演算子は無い。v0.1.3: LexError unexpected character '?'
+// ❌ BAD: 三項演算子は無い。結果: LexError unexpected character '?'
 var ok = true;
 var x = ok ? 1 : 2;
 ```
 
 ```muton
-// ❌ BAD: elif は無い。v0.1.3: ParseError
+// ❌ BAD: elif は無い。結果: ParseError
 var x = 1;
 if (x == 1) { stdout << "a"; } elif (x == 2) { stdout << "b"; }
 ```
@@ -152,13 +152,13 @@ stdout << " n=" << n << endl;
 ### 1.7 括弧・波括弧の省略
 
 ```muton
-// ❌ BAD: 条件の括弧も、本体の波括弧も省略できない。v0.1.3: ParseError
+// ❌ BAD: 条件の括弧も、本体の波括弧も省略できない。結果: ParseError
 var x = 1;
 if x == 1 { stdout << "a"; }
 ```
 
 ```muton
-// ❌ BAD: v0.1.3: ParseError expected '{'
+// ❌ BAD: 結果: ParseError expected '{'
 var x = 1;
 if (x == 1) stdout << "a";
 ```
@@ -172,7 +172,7 @@ if (x == 1) { stdout << "a" << endl; }
 ### 1.8 JSON リテラル
 
 ```muton
-// ❌ BAD: { } は JSON ではなくバウンダリー。式の位置には書けない。v0.1.3: ParseError
+// ❌ BAD: { } は JSON ではなくバウンダリー。式の位置には書けない。結果: ParseError
 var config = { "host": "localhost", "port": 8080 };
 ```
 
@@ -195,7 +195,7 @@ stdout << config:to_json << " " << from_json.host << endl;
 ### 2.1 初期値なしの宣言
 
 ```muton
-// ❌ BAD: 初期値は必須。v0.1.3: ParseError expected '='
+// ❌ BAD: 初期値は必須。結果: ParseError expected '='
 var count;
 ```
 
@@ -209,7 +209,7 @@ stdout << count << name << endl;
 ### 2.2 ストリーム演算子での初期化
 
 ```muton
-// ❌ BAD: 宣言の初期化は = だけ。v0.1.3: ParseError expected '=', found '<<'
+// ❌ BAD: 宣言の初期化は = だけ。結果: ParseError expected '=', found '<<'
 var line << stdin;
 ```
 
@@ -222,12 +222,12 @@ stdout << (line == "") << endl;
 ### 2.3 デフォルト引数・可変長引数（ADR-012）
 
 ```muton
-// ❌ BAD: デフォルト引数は無い。v0.1.3: ParseError
+// ❌ BAD: デフォルト引数は無い。結果: ParseError
 func connect(host, port = 8080) { return host; }
 ```
 
 ```muton
-// ✅ GOOD: 関数名を分ける（選択肢が多いときはオプション用バウンダリーを渡す。v0.1.3 では未対応）
+// ✅ GOOD: 関数名を分ける（選択肢が多いときはオプション用バウンダリーを渡す）
 func connect(host : string) : string { return connect_port(host, 8080); }
 func connect_port(host : string, port : integer) : string { return host + ":" + port:string; }
 stdout << connect("localhost") << " " << connect_port("localhost", 9000) << endl;
@@ -236,7 +236,7 @@ stdout << connect("localhost") << " " << connect_port("localhost", 9000) << endl
 ### 2.4 引数の個数違い
 
 ```muton
-// ❌ BAD: 引数は固定長。足りない・多いは停止。v0.1.3: func 'add' expected 2 argument(s), got 1
+// ❌ BAD: 引数は固定長。足りない・多いは停止。結果: func 'add' expected 2 argument(s), got 1
 func add(a, b) { return a + b; }
 var r = add(1);
 ```
@@ -244,7 +244,7 @@ var r = add(1);
 ### 2.5 値を返さない関数の結果を使う（ADR-011）
 
 ```muton
-// ❌ BAD: return の無い func の結果は代入できない。v0.1.3: cannot assign void result
+// ❌ BAD: return の無い func の結果は代入できない。結果: cannot assign void result
 func log_it { var a = 1; }
 var r = log_it();
 ```
@@ -265,12 +265,12 @@ stdout << r << endl;
 ### 3.1 暗黙の型変換
 
 ```muton
-// ❌ BAD: string と integer は足せない。v0.1.3: cannot add String and Int
+// ❌ BAD: string と integer は足せない。結果: cannot add String and Int
 var label = "port:" + 8080;
 ```
 
 ```muton
-// ❌ BAD: 宣言の型と値が違う。v0.1.3: TypeError expects type 'integer'
+// ❌ BAD: 宣言の型と値が違う。結果: TypeError expects type 'integer'
 var port : integer = "8080";
 ```
 
@@ -284,7 +284,7 @@ stdout << label << " " << port << endl;
 ### 3.2 C 風キャスト（ADR-008）
 
 ```muton
-// ❌ BAD: (integer)x は廃止。v0.1.3: ParseError
+// ❌ BAD: (integer)x は廃止。結果: ParseError
 var n = (integer)"5";
 ```
 
@@ -298,12 +298,12 @@ stdout << n + m << endl;
 ### 3.3 変換は厳密（勝手にトリム・丸めしない）
 
 ```muton
-// ❌ BAD: 前後の空白は勝手に落とさない。v0.1.3: cannot convert string ' 80 ' to integer
+// ❌ BAD: 前後の空白は勝手に落とさない。結果: cannot convert string ' 80 ' to integer
 var p = " 80 ":integer;
 ```
 
 ```muton
-// ❌ BAD: 小数部の切り捨ては情報欠落なので停止。v0.1.3: cannot convert float 3.9 to integer without precision loss
+// ❌ BAD: 小数部の切り捨ては情報欠落なので停止。結果: cannot convert float 3.9 to integer without precision loss
 var n = 3.9:integer;
 ```
 
@@ -319,13 +319,13 @@ stdout << p << " " << n << endl;
 ### 3.4 truthy な条件
 
 ```muton
-// ❌ BAD: 条件は bool だけ。v0.1.3: TypeError if condition expects bool, got Int(1)
+// ❌ BAD: 条件は bool だけ。結果: TypeError if condition expects bool, got Int(1)
 var count = 1;
 if (count) { stdout << "has items"; }
 ```
 
 ```muton
-// ❌ BAD: && / || も bool だけ。v0.1.3: TypeError operator '&&' expects bool
+// ❌ BAD: && / || も bool だけ。結果: TypeError operator '&&' expects bool
 var ok = 1 && true;
 ```
 
@@ -339,12 +339,12 @@ if (count > 0 && name != "") { stdout << "has items" << endl; }
 ### 3.5 配列の結合
 
 ```muton
-// ❌ BAD: 配列同士の + は無い。v0.1.3: cannot add Array and Array
+// ❌ BAD: 配列同士の + は無い。結果: cannot add Array and Array
 var xs = [1] + [2];
 ```
 
 ```muton
-// ✅ GOOD: :push で追加する（v0.1.3 では for / while の中の :push が消えるので foreach で回す）
+// ✅ GOOD: :push で追加する
 var xs = [1];
 foreach (var v in [2, 3]) { xs:push(v); }
 stdout << xs:len << endl;
@@ -357,7 +357,7 @@ stdout << xs:len << endl;
 ### 4.1 condition / define の位置（ADR-014）
 
 ```muton
-// ❌ BAD: condition は loop の直下だけ。if の中には書けない。v0.1.3: ParseError
+// ❌ BAD: condition は loop の直下だけ。if の中には書けない。結果: ParseError
 loop {
     define var i = 0;
     if (i > 2) { condition false; }
@@ -366,7 +366,7 @@ loop {
 ```
 
 ```muton
-// ❌ BAD: define は loop の先頭だけ。v0.1.3: ParseError 'define' must appear at the beginning
+// ❌ BAD: define は loop の先頭だけ。結果: ParseError 'define' must appear at the beginning
 loop {
     var a = 1;
     define var i = 0;
@@ -390,7 +390,7 @@ stdout << endl;
 ### 4.2 foreach でバウンダリーを直接回す
 
 ```muton
-// ❌ BAD: foreach は配列と stdin:lines だけ。v0.1.3: 停止する
+// ❌ BAD: foreach は配列と stdin:lines だけ。結果: 停止する
 scores { var alice = 80; }
 foreach (var k in scores) { stdout << k; }
 ```
@@ -406,7 +406,7 @@ stdout << endl;
 ### 4.3 switch の case に var
 
 ```muton
-// ❌ BAD: case ラベルはリテラルか const だけ。v0.1.3: switch case label 'one' must be a const value
+// ❌ BAD: case ラベルはリテラルか const だけ。結果: switch case label 'one' must be a const value
 var one = 1;
 var x = 1;
 switch (x) { case one: { stdout << "1"; } }
@@ -426,14 +426,14 @@ switch (x) {
 ### 4.4 return の位置
 
 ```muton
-// ❌ BAD: return は func と >> recover の中だけ。v0.1.3: ParseError
+// ❌ BAD: return は func と >> recover の中だけ。結果: ParseError
 return 1;
 ```
 
 ### 4.5 bail の引数
 
 ```muton
-// ❌ BAD: bail の引数は integer と string だけ。v0.1.3: bail argument must be integer or string
+// ❌ BAD: bail の引数は integer と string だけ。結果: bail argument must be integer or string
 bail 1.5;
 ```
 
@@ -481,29 +481,11 @@ stdout << config.port << " " << stats.hits + stats.misses << endl;
 ```
 
 ```muton
-// ✅ GOOD（v0.2.0 仕様、v0.1.3 は未対応）: 読んだ値をもとに別のバウンダリーへ書く対象の変数だけを strict にする
+// ✅ GOOD: 読んだ値をもとに別のバウンダリーへ書く対象の変数だけを strict にする
 // 別スクリプトが同時に同じ判定をしても、stock を読むブロックは待ち合うので reserved が stock を超えない
 inventory { strict var stock = 1; }
 orders { var reserved = 0; }
 { if (inventory.stock > orders.reserved) { orders.reserved += 1; } }
-```
-
-### 5.3 （v0.1.3 の既知不具合）ブロックの中のループ
-
-仕様上は正しいが v0.1.3 では動かない書き方です。仕様が正なので「悪い例」ではありませんが、v0.1.3 で実行して確かめる場合は回避策を使ってください。
-
-```muton
-// ⚠️ AVOID（v0.1.3 のみ）: 仕様どおりだが v0.1.3 では undefined variable 'total' で停止する
-var total = 0;
-{ for (var i = 1; i <= 3; i += 1) { total += i; } }
-stdout << total << endl;
-```
-
-```muton
-// ✅ GOOD（v0.1.3 の回避策）: ループはトップレベルに置く
-var total = 0;
-for (var i = 1; i <= 3; i += 1) { total += i; }
-stdout << total << endl;
 ```
 
 ---
@@ -609,9 +591,49 @@ retry(3) { notify(receipt); } recover (err) { stdout << "notify: " << err.code <
 
 ---
 
-## 7. 書き味
+## 7. バイト列（v0.4.1、ADR-028）
 
-### 7.1 入れ子の関数呼び出し
+### 7.1 `byte` への代入と変換
+
+```muton
+// ❌ BAD: 整数のリテラルは integer。byte には自動で変わらない。結果: TypeError expects type 'byte'
+var c:byte = 0xFF;
+```
+
+```muton
+// ❌ BAD: byte 同士の演算は byte のまま。255 を超えると止まる。結果: math.overflow
+var c = 200:byte + 100:byte;
+```
+
+```muton
+// ✅ GOOD: 変換を書く。255 を超えうる計算は integer で行い、最後に :byte で戻す
+var c:byte = 0xFF:byte;
+var a = 200:byte;
+var b = 100:byte;
+var avg = ((a:integer + b:integer) / 2):byte;
+stdout << c << " " << avg << endl;
+```
+
+### 7.2 文字列とバイト列
+
+```muton
+// ❌ BAD: string と byte[] は別物。:string も :byte[] も UTF-8 の変換はしない。結果: 停止する
+var data = "abc":byte[];
+```
+
+```muton
+// ✅ GOOD: UTF-8 との変換は muton.bytes で書く
+import muton.bytes;
+var data = muton.bytes:from_utf8("abc");
+data:push(0x21:byte);
+stdout << data >> muton.bytes:to_utf8 << endl;
+```
+
+---
+
+## 8. 書き味
+
+### 8.1 入れ子の関数呼び出し
 
 ```muton
 // ⚠️ AVOID: 動くが読みにくい
@@ -627,7 +649,7 @@ var s = "  a-b  " >> muton.str:trim >> muton.str:replace("-", "_") >> muton.str:
 stdout << s << endl;
 ```
 
-### 7.2 << と比較の優先順位
+### 8.2 << と比較の優先順位
 
 ```muton
 // ⚠️ AVOID: << は比較より優先順位が低い。これは stdout << (a == b) と解釈される（意図どおりなら可）
@@ -643,7 +665,7 @@ var b = 1;
 stdout << "same? " << (a == b) << endl;
 ```
 
-### 7.3 参照のつもりで代入する
+### 8.3 参照のつもりで代入する
 
 ```muton
 // ⚠️ AVOID: 参照は無い。b を変えても a は変わらない（他言語の感覚で書くと取り違える）

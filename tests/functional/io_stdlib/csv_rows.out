@@ -1,0 +1,7 @@
+名前,値
+"a,b","1
+2"
+"""q""",
+true
+[[x, y], [1, 2]]1;2.5;true
+value.invalid_format muton.csv: line 2: a quoted field is not closed

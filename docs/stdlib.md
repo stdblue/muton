@@ -55,6 +55,16 @@
   - `muton.json:to_text` が作った文字列（1 行目が `MUTON_TEXT_V1 json`）を `:restore` する場合も、JSON の復元として扱います。`:serialize` で作ったデータの `:restore`、代入、引数には適用しません（`var f:float = 1;` はエラーのまま）。
 - **型と入れ子（`v0.3.2`）**: `load_json` と `:restore` は、宣言した型と違う値を `type.mismatch`（契約のフィールドは `contract.violation`）で拒否し、その場合は 1 件も書き換えません。入れ子は 1,000 段までで、超えると `value.too_deep` になります。
 
+### `muton.toml`（[toml.mtn](../std/muton/toml.mtn)）/ `muton.yaml`（[yaml.mtn](../std/muton/yaml.mtn)）（`v0.4.1`）
+`muton.json` と同じ使い方で、オブジェクト空間と TOML / YAML の文字列を相互に変換します。
+
+- **提供 `func<T : Serializable>`**: `to_toml` / `load_toml(text)`、`to_yaml` / `load_yaml(text)`
+- 書式の誤りと、その形式で表せない値は `value.invalid_format`（行番号付き）。宣言した型と違う値は `type.mismatch` で、1 件も書き換えません。
+- **整数と小数を区別する形式なので、JSON の特例はありません。** `rate: 1` は `float` のメンバーに入らず、`rate: 1.0` と書く必要があります。
+- **TOML**: `null` が無いため、`muton.json.NULL` を含むと書き出せません。一番上はオブジェクトに限ります。日時は文字列として読みます。
+- **YAML**: 1 つの文書だけを読みます（`---` で区切った 2 つ目はエラー）。アンカーと `<<` は展開し、`null` は `muton.json.NULL` になります。独自のタグと重複したキーはエラーです。展開後の値は 100 万個まで、`[` と `{` の入れ子は 255 段までです。
+- コメントと書式は保ちません。読み込んで書き出すと失われます。
+
 ### `muton.streamable`（[streamable.mtn](../std/muton/streamable.mtn)）
 任意のオブジェクト空間をストリーム演算子（`<<` / `>>`）の受け手として扱うための標準契約を提供します。
 
@@ -81,9 +91,39 @@
 ### `muton.fs`
 外部 I/O であり、ロールバック時には取り消されません（[ADR-019](design-decisions.md)）。
 - **判定**: `exists(path) -> bool`, `is_file(path) -> bool`, `is_dir(path) -> bool`
-- **読み書き**: `read(path) -> string`, `write(path, content) -> bool`, `write_atomic(path, content) -> bool`（同一ディレクトリの一時ファイル書き込み＋`sync_all`＋`rename`＋親ディレクトリの同期。既存ファイルの権限と、可能なら所有者を引き継ぐ。シンボリックリンクはリンクのまま残し、リンク先を置き換える。通常のファイル以外は `io.error`）
+- **読み書き**: `read(path) -> string`, `read_bytes(path) -> byte[]`（`v0.4.1`。UTF-8 でないファイルも読める）, `write(path, content) -> bool`, `write_atomic(path, content) -> bool`（同一ディレクトリの一時ファイル書き込み＋`sync_all`＋`rename`＋親ディレクトリの同期。既存ファイルの権限と、可能なら所有者を引き継ぐ。シンボリックリンクはリンクのまま残し、リンク先を置き換える。通常のファイル以外は `io.error`）。`content` は `string`（UTF-8 で書く）か `byte[]`（`v0.4.1`）
+- **追記・情報（`v0.4.1`）**: `append(path, content) -> bool`（無ければ作る。1 回の呼び出しを 1 回の追記として書くので、複数のプロセスから追記しても互いの行を消さない）, `size(path) -> integer`（バイト数。通常のファイルだけ）, `modified(path) -> integer`（更新時刻。`muton.time:now` と同じ UNIX 秒）
 - **ディレクトリ・操作**: `mkdir_all(path) -> bool`, `list_dir(path) -> array`（ソート済みエントリ名一覧）, `rename(from, to) -> bool`, `remove(path) -> bool`, `remove_dir_all(path) -> bool`
 - **エラーコード**: `io.not_found` / `io.permission_denied` / `io.already_exists` / `io.error`
+
+### `muton.bytes`（`v0.4.1`、`byte[]` の変換 — [muton-script.md 4.3](muton-script.md)）
+- **文字列**: `from_utf8(text) -> byte[]`, `to_utf8(bytes) -> string`（UTF-8 として正しくなければ `value.invalid_utf8`。置き換え文字で埋めない）, `from_hex(text) -> byte[]`, `to_hex(bytes) -> string`（小文字）
+- **配列**: `to_array(bytes) -> array`（`integer` の配列）。逆は `xs:byte[]` と書く
+- **加工**: `concat(a, b) -> byte[]`, `slice(bytes, start, end) -> byte[]`（`end` は含まない。範囲外は `value.out_of_range`）
+
+### `muton.compress`（`v0.4.1`、`byte[]` から `byte[]` へ）
+- **圧縮**: `gzip(bytes)`, `zlib(bytes)`。時刻を入れないので、同じ入力からは同じ結果になる
+- **展開**: `gunzip(bytes)`, `unzlib(bytes)`。展開後が 256 MiB を超えると `value.out_of_range` で止まる（小さな圧縮データでメモリを使い切らせないため）。上限を変えるには `gunzip_with(bytes, max_bytes)`, `unzlib_with(bytes, max_bytes)`
+- 壊れたデータ・途中で切れたデータは `value.invalid_format`
+
+```mutons
+import muton.fs;
+import muton.bytes;
+import muton.compress;
+var text = muton.fs:read_bytes("log.gz") >> muton.compress:gunzip >> muton.bytes:to_utf8;
+```
+
+### `muton.csv`（`v0.4.1`、RFC 4180）
+- `parse(text) -> array`（行の配列。欄はすべて `string`）, `format(rows) -> string`（改行は LF。区切り文字・引用符・改行を含む欄だけを引用符で囲む）
+- 区切り文字を変えるには `parse_with(text, delimiter)`, `format_with(rows, delimiter)`（1 文字）
+- 引用符が閉じていないなどの誤りは `value.invalid_format`（行番号付き）。見出しの行は特別扱いしない
+
+### `muton.random`（`v0.4.1`、OS の乱数）
+- `uuid() -> string`（UUID v4）, `integer(min, max) -> integer`（両端を含む。`min > max` は `value.out_of_range`）, `float() -> float`（0 以上 1 未満）
+- 種（seed）は指定できず、同じ並びは再現できない
+
+### `muton.process`（`v0.4.1` — [ADR-029](design-decisions.md)）
+- `exit(code)`: スクリプトを終了コード `code`（0〜255）で終える。それまでの変更は確定し、`try` / `recover` では捕まらず、後に書いた `{}` は動かない。取り消して止めたいときは `bail` を使う
 
 ### `muton.path`（純粋パス操作・I/O なし）
 - `join(base, child) -> string`, `join_all(parts_array) -> string`
@@ -128,7 +168,8 @@ Perl のテキスト処理に匹敵する速度を目指した線形時間 $O(n)
 ### `muton.http`（最小 HTTP/1.1 クライアント・結果分類 — [ADR-023](design-decisions.md)）
 外部通信の「成功」「確定失敗」「結果不明」を `err.code` / `err.retryable` で区別する第 3 層ネイティブライブラリです（固定長引数・`http://` 対応、TLS/`https://` は `v0.8.0` 予定）。
 
-- **リクエスト**: `get(url, timeout_ms)`, `post(url, body, timeout_ms)`, `status(url, timeout_ms)`, `request(method, url, body, timeout_ms)`
+- **リクエスト**: `get(url, timeout_ms)`, `post(url, body, timeout_ms)`, `status(url, timeout_ms)`, `request(method, url, body, timeout_ms)`, `request_with_headers(method, url, headers, body, timeout_ms)`（`v0.4.1`）
+  - `headers` は `[["X-Request-Id", id], ["Content-Type", "application/json"]]` のような名前と値の配列。改行などの制御文字を含むものと、`muton.http` が自分で付ける `Host`・`Connection`・`Content-Length`・`Transfer-Encoding`・`Expect` は、送る前に `net.protocol_error` で拒否する
 - **結果判定補助**: `is_unknown_outcome(err_code)`（`"net.timeout"`, `"net.response_lost"`, `"net.cancelled"` で `true`）
 - **期限**: `timeout_ms` は接続から本文の受信完了までの合計時間。`muton.net:within` の中では、残り時間と短いほうが使われる
 - **エラー分類**: 未到達 `net.unreachable`・接続タイムアウト `net.connect_timeout`（`retryable: true`）／ 送信後タイムアウト `net.timeout`・応答途絶 `net.response_lost`（`retryable: true`、結果不明）・キャンセル `net.cancelled`（`retryable: false`、結果不明）／ 非 `2xx` 応答 `http.status`・gRPC `ok: false` `remote.error`（`retryable: true`、確定失敗）

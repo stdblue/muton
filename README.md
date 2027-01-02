@@ -1,4 +1,4 @@
-# スクリプト言語 MuTON (`version 0.4.0`)
+# スクリプト言語 MuTON (`version 0.4.1`)
 
 **MuTON : The Multi-Threaded Object Notation**
 
@@ -71,7 +71,7 @@ stdout << user:to_json << " @ " << config_host << endl;
 # 開発ビルド
 cargo build --workspace
 
-# 配布パッケージ（dist/muton-0.4.0-windows-x86_64/ および .zip）の生成
+# 配布パッケージ（dist/muton-0.4.1-windows-x86_64/ および .zip）の生成
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
@@ -223,15 +223,15 @@ muton[node_b]> room.count = 20;
 
 ---
 
-## 基本機能セット（v0.4.0）
+## 基本機能セット（v0.4.1）
 
 | カテゴリ | 内容 |
 | :--- | :--- |
-| **言語コア** | 明示キャプチャ付きラムダ式（引数位置限定、ADR-020）・`:clone`、`>>` で連鎖できる配列の高階操作（`muton.array`、ADR-021）、非 `null` 保証・初期化必須・プリミティブ 5 型（`integer`/`float`/`string`/`bool`/`array`）、`var` / `const`、`warding` vs `unwarded`、`private` / `protected` / `public` / `public shared`、オブジェクト宣言契約（`obj : Contract`）＋ `func<T : Contract>`（固定長引数・戻り値型制約）、`loop`（先頭 `define` / 直下 `condition` / 単一セーフポイント、`while`/`for`/`foreach`/`do-while`/`if`/`switch` の `const`・複数 `case`）、`//! muton:*` ヘッダ |
+| **言語コア** | 明示キャプチャ付きラムダ式（引数位置限定、ADR-020）・`:clone`、`>>` で連鎖できる配列の高階操作（`muton.array`、ADR-021）、非 `null` 保証・初期化必須・プリミティブ 6 型（`integer`/`float`/`string`/`bool`/`byte`/`array`）とバイト列 `byte[]`、`var` / `const`、`warding` vs `unwarded`、`private` / `protected` / `public` / `public shared`、オブジェクト宣言契約（`obj : Contract`）＋ `func<T : Contract>`（固定長引数・戻り値型制約）、`loop`（先頭 `define` / 直下 `condition` / 単一セーフポイント、`while`/`for`/`foreach`/`do-while`/`if`/`switch` の `const`・複数 `case`）、`//! muton:*` ヘッダ |
 | **動的エラー回復** | `throw` なしのトランザクショナル `try { ... } recover (err)` / `retry(N)` / `>> recover` ＋緊急脱出 `bail` ＋構造化読み取り専用 `err`（`err.code` / `err.user_code` / `err.retryable`） |
 | **実行環境 (`mutonse`)** | `muton_se` / `muton_cli` 分離構成、Named Pipe / TCP gRPC、Object Graph（Undo/Redo/`commit`/`transact`）、Promise DAG 並列スケジューラ、3 ブロック IR、起動時復元／終了時自動保存、UML 生成（Mermaid / PlantUML） |
-| **標準ライブラリ (`.mtn`)** | `muton.collection`（`Collection` / `Dictionary`）、`muton.serializable`（`Serializable`）、`muton.freezable`（`Freezable`）、`muton.clonable`（`Clonable`）、`muton.json`（`muton.json.NULL` 隔離）、`muton.streamable`（`Streamable` / `ReadableStream`） |
-| **標準ライブラリ (Rust)** | `muton.stdio`（`read_line`/`is_eof`/`lines`）, `muton.fs`（読み書き・原子的な置き換え・フォルダー操作）, `muton.path`, `muton.str`（`EOF`・キャッシュ正規表現・`format` / `pad_left` / `pad_right` / `format_num`）, `muton.array`（`map`/`filter`/`reduce`/`sort_by` などの高階操作・添字走査）, `muton.math`（ビット論理演算・統計・ベクトル含む）, `muton.time`（固定長カレンダー・ISO-8601）, `muton.env`, `muton.http`（HTTP/1.1 クライアント・通信結果の分類）, `muton.net`（通信の期限） |
+| **標準ライブラリ (`.mtn`)** | `muton.collection`（`Collection` / `Dictionary`）、`muton.serializable`（`Serializable`）、`muton.freezable`（`Freezable`）、`muton.clonable`（`Clonable`）、`muton.json`（`muton.json.NULL` 隔離）・`muton.toml`・`muton.yaml`、`muton.streamable`（`Streamable` / `ReadableStream`） |
+| **標準ライブラリ (Rust)** | `muton.stdio`（`read_line`/`is_eof`/`lines`）, `muton.fs`（読み書き・追記・バイナリ・原子的な置き換え・フォルダー操作）, `muton.bytes`, `muton.compress`（gzip / zlib）, `muton.csv`, `muton.random`, `muton.process`（終了コード）, `muton.path`, `muton.str`（`EOF`・キャッシュ正規表現・`format` / `pad_left` / `pad_right` / `format_num`）, `muton.array`（`map`/`filter`/`reduce`/`sort_by` などの高階操作・添字走査）, `muton.math`（ビット論理演算・統計・ベクトル含む）, `muton.time`（固定長カレンダー・ISO-8601）, `muton.env`, `muton.http`（HTTP/1.1 クライアント・通信結果の分類）, `muton.net`（通信の期限） |
 | **拡張・分散・AI** | Wasm プラグイン（`wasmi` + Protobuf ABI）、gRPC メッシュ（`MutonPlugin` / `MutonseMesh` + HLC/ETag）、`muton-plugin-curl`、`muton-plugin-mcp`（MCP Server） |
 
 ---

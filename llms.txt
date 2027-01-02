@@ -2,7 +2,7 @@
 
 > muton（The Multi-Threaded Object Notation）は、`{ }` で囲んだブロックをメモリバウンダリー（境界）として自動で並列実行する、動的型付けのスクリプト言語です。実行環境は `mutonse`、拡張子は `.mtn`、文末は `;`。スレッドもロックも書かずに、結果は「スクリプトに書いた順に逐次実行した場合」と同じになることを保証します。失敗はロールバックで扱い、例外は投げません。
 
-このファイルは LLM がまとんのコードを正しく書くための要点を 1 か所にまとめたものです。正は docs/muton-script.md（言語）、docs/mutonse.md（実行環境）、docs/design-decisions.md の ADR-010〜016 です。ここに書かれた内容と食い違う場合は仕様書を優先してください。対象は v0.1.3 です。
+このファイルは LLM がまとんのコードを正しく書くための要点を 1 か所にまとめたものです。正は docs/muton-script.md（言語）、docs/mutonse.md（実行環境）、docs/design-decisions.md の ADR です。ここに書かれた内容と食い違う場合は仕様書を優先してください。対象は v0.4.1 です。
 
 ## 最初に押さえること（他言語の癖で間違えやすい点）
 
@@ -16,14 +16,20 @@
 
 ## 字句
 
-- コメント: `//`、`/* */`、`/** */`。ファイル先頭だけ `//! muton:version 0.1.3` / `//! muton:encoding utf-8` / `//! muton:boundary my.app` のディレクティブを書ける。
+- コメント: `//`、`/* */`、`/** */`。ファイル先頭だけ `//! muton:version 0.4.1` / `//! muton:encoding utf-8` / `//! muton:boundary my.app` のディレクティブを書ける。
 - 整数: `0`、`12_321`、`0b_1010`、`0x_FF`、`037`（8 進）。`_` は区切りで値に影響しない。有効な数字が 1 桁以上必要（`0x_` はエラー）。
 - 浮動小数: `1.5`、`.5`、`1e3`。真偽値: `true` / `false`。文字列: `"..."`（`\n` `\"` などのエスケープ）。配列: `[1, 2, 3]`。
-- 識別子にキーワードは使えない。キーワード: `integer float string bool array loop define condition if else switch case default for foreach in while do continue break return bail try retry recover warding unwarded strict import use as var const func contract public shared protected private true false`。
+- 識別子にキーワードは使えない。キーワード: `integer float string bool byte array loop define condition if else switch case default for foreach in while do continue break return bail try retry recover warding unwarded strict import use as var const func contract public shared protected private true false`。
 
 ## 型と変換
 
-- プリミティブは `integer` / `float` / `string` / `bool` / `array` の 5 つ。`null` は無い。
+- プリミティブは `integer` / `float` / `string` / `bool` / `byte` / `array` の 6 つ。`null` は無い。
+- バイト（v0.4.1、ADR-028）: `byte` は 0〜255 の整数 1 つ。バイト列の型は `byte[]`（`array<byte>` と `bytes` は同じ型の別の書き方）。
+  - リテラルの特例は無い。`var c:byte = 0xFF:byte;`、`var d:byte[] = [1, 2]:byte[];` と必ず変換を書く。`var c:byte = 1;` は型エラー。文字（`'a'`）から `byte` を作る書き方も無い。
+  - `byte` 同士の演算は `byte` のままで、0〜255 を外れると `math.overflow`。超えうる計算は `integer` で行い、最後に `:byte` で戻す。`byte` と `integer` の演算は `integer` になる。
+  - `string` とは別物。変換は `muton.bytes:from_utf8(s)` / `muton.bytes:to_utf8(b)`。`"abc":byte[]` は停止する。
+  - `d[0]` は `byte`。`d:len` `d:push(1:byte)` `foreach` `muton.array` が使える。`byte` 以外の `:push` は `type.mismatch`。
+- ファイル直下の `var n:integer = 0;` の型は、別の `{ }` や `func` からの代入でも検査される（v0.4.1）。
 - 宣言位置の `: T` は制約: `var n : integer = 0;`。型が違えば停止する（`var f : float = 1;` は停止）。
 - 式位置の `:T` は変換メッセージ: `"123":integer`、`n:string`、`"true":bool`、`x:float`。
 - 変換は厳密: `" 123 ":integer` は停止（先に `>> muton.str:trim`）。`3.9:integer` は停止（`3.9 >> muton.math:floor >> :integer`）。`"True":bool` は停止。
@@ -145,7 +151,7 @@ user : Named, Serializable { var name = "A"; const id = "u1"; func greet : strin
 - 保証: 結果はスクリプト順の逐次実行と同じ。warding された変数に触れるブロックはスクリプト順に逐次化される。
 - `warding`（既定）: 親バウンダリー全体を 1 つのロックで守る。まずはこれで書く。
 - `unwarded 名前 { }`: 変数ごとのロック。同じバウンダリー内の別の変数を書くブロックが並行できる。`warding` と同時指定は構文エラー。
-- `strict var x = 0;`（v0.2.0 仕様、未実装）: その変数に触るブロックは読みも書きも排他される。別スクリプトが読んで別の場所へ書く競合を防ぎたい変数にだけ付ける。`strict { }`（ブロック修飾子）は廃止。
+- `strict var x = 0;`: その変数に触るブロックは読みも書きも排他される。別スクリプトが読んで別の場所へ書く競合を防ぎたい変数にだけ付ける。`strict { }`（ブロック修飾子）は廃止。
 - ブロック内の `var` はそのブロック専用。
 
 ```muton
@@ -171,15 +177,14 @@ unwarded stats { var hits = 0; var misses = 0; }
 ## import
 
 ```muton
-import muton.str;                       // 検索パス（リポジトリ直下の std/ など）
+import muton.str;                       // 検索パス（実行ファイルの親 → カレント → std/ → MUTON_PATH）
 import muton.str as s;                  // 別名
 use very.long.path as short;            // 静的別名
 ```
 
-- v0.1.3 のパーサーは `import 名前;` だけを受け付ける（`as`・ファイルパス・`use` は未実装）。
-- スクリプトファイルの取り込みは `import "パス"` ではなく `warding 名前 "./libs/my_util.mtn";`（または `unwarded`）。書いた位置で実行される。v0.2.0 で実装予定（ADR-015 5 章、#27）。
+- スクリプトファイルの取り込みは `import "パス"` ではなく `warding 名前 "./libs/my_util.mtn";`（または `unwarded`）。書いた位置で実行される（ADR-015 5 章）。
 - import はファイル直下にだけ書ける（ブロック内は構文エラー）。`use ... as` はどこでも書ける。
-- import は全体で 1 回だけロードされる静的ロード。対象は静的に決まり、実行前に検証される。書いた位置はロードのタイミングだけを決める（その位置に達したときにロード）。`muton_cli run` はリポジトリ直下で実行する（std/ の検索パスが相対）。
+- import は全体で 1 回だけロードされる静的ロード。対象は静的に決まり、実行前に検証される。書いた位置はロードのタイミングだけを決める（その位置に達したときにロード）。
 
 ## 標準ライブラリ早見
 
@@ -188,44 +193,37 @@ use very.long.path as short;            // 静的別名
 - `muton.array`: `map filter reduce(arr, init, f) sort_by(arr, key_fn) sort sort_by_desc sort_desc reverse each any all find map_indexed filter_indexed each_indexed enumerate`。`*_indexed` のコールバックは `f(i, x)`、`enumerate` は `[[0, v0], [1, v1], ...]`、`sort` / `sort_by` は昇順の安定ソート。
 - `muton.math`: `abs floor ceil round trunc sign sqrt pow min max clamp exp ln log10 sin cos ... gcd lcm factorial bit_not bit_and bit_or bit_xor sum mean median variance stddev min_all max_all dot`、定数 `PI E TAU`。
 - `muton.time`（UTC、固定長引数）: `now now_ms iso(ts) date(ts) parse_iso(s) make_date(y, m, d) make(y, m, d, h, mi, s) year month day hour minute second weekday weekday_name add_days add_hours add_secs diff_secs sleep_ms`。現在時刻は `muton.time:now >> muton.time:iso`。
-- `muton.fs`: `exists(path) is_file(path) is_dir(path) read(path) write(path, content) write_atomic(path, content) mkdir_all(path) list_dir(path) rename(from, to) remove(path) remove_dir_all(path)`。`list_dir` は名前順の array。`write_atomic` は途中で止まっても半端な内容を残さず、元のファイルの権限とシンボリックリンクを保つ。失敗は `e.code` が `io.not_found` `io.permission_denied` `io.already_exists` `io.error`。ロールバックでは取り消されない（ADR-019）。追記とバイナリの読み書きは無い。
+- `muton.fs`: `exists(path) is_file(path) is_dir(path) size(path) modified(path) read(path) read_bytes(path) write(path, content) append(path, content) write_atomic(path, content) mkdir_all(path) list_dir(path) rename(from, to) remove(path) remove_dir_all(path)`。`list_dir` は名前順の array。`write_atomic` は途中で止まっても半端な内容を残さず、元のファイルの権限とシンボリックリンクを保つ。失敗は `e.code` が `io.not_found` `io.permission_denied` `io.already_exists` `io.error`。ロールバックでは取り消されない（ADR-019）。`read` は UTF-8 のファイルだけ、それ以外は `read_bytes`（`byte[]` を返す）。`content` は `string` か `byte[]`。`modified` は UNIX 秒。
+- `muton.bytes`（v0.4.1）: `from_utf8(s) to_utf8(b) from_hex(s) to_hex(b) to_array(b) concat(a, b) slice(b, start, end)`。`to_utf8` は不正な UTF-8 で `value.invalid_utf8`。
+- `muton.compress`（v0.4.1、`byte[]` → `byte[]`）: `gzip gunzip zlib unzlib`。展開後の上限は 256 MiB で、`gunzip_with(b, max)` / `unzlib_with(b, max)` で変える。
+- `muton.csv`（v0.4.1）: `parse(text)` は行の配列（欄はすべて `string`）、`format(rows)`、`parse_with(text, d)` / `format_with(rows, d)` で区切り文字を変える。
+- `muton.random`（v0.4.1）: `uuid() integer(min, max) float()`。`integer` は両端を含む。シードは無い。
+- `muton.process`（v0.4.1、ADR-029）: `exit(code)`（0〜255）。そこまでの変更を確定してスクリプトを終える。`try` / `recover` では捕まらず、後に書いた `{ }` は動かない。取り消して止めるときは `bail`。
 - `muton.path`（v0.3.2、ファイルには触れない）: `join(base, child) join_all(array) parent file_name stem extension is_abs normalize`。該当する部分がなければ `""`。
-- `muton.http`（v0.3.0、ADR-023）: `get(url, ms) post(url, body, ms) request(method, url, body, ms)` は本文の string、`status(url, ms)` はステータスコードの integer を返す。`ms` は合計の期限（ミリ秒、省略不可）。`http://` だけ（`https://` は未対応）。失敗は `e.code` で分かる: 未送信 `net.unreachable` `net.connect_timeout`、結果不明 `net.timeout` `net.response_lost`、相手の失敗 `http.status`（非 2xx）、不正な URL・応答 `net.protocol_error`。
+- `muton.http`（v0.3.0、ADR-023）: `get(url, ms) post(url, body, ms) request(method, url, body, ms)` は本文の string、`request_with_headers(method, url, [["名前", "値"]], body, ms)`（v0.4.1）は任意のヘッダー付き、`status(url, ms)` はステータスコードの integer を返す。`ms` は合計の期限（ミリ秒、省略不可）。`http://` だけ（`https://` は未対応）。失敗は `e.code` で分かる: 未送信 `net.unreachable` `net.connect_timeout`、結果不明 `net.timeout` `net.response_lost`、相手の失敗 `http.status`（非 2xx）、不正な URL・応答 `net.protocol_error`。
 - `muton.net`（v0.3.1、ADR-024）: `within(ms, f)`。`muton.net:within(5000, func [url, body]() { return ext.curl:post(url, body); })` のように、渡した関数の中の通信をまとめて `ms` ミリ秒以内に制限する。超えると `net.timeout`。計算は打ち切らない。`timeout` 構文は無い。
 - `muton.env`（読み取り専用）: `get get_or has keys cwd os arch args pid`、`muton.env["PATH"]`。
 - `muton.json`: `obj:to_json`、`json >> obj:load_json`、`muton.json.NULL`、`muton.json:or_else(v, 代替)`、`muton.json:is_null(v)`。配列の中のオブジェクトは `o.rows[0].age` では読めず、`o.rows[0] >> r:load_json;` で読み直す。文字列として使うと JSON の文字列に見え、`to_json` ではオブジェクトのまま戻る（v0.3.2）。`:string` を付けるとただの文字列になる。`.` を含むキーは `o["a.b"]` で読む。宣言した型と違う値は `type.mismatch`（特例: JSON の整数は `float` のメンバーに入る。`load_json` だけ）、入れ子が 1,000 段を超えると `value.too_deep`。
+- `muton.toml` / `muton.yaml`（v0.4.1）: `obj:to_toml`、`text >> obj:load_toml`、`obj:to_yaml`、`text >> obj:load_yaml`。整数と小数を区別する（`rate: 1` は `float` のメンバーに入らない）。コメントは残らない。
 - メンバー名には型キーワードを使える（`o.string`、`o.array`。JSON のキーも読める）。`var string = 1;` のような宣言はできない。
 - `muton.serializable`: `obj:serialize` / `obj:serialize("binary")` / `obj:serialize("text", path)`、`obj:restore(data_or_path)`、`to_text to_binary save_text save_binary load`。
 - `muton.collection`、`muton.freezable`、`muton.streamable`: 上記の契約と補助関数。
 
-## v0.1.3 の既知不具合と回避策
+## 制限（v0.4.1）
 
-仕様どおりのコードでも v0.1.3 では期待どおり動かないものがあります。サンプルは仕様どおりに書き、動かないものは examples/llm/pending/ に分けています。
-
-| 症状 | 回避策（v0.1.3） |
-| :--- | :--- |
-| `{ }` ブロックの中の for / foreach / while、if 内の `var` 初期化、func 本体から外側の変数を参照すると `undefined variable`。修飾パス（`a.v`）だと書き込みが黙って消える | ループはトップレベルに置く |
-| for / while の中の `:push` がほとんどの実行で消える | 配列への追加は `foreach` の中で行う |
-| 並列ブロックから状態を書き換える func を呼ぶと更新が失われる | 並列ブロックの中から書き換え用の func を呼ばない |
-| 先に読むブロックと後で書くブロック（WAR）の順序が保証されない | 同じ変数を読むブロックと書くブロックを並べない |
-| バウンダリーを値として使う（関数の引数に渡す等）と `undefined variable` | 必要なフィールドを個別の引数で渡す |
-| バウンダリーの中の配列に `obj.xs:push(v)` できない（`is not an array`） | 配列はトップレベルの `var` に置く |
-| `:freeze` 後の書き込みが通ることがある（実行ごとに変わる） | `const` を使う |
-| システムエラーの `err.code` がすべて `"runtime.error"` | `err.code` は `"user.bailed"` と `"contract.violation"` の判定にだけ使う |
-| stdout がブロック終了まで溜められ、停止すると消える。失敗した try の中の stdout も消える（仕様では残る。ADR-019、#13） | 確実に残す出力は try の外か recover に書く。進捗は stderr |
-| bail のコードが終了コードにならない（常に 1） | 終了コードで状態を返さない |
-| 再帰 500 段前後でプロセスが落ちる。ループ上限 100 万回 | 深い再帰を避ける |
-| 整数オーバーフローが停止せずラップする | 大きな値の範囲を自分で確認する |
-| `import ... as`、`use ... as` が構文エラー | `import muton.str;` の形だけ使い、完全修飾名で呼ぶ |
+- `byte` 以外の要素型（`array<integer>`、`integer[]`）は書けない。
+- `https://` は `muton.http` では使えない（`v0.8.0` の予定）。
+- 再帰は 16,384 段まで（超えると停止。`recover` で受けられる）。ループの回数に上限は無い。
+- 構文の入れ子は 200 段、データの入れ子は 1,000 段まで。
+- `bail` と実行時エラーの終了コードは常に 1。ほかの値を返すには `muton.process:exit(code)` を使う。
 
 ## 関連ファイル
 
-- [examples/llm/](examples/llm/README.md): 慣用的なサンプル集（各 `.mtn` に期待出力 `.out` 付き。v0.1.3 で全件通過）
-- [examples/llm/pending/](examples/llm/pending/): 仕様どおりだが v0.1.3 では動かない書き方
+- [examples/llm/](examples/llm/README.md): 慣用的なサンプル集（各 `.mtn` に期待出力 `.out` 付き。v0.4.1 で全件通過）
 - [docs/llm/good-vs-bad.md](docs/llm/good-vs-bad.md): 良い例 / 悪い例の対比集
 - [docs/muton-script.md](docs/muton-script.md): 言語仕様
 - [docs/grammar.ebnf](docs/grammar.ebnf): 構文（EBNF）
 - [docs/mutonse.md](docs/mutonse.md): 実行環境仕様
-- [docs/design-decisions.md](docs/design-decisions.md): ADR-001〜016
+- [docs/design-decisions.md](docs/design-decisions.md): ADR-001〜029
 - [docs/stdlib.md](docs/stdlib.md): 標準ライブラリ
 - [docs/coding-style.md](docs/coding-style.md): 推奨スタイル

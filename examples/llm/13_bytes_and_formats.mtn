@@ -1,0 +1,37 @@
+// byte / byte[]、圧縮、CSV / TOML / YAML、終了コード（v0.4.1）
+//   - リテラルの特例は無い。1:byte、[1, 2]:byte[] と必ず明示して変換する。
+//   - string と byte[] は別物。muton.bytes:from_utf8 / to_utf8 で変換する。
+//   - byte 同士の演算は byte のまま。255 を超えうる計算は integer で行い、最後に :byte で戻す。
+import muton.io.console;
+import muton.bytes;
+import muton.compress;
+import muton.csv;
+import muton.toml;
+import muton.yaml;
+import muton.process;
+
+var mark:byte = 0xFF:byte;
+var data:byte[] = [1, 2, 3]:byte[];
+data:push(mark);
+stdout << data << " " << data:len << endl;
+
+var a = 200:byte;
+var b = 100:byte;
+var avg = ((a:integer + b:integer) / 2):byte;
+stdout << avg << endl;
+try { var over = a + b; } recover (err) { stdout << err.code << endl; }
+
+var text = "まとん" >> muton.bytes:from_utf8 >> muton.compress:gzip
+    >> muton.compress:gunzip >> muton.bytes:to_utf8;
+stdout << text << endl;
+
+// CSV の欄はすべて string なので、数として使うときは変換する
+var rows = muton.csv:parse("name,price\n\"apple, red\",120\n");
+stdout << rows[1][0] << " " << rows[1][1]:integer + 1 << endl;
+
+conf { var port = 80; }
+"port = 8080\n" >> conf:load_toml;
+stdout << conf:to_yaml;
+
+// 失敗ではない終わり方に、終了コードを付ける（それまでの変更は確定する）
+muton.process:exit(3);

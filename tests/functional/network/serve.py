@@ -8,6 +8,7 @@
   /trunc         応答の本文の途中で切断する
   /garbage       HTTP ではない応答
   /flaky         1・2 回目は切断し、3 回目に 200
+  /headers       受け取った X- で始まるヘッダーと Content-Type を返す
   /hits/<名前>   /<名前> が要求を受け取った回数
   /dead-port     接続を必ず拒否するポート番号
 """
@@ -63,6 +64,9 @@ def handle(conn):
 
             if path == "/ok" or (path == "/flaky" and count >= 3):
                 reply(conn, "ok")
+            elif path == "/headers":
+                lines = [l.decode() for l in head.split(b"\r\n")[1:]]
+                reply(conn, "|".join(sorted(l for l in lines if l.lower().startswith(("x-", "content-type")))))
             elif path == "/500":
                 reply(conn, "fail", "500 Internal Server Error")
             elif path == "/hang":

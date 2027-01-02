@@ -94,7 +94,7 @@ stdout << count;
 
 - **`var` 宣言**: 現在のブロック（メモリバウンダリー）上に新しい変数を作成する。
   - ブロック内で `var` 宣言した変数は `...<anonymous_object_id>.<var>` としてそのブロック固有の変数となる。
-  - **非 `null` 保証と初期化必須（[ADR-011](design-decisions.md)）**: 言語コアには `null` リテラル・`null` 型・Nullable 注釈（`T?`）・`?.` 演算子が存在しない。プリミティブ型は `integer`, `float`, `string`, `bool`, `array` の 5 種類に純化され、`var` / `const` / `define` の変数宣言では常に `= <初期値>` の指定が必須となる。代入は変数を宣言しないため、宣言されていない名前への `var` なし代入（`y = 3;`）は `name.undefined` で停止する（`v0.2.1`、ADR-020 4-3）。また、値を返さない `func` の戻り値を変数代入や式評価に使用すると Fail-Fast となる。
+  - **非 `null` 保証と初期化必須（[ADR-011](design-decisions.md)）**: 言語コアには `null` リテラル・`null` 型・Nullable 注釈（`T?`）・`?.` 演算子が存在しない。プリミティブ型は `integer`, `float`, `string`, `bool`, `array` と `byte`（`v0.4.1`、4.3）に限られ、`var` / `const` / `define` の変数宣言では常に `= <初期値>` の指定が必須となる。代入は変数を宣言しないため、宣言されていない名前への `var` なし代入（`y = 3;`）は `name.undefined` で停止する（`v0.2.1`、ADR-020 4-3）。また、値を返さない `func` の戻り値を変数代入や式評価に使用すると Fail-Fast となる。
   - 変数宣言（`var` / `const` / `define`）の初期化演算子は **`=` のみ** とし、ストリーム演算子（`<<` / `>>`）は宣言構文には適用されない（例: `var buff = stdin;` は可、`var buff << stdin;` は構文エラー）。
 - **外部参照の自動収集**: ブロック内で `var` 宣言されていない識別子・`import` 解決済みシンボル・完全修飾パスは、外側スコープや外部名前空間の既存オブジェクトを参照するものとみなし、コンパイラが自動的に `[in]`（書き込みがあれば `[out]` も）として収集する。
 
@@ -224,12 +224,12 @@ logger << "hello" << " " << "world";
 ## 4. 型システムと明示的型変換メッセージ（`:type`）
 
 - **Julia 方式の動的型付け ＋ 暗黙の型変換の完全禁止（Fail-Fast）**:
-  - プリミティブ型キーワード: `integer`（整数）, `float`（浮動小数点数）, `string`（文字列）, `bool`（真偽値）, `array`（配列）
+  - プリミティブ型キーワード: `integer`（整数）, `float`（浮動小数点数）, `string`（文字列）, `bool`（真偽値）, `array`（配列）, `byte`（0〜255 の整数、`v0.4.1`）。バイト列 `byte[]` は `array` の一種（4.3）
   - 通常は `var i = 0;` のように型を省略し、コンパイラが型推論を行って IR に `: integer` / `: float` 等を付与する。
   - **C 風前置キャスト（`(integer)x` / `(string)v` 等）は廃止**し、型変換はすべて明示的なメッセージ送信（`target:integer`, `target:string`, `val >> :integer` 等）に統一する。
   - **暗黙の型変換の禁止と数値昇格の例外**:
   - 変数宣言・引数・契約の `:T` では暗黙の型変換を一切禁止する（`var f:float = 1;` は Fail-Fast）。
-  - **四則演算と比較演算**では `integer` と `float` 間の数値昇格を許容する（例: `1 + 1.5 == 2.5`, `1 == 1.0` は `true`, `1 < 1.5` は `true`）。
+  - **四則演算と比較演算**では `integer` と `float` 間の数値昇格を許容する（例: `1 + 1.5 == 2.5`, `1 == 1.0` は `true`, `1 < 1.5` は `true`）。`byte` は、`byte` 同士なら `byte` のまま、ほかの数との間では `integer` として計算する（4.3）。
   - **JSON の復元（`load_json`）だけの特例**として、JSON の整数を `float` と宣言したメンバーに入れられる（[stdlib.md](stdlib.md) の `muton.json`、`v0.3.2`）。
   - **条件式・論理演算（`if` / `while` / `for` / `condition` / `!` / `&&` / `||`）は `bool` 型のみ厳格受理**とし、非 `bool` 値の暗黙 truthy 変換は Fail-Fast とする。`&&` / `||` は短絡評価（左辺で結果が確定した場合は右辺を評価しない）を行う。
 
@@ -259,6 +259,102 @@ var port = muton.env:get("PORT")
 - **暗黙の整形を行わない**: `" 123 ":integer` のように前後空白を含む文字列を勝手にトリムせずエラーとする（必要な場合は `muton.str:trim >> :integer` と明示する）。
 - **文字列から `:bool` への厳密パース**: `"true"` / `"false"` のみ受理し、それ以外の文字列（`"True"`, `" true "`, `"0"`, `""` 等）は Fail-Fast とする。
 - **情報欠落を伴う変換は Fail-Fast**: `3.9:integer` のように小数部を含む浮動小数点数から整数への変換は情報欠落を防ぐため Fail-Fast とする（小数部が 0 の `3.0:integer` のみ許容。切り捨て・丸めを行いたい場合は `3.9 >> muton.math:floor >> :integer` / `trunc` / `round` を明示する）。
+
+### 4.3 バイトとバイト列（`byte` / `byte[]` / `array<byte>` / `bytes`、`v0.4.1`）
+
+ファイルや通信の中身のような 8 ビットのデータを扱う型です（経緯と保存・通信の形式は [ADR-028](design-decisions.md)）。
+
+#### 型の名前
+
+| 書き方 | 意味 | 予約語 |
+| :--- | :--- | :--- |
+| `byte` | 0〜255 の整数 1 つ | 予約語。`var byte = 1;` は構文エラー（メンバー名 `o.byte` は可） |
+| `byte[]` | `byte` を並べたバイト列。**正式な表記**で、エラー文などの型名もこれに揃える | — |
+| `array<byte>` | `byte[]` と完全に同じ型。型を宣言する場所だけで書ける | — |
+| `bytes` | `byte[]` と完全に同じ型の別名 | 予約語ではない。型を書く場所でだけ型名として読み、ほかの場所では普通の名前。`var bytes:bytes = []:bytes;` も書ける |
+
+- `byte` と `byte[]` は別の型。`byte[]` / `array<byte>` / `bytes` は 1 つの型の 3 通りの書き方で、どれで宣言しても混ぜて使える。
+- 要素の型を書けるのは `byte` だけ。`integer[]` や `array<integer>` は構文エラーになるので、`array` を使う。`integers` のような別名もない。
+- どの書き方も、変数・メンバー・引数・戻り値・契約の型として書ける。
+- 変換として書けるのは `x:byte`、`x:byte[]`、`x:bytes`。`x:array<byte>` は比較の `<` と紛らわしいため構文エラーになる。`bytes` は普通の名前でもあるので、`func bytes<T>` を自分で定義した場合の `x:bytes` はその `func` を呼ぶ。`x:byte[]` は必ず変換になる。
+
+#### 作り方（必ず明示して変換する）
+
+```mutons
+var code:byte = 1:byte;
+var mask = 0xFF:byte;                                  // 16 進・2 進・8 進も同じ
+var head:byte[] = [0x89, 0x50, 0x4E, 0x47]:byte[];     // 要素ごとに変換する
+var empty:bytes = []:bytes;
+
+var c:byte = 3;            // エラー: 3 は integer（type.mismatch）
+var b:byte[] = [1, 2];     // エラー: [1, 2] は普通の array（type.mismatch）
+var d = 300:byte;          // 構文エラー: 実行する前に止まる
+```
+
+| 変換元 | `:byte` | `:byte[]` / `:bytes` |
+| :--- | :--- | :--- |
+| `integer` | 0〜255 なら可。外れたら `value.out_of_range` | 不可 |
+| `float` | 小数部が 0 で 0〜255 なら可（`3.0:byte`）。小数部があれば `type.mismatch` | 不可 |
+| `array` | 不可 | 全要素が `:byte` に変換できれば可。1 つでも失敗すれば全体が失敗し、`element [1]: ...` と位置を示す |
+| `string` | 不可。数字なら `"65":integer:byte` | 不可。`muton.bytes:from_utf8` を使う |
+| `bool` | 不可 | 不可 |
+
+- **直接書いた整数は実行前に検査する。** `300:byte` と `[1, 300]:byte[]` は構文エラーになり、ファイルは 1 行も実行しない。変数や計算結果は、実行したときに検査する。
+- **`:type` は四則演算より先に結び付く。** `a + b:byte` は `a + (b:byte)`。計算の結果を変換するときは `(a + b):byte` と括弧を付ける。`-1:byte` は `-(1:byte)` なのでエラーになる。
+- **`byte[]` と `string` は別物。** 文字コードを決めないと変換できないため、必ず関数で変換する。文字（ASCII コード）から `byte` を作る書き方はない。
+
+```mutons
+import muton.bytes;
+var raw = "あ" >> muton.bytes:from_utf8;     // [227, 129, 130]
+var text = raw >> muton.bytes:to_utf8;        // "あ"。UTF-8 として正しくなければ value.invalid_utf8
+```
+
+- **戻す変換**: `b:integer`、`b:float`、`b:string`（10 進の文字列）、`b:bool`（0 だけが `false`）。`byte[]` を普通の整数の配列にするには `muton.bytes:to_array`、16 進の文字列にするには `muton.bytes:to_hex`。
+
+#### 演算と比較
+
+| 組み合わせ | 結果 | 例 |
+| :--- | :--- | :--- |
+| `byte` と `byte` | `byte`。0〜255 を外れたら `math.overflow` で停止 | `200:byte + 50:byte` は `250`。`200:byte + 100:byte` は停止 |
+| `byte` と `integer` | `integer` | `200:byte + 100` は `300` |
+| `byte` と `float` | `float` | `200:byte + 1.5` は `201.5` |
+| 比較（`==` `<` など） | 数として比べる | `65:byte == 65` は `true`。`65:byte == "65"` は `false` |
+
+- 対象は `+` `-` `*` `/` `%` `<<<` `>>>`。切り捨てて続けることはない（`1:byte <<< 8:byte` も停止）。停止は `recover` で受けられる。
+- 255 を超えうる計算は `integer` で行い、最後に変換する。
+
+```mutons
+var avg = ((a:integer + b) / 2):byte;
+c += 1:byte;     // 可。255 のときは math.overflow
+c += 1;          // エラー: 結果が integer になり、byte の変数に入らない
+```
+
+- 下位 8 ビットだけを残すときは `muton.math:bit_and(n, 0xFF):byte` と書く。
+- 条件には使えない（`if (c)` はエラー。`if (c != 0)` と書く）。
+- `switch` の対象が `byte` のとき、`case 65:` の整数は 0〜255 の値として比べる。範囲外のラベルは `value.out_of_range`。
+
+#### `byte[]` の操作
+
+| 操作 | 動作 |
+| :--- | :--- |
+| `b[0]` | 要素を `byte` で返す。範囲外はエラー。添字には `byte` も使える |
+| `foreach (var x in b)` | `x` は `byte` |
+| `b:len` / `b:count` | バイト数 |
+| `b:push(7:byte)` | 末尾に足す。`byte` 以外は `type.mismatch` |
+| `b == other` | 要素ごとに比べる。同じ並びの普通の配列とも `true` になる |
+| 連結・切り出し | `muton.bytes:concat(a, b)` / `muton.bytes:slice(b, start, end)`。`+` と添字への代入は、普通の配列と同じく無い |
+
+- **`array` との関係**: `byte[]` は `array` を求める場所にそのまま渡せる。渡した先でも `byte[]` のままなので、`byte` 以外は `:push` できない。逆に、普通の `array` は `:byte[]` で変換しないと `byte[]` を求める場所に渡せない。
+- `muton.array` の `filter`・`filter_indexed`・`reverse`・`sort` 系は `byte[]` を返す。`map`・`map_indexed`・`enumerate` は普通の `array` を返す。
+- 値渡しの規則はほかの型と同じ。`var y = b;` のあとで `y` に足しても `b` は変わらない。
+- メモリは 1 要素 1 バイト（普通の `array` は 1 要素 16 バイト）。
+
+#### 表示・保存・通信
+
+- 出力は 10 進の数。`stdout << head;` は `[137, 80, 78, 71]` と表示する。生のバイト列を標準出力へ流す機能はない。
+- JSON・TOML・YAML へは数と数の配列として書き出す。読み戻すと `integer` と普通の `array` になるので、`byte` / `byte[]` と宣言したメンバーへ直接読み込むと `type.mismatch` になる。
+- 状態ファイル（`--state`）、`:serialize` / `:restore`、エンジン間の通信では、型を保ったまま往復する。`v0.4.0` 以前のエンジンには送らない。
+- ファイルの読み書きは `muton.fs:read_bytes(path)` と `muton.fs:write(path, b)`（`append`・`write_atomic` も可）。圧縮は `muton.compress`（[stdlib.md](stdlib.md)）。
 
 ---
 

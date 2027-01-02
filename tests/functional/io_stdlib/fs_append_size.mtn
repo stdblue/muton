@@ -1,0 +1,13 @@
+// 目的: muton.fs の追記・サイズ・更新時刻。別々の {} からの追記は、書いた順に並ぶ
+// 状態: PASS（v0.4.1）
+import muton.fs;
+import muton.time;
+const FILE = "target/muton-tests-append.txt";
+muton.fs:append(FILE, "1\n");
+{ muton.fs:append(FILE, "2\n"); }
+{ muton.fs:append(FILE, "3あ\n"); }
+stdout << muton.fs:read(FILE) << muton.fs:size(FILE) << "\n";
+var age = muton.time:now() - muton.fs:modified(FILE);
+stdout << (age >= 0 && age < 60) << "\n";
+try { muton.fs:size("target"); } recover (x) { stdout << x.code << "\n"; }
+try { muton.fs:modified("target/muton-tests-none"); } recover (x) { stdout << x.code << "\n"; }

@@ -1,0 +1,16 @@
+// 目的: byte[] / array<byte> / bytes は同じ型。bytes は予約語ではなく、普通の名前としても使える（ADR-028）
+// 状態: PASS（v0.4.1）
+import muton.bytes;
+contract Blob { var body:bytes; func first:byte; }
+warding box : Blob { var body:array<byte> = [5, 6]:byte[]; func first:byte { return body[0]; } }
+func same(x:array<byte>, y:bytes):byte[] { return x; }
+func bytes<T> { return "自分の func"; }
+
+var bytes:bytes= []:byte[];
+var closed:array<byte>= [1]:byte[];
+bytes:push(1:byte);
+stdout << same(bytes, closed) << box:first() << " " << (bytes == closed) << "\n";
+box.bytes = 3;
+stdout << box.bytes << " " << bytes:bytes << " " << closed:byte[] << "\n";
+try { box.body = [1]; } recover (x) { stdout << x.code << "\n"; }
+try { bytes = 1; } recover (x) { stdout << x.code << "\n"; }

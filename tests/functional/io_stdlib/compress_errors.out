@@ -1,0 +1,9 @@
+truetrue 5000
+上限: value.out_of_range
+zlib の上限: value.out_of_range
+途中で切れた: value.invalid_format
+空: value.invalid_format
+余分なデータ: value.invalid_format
+形式違い: value.invalid_format
+文字列: type.mismatch
+[1, 2]

@@ -1,0 +1,23 @@
+// 目的: 0〜255 のすべてのバイトを、ファイル・gzip・zlib・:serialize で変えずに往復する（ADR-028）
+// 状態: PASS（v0.4.1）
+import muton.fs;
+import muton.compress;
+const FILE = "target/muton-tests-bytes.bin";
+var all = []:byte[];
+for (var i = 0; i < 256; i += 1) { all:push(i:byte); }
+muton.fs:write(FILE, all);
+muton.fs:append(FILE, [0, 255]:byte[]);
+var back = muton.fs:read_bytes(FILE);
+stdout << back:len << " " << muton.fs:size(FILE) << " " << back[256] << " " << back[257] << "\n";
+muton.fs:write_atomic(FILE, all);
+stdout << (muton.fs:read_bytes(FILE) == all) << "\n";
+try { muton.fs:read(FILE); } recover (x) { stdout << x.code << "\n"; }
+
+stdout << (all >> muton.compress:gzip >> muton.compress:gunzip) == all << "\n";
+stdout << (all >> muton.compress:zlib >> muton.compress:unzlib) == all << "\n";
+
+warding box { var data:byte[] = []:byte[]; var one:byte = 0:byte; }
+box.data = all; box.one = 9:byte;
+var text = box:serialize; var binary = box:serialize("binary");
+box.data = []:byte[]; box:restore(text); stdout << (box.data == all) << box.one << "\n";
+box.data = []:byte[]; box:restore(binary); stdout << (box.data == all) << box.one << "\n";

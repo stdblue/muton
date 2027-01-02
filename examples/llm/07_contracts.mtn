@@ -6,7 +6,6 @@
 //     といった操作は err.code == "contract.violation" で拒否される。
 //   - `func f<T : 契約>` でジェネリック関数の受け手を制約できる。
 //   - Streamable 契約（func write(v)）を満たすと `<<` と `>>` の受け手になれる。
-// v0.1.3: 期待どおり動作
 import muton.io.console;
 import muton.str;
 import muton.streamable;

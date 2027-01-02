@@ -1,0 +1,19 @@
+// 目的: 壊れたデータと、展開後に大きくなりすぎるデータを拒否する
+// 状態: PASS（v0.4.1）
+import muton.bytes;
+import muton.compress;
+func e(name, f) { try { f(); stdout << name << ": 止まらない\n"; } recover (x) { stdout << name << ": " << x.code << "\n"; } }
+var data = []:byte[];
+for (var i = 0; i < 5000; i += 1) { data:push(65:byte); }
+var gz = muton.compress:gzip(data);
+var zl = muton.compress:zlib(data);
+stdout << (gz:len < 100) << (zl:len < 100) << " " << muton.compress:gunzip_with(gz, 5000):len << "\n";
+e("上限", func [gz]() { muton.compress:gunzip_with(gz, 4999); });
+e("zlib の上限", func [zl]() { muton.compress:unzlib_with(zl, 4999); });
+e("途中で切れた", func [gz]() { muton.compress:gunzip(muton.bytes:slice(gz, 0, gz:len - 4)); });
+e("空", func []() { muton.compress:gunzip([]:byte[]); });
+e("余分なデータ", func [zl]() { muton.compress:unzlib(muton.bytes:concat(zl, [1]:byte[])); });
+e("形式違い", func [zl]() { muton.compress:gunzip(zl); });
+e("文字列", func []() { muton.compress:gzip("abc"); });
+var two = muton.bytes:concat(muton.compress:gzip([1]:byte[]), muton.compress:gzip([2]:byte[]));
+stdout << muton.compress:gunzip(two) << "\n";

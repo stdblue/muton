@@ -19,6 +19,8 @@ enum BlockOutcome {
     Committed,
     /// Failed, or never ran because a block it depends on did not commit.
     NotCommitted,
+    /// Committed, and then ended the script with `muton.process:exit` (ADR-029).
+    Exited,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,8 @@ pub struct ScheduleResult {
     pub attached_changes: Vec<(String, Value)>,
     pub attached_deletes: Vec<String>,
     pub attached_freezes: Vec<(String, bool)>,
+    /// Set when a block called `muton.process:exit` (ADR-029).
+    pub exit_code: Option<i64>,
     /// Unrecovered errors in source order. The changes above were committed regardless (ADR-025).
     pub errors: Vec<RuntimeError>,
 }
@@ -458,6 +462,7 @@ pub fn run_program_with_origin(
             attached_changes: all_attached,
             attached_deletes: Vec::new(),
             attached_freezes: Vec::new(),
+            exit_code: None,
             errors: Vec::new(),
         });
     }
@@ -465,6 +470,7 @@ pub fn run_program_with_origin(
     // ADR-025: a failure reaches the block itself and the blocks waiting for it, nothing else.
     let outcomes = Arc::new((Mutex::new(vec![None::<BlockOutcome>; n]), Condvar::new()));
     let block_errors: Arc<Mutex<Vec<Option<RuntimeError>>>> = Arc::new(Mutex::new(vec![None; n]));
+    let block_exits: Mutex<Vec<Option<i64>>> = Mutex::new(vec![None; n]);
     let block_stdouts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
     let block_stderrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); n]));
     let block_anons: Arc<Mutex<Vec<Option<(String, Value)>>>> =
@@ -492,6 +498,7 @@ pub fn run_program_with_origin(
         for block in &ir.blocks {
             let outcomes = Arc::clone(&outcomes);
             let block_errors = Arc::clone(&block_errors);
+            let block_exits = &block_exits;
             let block_stdouts = Arc::clone(&block_stdouts);
             let block_stderrs = Arc::clone(&block_stderrs);
             let block_anons = Arc::clone(&block_anons);
@@ -517,7 +524,7 @@ pub fn run_program_with_origin(
                     if block
                         .depends_on
                         .iter()
-                        .any(|&d| seen[d] == Some(BlockOutcome::NotCommitted))
+                        .any(|&d| matches!(seen[d], Some(BlockOutcome::NotCommitted | BlockOutcome::Exited)))
                     {
                         seen[block.id] = Some(BlockOutcome::NotCommitted);
                         cvar.notify_all();
@@ -652,7 +659,19 @@ pub fn run_program_with_origin(
                             let mut fr = block_freezes.lock().expect("freezes mutex poisoned");
                             fr[block.id] = freeze_diffs;
                         }
-                        if !res.new_module_funcs.is_empty()
+                        let types_changed = {
+                            let known = cached_funcs.read().expect("cached_funcs poisoned");
+                            res.new_types.iter().any(|(p, t)| {
+                                let old = known.member_type_constraints.get(p);
+                                if t == crate::executor::ANY_TYPE {
+                                    old.is_some()
+                                } else {
+                                    old != Some(t)
+                                }
+                            })
+                        };
+                        if types_changed
+                            || !res.new_module_funcs.is_empty()
                             || !res.new_module_func_origins.is_empty()
                             || !res.new_loaded_includes.is_empty()
                         {
@@ -660,6 +679,13 @@ pub fn run_program_with_origin(
                             reg.module_funcs.extend(res.new_module_funcs);
                             reg.module_func_origins.extend(res.new_module_func_origins);
                             reg.loaded_includes.extend(res.new_loaded_includes);
+                            for (p, t) in res.new_types {
+                                if t == crate::executor::ANY_TYPE {
+                                    reg.member_type_constraints.remove(&p);
+                                } else {
+                                    reg.member_type_constraints.insert(p, t);
+                                }
+                            }
                             let refreshed = Arc::new(reg.clone());
                             let roots = Arc::new(reg.engine_roots.clone());
                             drop(reg);
@@ -676,7 +702,12 @@ pub fn run_program_with_origin(
                             let mut errs = block_stderrs.lock().expect("stderr mutex poisoned");
                             errs[block.id] = res.stderr;
                         }
-                        BlockOutcome::Committed
+                        if res.exit_code.is_some() {
+                            block_exits.lock().expect("exits mutex poisoned")[block.id] = res.exit_code;
+                            BlockOutcome::Exited
+                        } else {
+                            BlockOutcome::Committed
+                        }
                     }
                     Err(err) => {
                         // Fail-fast: discard clone without attaching ("よく止まる、すぐ直る")
@@ -702,6 +733,12 @@ pub fn run_program_with_origin(
         .iter_mut()
         .filter_map(Option::take)
         .collect();
+
+    let exit_code = block_exits
+        .lock()
+        .expect("exits mutex poisoned")
+        .iter()
+        .find_map(|c| *c);
 
     let combined_stdout = block_stdouts
         .lock()
@@ -745,6 +782,7 @@ pub fn run_program_with_origin(
         attached_changes: all_attached,
         attached_deletes: all_deleted,
         attached_freezes: all_freezes,
+        exit_code,
         errors,
     })
 }
@@ -810,6 +848,8 @@ fn placeholder_for(explicit: Option<&str>, inferred: &muton_lang::ir::InferredTy
         "bool" => Some(Value::Bool(false)),
         "array" => Some(Value::array(Vec::new())),
         "integer" => Some(Value::Int(0)),
+        "byte" => Some(Value::Byte(0)),
+        "byte[]" => Some(Value::bytes(Vec::new())),
         _ => None,
     };
     if let Some(v) = explicit.and_then(by_name) {
@@ -820,6 +860,8 @@ fn placeholder_for(explicit: Option<&str>, inferred: &muton_lang::ir::InferredTy
         InferredType::String => Value::str(String::new()),
         InferredType::Bool => Value::Bool(false),
         InferredType::Array => Value::array(Vec::new()),
+        InferredType::Byte => Value::Byte(0),
+        InferredType::Bytes => Value::bytes(Vec::new()),
         _ => Value::Int(0),
     }
 }

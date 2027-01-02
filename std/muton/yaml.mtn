@@ -1,0 +1,13 @@
+// muton standard YAML library (`import muton.yaml;`)
+//
+// Works like `muton.json`: an object is written as YAML text, and YAML text is loaded into an object.
+
+import muton.serializable;
+
+public func to_yaml<T : Serializable> {
+    return muton.yaml:from_text(T:serialize);
+}
+
+public func load_yaml<T : Serializable>(yaml_str) {
+    return T:restore(muton.yaml:to_text(yaml_str));
+}

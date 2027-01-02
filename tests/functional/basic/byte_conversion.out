@@ -1,0 +1,14 @@
+255 5 3 65 200
+7 7.5 7! falsetrue
+整数をそのまま: type.mismatch
+16進をそのまま: type.mismatch
+byte から integer: type.mismatch
+配列をそのまま: type.mismatch
+範囲外: value.out_of_range
+負: value.out_of_range
+小数: type.mismatch
+真偽値: type.mismatch
+文字列: type.mismatch
+文字列を byte[]: type.mismatch
+整数を byte[]: type.mismatch
+value.out_of_range element [1]: 300 does not fit in a byte (0 to 255)

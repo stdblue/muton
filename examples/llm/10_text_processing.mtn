@@ -8,8 +8,6 @@
 //   - 正規表現は muton.str:match / replace_re / split_re / find_all / captures。
 //   - 文字列は文字単位（バイトではない）で扱われる。
 //   - 配列への追加は `xs:push(v)`。配列同士の `+` は無い。
-// v0.1.3: 期待どおり動作（foreach 内の :push は反映される。for / while 内の :push は
-//         消える既知不具合があるので、行の収集は foreach で書く）
 import muton.io.console;
 import muton.str;
 

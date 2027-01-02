@@ -1,0 +1,8 @@
+// 目的: ファイル直下の型宣言は、別の {} や func からの代入でも検査される
+// 状態: PASS（v0.4.1）。v0.4.0 までは黙って別の型が入った
+var n:integer = 1;
+func put(v) { n = v; }
+{ try { n = "x"; } recover (e) { stdout << e.code << "\n"; } }
+{ try { put(1.5); } recover (e) { stdout << e.code << "\n"; } }
+{ n = 2; }
+stdout << n << "\n";

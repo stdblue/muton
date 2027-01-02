@@ -4,6 +4,7 @@
 
 mod admin_ls;
 pub mod auth;
+pub(crate) mod codec;
 pub mod config;
 pub mod event_log;
 pub mod executor;
@@ -103,6 +104,8 @@ pub struct RunOutput {
     pub executed_blocks: usize,
     pub ir: IrProgram,
     pub anonymous_result: Option<(String, Value)>,
+    /// Set when the script ended itself with `muton.process:exit(code)` (ADR-029).
+    pub exit_code: Option<i64>,
 }
 
 /// Core muton script engine instance holding an Object Graph, Lock Manager, and Mesh peers.
@@ -127,7 +130,7 @@ pub struct Engine {
     state_file: RwLock<Option<PathBuf>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_done: AtomicBool,
-    logger: event_log::EventLogger,
+    logger: Arc<event_log::EventLogger>,
 }
 
 impl Engine {
@@ -211,7 +214,7 @@ impl Engine {
             state_file: RwLock::new(None),
             shutdown_tx: watch::channel(false).0,
             shutdown_done: AtomicBool::new(false),
-            logger: event_log::EventLogger::new(event_log::LogLevel::Info),
+            logger: Arc::new(event_log::EventLogger::new(event_log::LogLevel::Info)),
         }
     }
 
@@ -610,6 +613,7 @@ impl Engine {
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
+            exit_code: res.exit_code,
         })
     }
 
@@ -705,6 +709,7 @@ impl Engine {
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
+            exit_code: res.exit_code,
         })
     }
 
@@ -2124,8 +2129,10 @@ impl Engine {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 for (endpoint, remote_path, val, hlc, is_delete, freeze_op) in remote_pushes {
                     let sender = self.id.clone();
+                    let has_bytes = val.as_ref().is_some_and(Value::has_bytes);
+                    let (log, described) = (Arc::clone(&self.logger), remote_path.clone());
                     handle.spawn(async move {
-                        let _ = mesh::push_remote_put(
+                        let pushed = mesh::push_remote_put(
                             endpoint,
                             sender,
                             remote_path,
@@ -2136,6 +2143,10 @@ impl Engine {
                             freeze_op,
                         )
                         .await;
+                        // An older peer never gets bytes, however often they are sent (ADR-028).
+                        if let (Err(e), true) = (pushed, has_bytes) {
+                            log.log(event_log::LogLevel::Warn, "mesh", format!("'{described}' was not sent: {e}"));
+                        }
                     });
                 }
             }
@@ -2253,6 +2264,11 @@ impl Engine {
             .write()
             .expect("object graph poisoned")
             .set_max_history(max_history);
+    }
+
+    /// Whether there is any state worth saving (values, or a history of changes).
+    pub fn has_state(&self) -> bool {
+        !self.graph.read().expect("object graph poisoned").is_pristine()
     }
 
     /// Number of distinct paths currently holding a lock (for leak diagnostics).
@@ -2395,6 +2411,11 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.env"
             | "muton.http"
             | "muton.net"
+            | "muton.process"
+            | "muton.random"
+            | "muton.csv"
+            | "muton.bytes"
+            | "muton.compress"
     )
 }
 
@@ -7547,5 +7568,117 @@ try {
         assert_eq!(engine.history_len(), 1);
         assert_eq!(engine.read("mutonse.local.bank.balance"), None);
         assert_eq!(engine.active_lock_count(), 0);
+    }
+
+    #[test]
+    fn v041_bytes_keep_every_value_in_serialized_data_and_state_files() {
+        let all: Vec<u8> = (0..=255).collect();
+        let vals = [
+            ("a".to_string(), Value::bytes(all.clone())),
+            ("b".to_string(), Value::Byte(255)),
+            ("c".to_string(), Value::array(vec![Value::bytes(vec![]), Value::Byte(0), Value::Int(1)])),
+        ];
+        let text = serializer::encode_text(&vals);
+        assert_eq!(serializer::decode_text(&text).unwrap(), vals);
+        let binary = serializer::encode_binary("x", &vals);
+        assert!(binary.starts_with(serializer::BINARY_MAGIC_BYTES));
+        assert_eq!(serializer::decode_binary(&binary).unwrap(), vals);
+        let hex = serializer::encode_binary_hex("x", &vals);
+        assert_eq!(serializer::decode_binary_hex(&hex).unwrap(), vals);
+        // Data without bytes stays readable by older versions.
+        let plain = serializer::encode_binary("x", &[("n".to_string(), Value::Int(1))]);
+        assert!(plain.starts_with(serializer::BINARY_MAGIC));
+        for bad in ["x=x:\"0\"", "x=x:\"0g\"", "x=x:\"00", "x=y:256", "x=y:-1"] {
+            let text = format!("{}\n{bad}\n", serializer::TEXT_HEADER);
+            assert!(serializer::decode_text(&text).is_err(), "{bad}");
+        }
+
+        let path = std::env::temp_dir().join(format!("muton-bytes-{}.bin", Engine::generate_id()));
+        let engine = Engine::spawn();
+        engine
+            .run_source("warding box { public var data:byte[] = [0, 127, 255]:byte[]; public var one:byte = 9:byte; }")
+            .unwrap();
+        engine.save_state(&path).unwrap();
+        let again = Engine::spawn();
+        again.load_state(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let find = |leaf: &str| {
+            again
+                .public_snapshot("")
+                .into_iter()
+                .find(|(p, _)| p.ends_with(leaf))
+                .map(|(_, v)| v)
+        };
+        assert_eq!(find("box.data"), Some(Value::bytes(vec![0, 127, 255])));
+        assert_eq!(find("box.one"), Some(Value::Byte(9)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v041_bytes_cross_the_mesh_and_are_withheld_from_older_versions() {
+        let a = Arc::new(Engine::spawn());
+        let b = Arc::new(Engine::spawn());
+        a.run_source(
+            r#"
+            public shared.space {
+                public var data = [1, 255]:byte[];
+                public var count = 1;
+                public func last(x) { return x[x:len - 1]; }
+            }
+            "#,
+        )
+        .unwrap();
+        let (addr, _srv) = a.serve_grpc("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = format!("http://{addr}");
+        b.connect_peer(&endpoint).await.unwrap();
+        let mounted = format!("mutonse.{}.shared.space.data", a.id);
+        assert_eq!(b.read(&mounted), Some(Value::bytes(vec![1, 255])));
+
+        // Writing to the mounted object reaches the owner.
+        let b2 = Arc::clone(&b);
+        let src = format!("{{ {mounted} = [0, 7]:byte[]; }}");
+        tokio::task::spawn_blocking(move || b2.run_source(&src).unwrap()).await.unwrap();
+        for _ in 0..100 {
+            if a.read(&mounted) == Some(Value::bytes(vec![0, 7])) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(a.read(&mounted), Some(Value::bytes(vec![0, 7])));
+
+        let called = mesh::call_remote_message(
+            endpoint.clone(),
+            b.id.clone(),
+            "shared.space".to_string(),
+            "last".to_string(),
+            vec![Value::bytes(vec![3, 4])],
+        )
+        .await
+        .unwrap();
+        assert_eq!(called, Value::Byte(4));
+
+        // Versions before 0.4.1 do not send the metadata that says they read bytes.
+        let mut old = pb::mutonse_mesh_client::MutonseMeshClient::connect(endpoint).await.unwrap();
+        let snap = old
+            .get_public_objects(pb::GetPublicRequest { namespace_prefix: String::new() })
+            .await
+            .unwrap()
+            .into_inner();
+        let paths: Vec<&str> = snap.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("space.count")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("space.data")), "{paths:?}");
+        let answer = old
+            .call_message(pb::CallMessageRequest {
+                sender_engine_id: "old".to_string(),
+                target_path: "shared.space".to_string(),
+                selector: "last".to_string(),
+                args: vec![mesh::value_to_proto(&Value::bytes(vec![3, 4]))],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!answer.ok);
+        assert!(answer.error.contains("v0.4.1"), "{}", answer.error);
+        // A kind of value from a later version is an error, not an empty value.
+        assert!(mesh::proto_to_value(&pb::ValueProto { kind: None }).is_err());
     }
 }
