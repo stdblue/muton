@@ -1,0 +1,6 @@
+// 目的: ループの中の const は周回ごとに新しい定数になり、ループが終われば名前が空くこと。周回の中では書き換えられないこと
+// 状態: PASS（v0.4.0）
+var i = 0;
+loop { const J = i * 10; stdout << J << endl; i = i + 1; if (i > 2) { break; } }
+loop { const J = "again"; stdout << J << endl; break; }
+try { loop { const J = 1; J = 2; break; } } recover (err) { stdout << err.code << endl; }

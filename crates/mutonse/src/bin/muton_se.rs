@@ -306,10 +306,14 @@ async fn run() {
                 );
             }
             Ok(_) => {}
-            Err(err) => eprintln!(
-                "warning: failed to restore state from '{}': {err}",
-                sf.display()
-            ),
+            // ADR-026: running without the saved funcs and consts would leave the state unguarded.
+            Err(err) => {
+                eprintln!(
+                    "error: failed to restore state from '{}': {err}\n  hint: the file was not changed; start empty with '--no-state'",
+                    sf.display()
+                );
+                process::exit(1);
+            }
         }
     }
 
@@ -343,6 +347,15 @@ async fn run() {
         }
         return;
     }
+
+    // Listen before the engine is announced, so that an early stop request is not lost.
+    let stop_signal = match stop_signal() {
+        Ok(signal) => signal,
+        Err(err) => {
+            eprintln!("error: failed to listen for stop signals: {err}");
+            process::exit(1);
+        }
+    };
 
     // Permanent server mode: expose over gRPC (default: `pipe://muton_se_<id>`) and wait for Ctrl+C.
     let listen_target = cfg
@@ -381,20 +394,55 @@ async fn run() {
     println!("Press Ctrl+C or run 'muton_cli stop {}' to stop.", engine.id);
 
     tokio::select! {
-        res = tokio::signal::ctrl_c() => {
-            if let Err(err) = res {
-                eprintln!("warning: failed to listen for Ctrl+C: {err}");
-            }
-            engine.request_shutdown();
-        }
+        _ = stop_signal => engine.request_shutdown(),
         _ = engine.wait_for_shutdown() => {}
     }
 
     println!("\nmuton_se: shutting down...");
     // Wait briefly for in-flight RPCs (including the :shutdown response) to drain cleanly.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_handle).await;
-    engine.graceful_shutdown().await;
-    if let Some(ref sf) = resolved_state_file {
-        println!("muton_se: state saved to {}", sf.display());
+    let saved = engine.graceful_shutdown().await;
+    match (saved, &resolved_state_file) {
+        (Err(err), _) => {
+            eprintln!("error: {err}");
+            process::exit(1);
+        }
+        (Ok(()), Some(sf)) => println!("muton_se: state saved to {}", sf.display()),
+        (Ok(()), None) => {}
     }
+    // The state is saved. Do not wait for scripts that are still running: they may never end.
+    process::exit(0);
+}
+
+/// Completes when the process is asked to stop: Ctrl+C, and SIGTERM (`kill`, systemd, containers).
+#[cfg(unix)]
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+/// Completes when the process is asked to stop: Ctrl+C, Ctrl+Break, closing the console window,
+/// and system shutdown.
+#[cfg(windows)]
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::windows;
+    let mut ctrl_c = windows::ctrl_c()?;
+    let mut ctrl_break = windows::ctrl_break()?;
+    let mut ctrl_close = windows::ctrl_close()?;
+    let mut ctrl_shutdown = windows::ctrl_shutdown()?;
+    Ok(async move {
+        tokio::select! {
+            _ = ctrl_c.recv() => {}
+            _ = ctrl_break.recv() => {}
+            _ = ctrl_close.recv() => {}
+            _ = ctrl_shutdown.recv() => {}
+        }
+    })
 }

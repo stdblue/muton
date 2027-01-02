@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
 use muton_lang::ast::{Expr, ExprKind, Literal, UnaryOp, Visibility};
-use muton_lang::ir::{IrBlock, IrProgram, LockMode, LockTarget};
+use muton_lang::ir::{IrBlock, IrProgram, IrVarDecl, LockMode, LockTarget};
 
 use crate::executor::{FuncRegistry, RuntimeError};
 use crate::jit::{execute_block_with_mode, ExecutionMode};
@@ -47,6 +47,52 @@ pub fn run_program(
     run_program_with_origin(ir, graph, locks, funcs, stdio, mode, anon_counter, None)
 }
 
+/// Value of a member initializer that is known without running anything.
+fn static_init_value(v: &IrVarDecl) -> Option<Value> {
+    v.init_expr.as_ref().and_then(eval_const_init_expr).or_else(|| {
+        v.init_literal.as_ref().map(|lit| match lit {
+            Literal::Int(n) => Value::Int(*n),
+            Literal::Float(f) => Value::Float(*f),
+            Literal::String(s) => Value::str(s.clone()),
+            Literal::Bool(b) => Value::Bool(*b),
+        })
+    })
+}
+
+/// A member that exists already keeps its value when its boundary is declared again. Reject the
+/// declaration if that value cannot be what it says: a const of another value, or another type
+/// (ADR-026 2.5). Checked before anything is registered.
+fn check_redeclared_members(ir: &IrProgram, graph: &ObjectGraph) -> Result<(), RuntimeError> {
+    for m in &ir.modules {
+        let runs_statements = m
+            .funcs
+            .iter()
+            .any(|f| f.name.starts_with(muton_lang::boundary_init::BOUNDARY_INIT_PREFIX));
+        for v in &m.vars {
+            let Some(held) = graph.read(&v.path) else { continue };
+            // Other initializers run and assign; the assignment itself is checked.
+            let Some(new) = static_init_value(v) else { continue };
+            // Statements of a const boundary may have changed the member before it became const.
+            if v.is_const && !(m.is_const && runs_statements) && *held != new {
+                return Err(crate::executor::const_redeclared(&v.path, Some((held, &new))));
+            }
+            if let Some(expected) = &v.explicit_type {
+                if !crate::executor::value_matches_type(held, expected) {
+                    return Err(RuntimeError::with_code(
+                        "type.mismatch",
+                        format!(
+                            "TypeError: '{}' is declared as '{expected}' but already holds {held:?} (a declared member keeps its value)",
+                            v.path
+                        ),
+                    )
+                    .with_hint(format!("convert it first, e.g. 'x = x:{expected};', or start empty with '--no-state'")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Multi-threaded Promise DAG scheduler with optional canonical `source_file` path for
 /// shared-boundary (`//! muton:boundary`) collision detection (Issue #23).
 #[allow(clippy::too_many_arguments)]
@@ -65,10 +111,15 @@ pub fn run_program_with_origin(
     let boundary_dot = format!("{boundary_ns}.");
     let engine_prefix = format!("mutonse.{}.", ir.engine_id);
     let is_repl = ir.script_id == "repl";
+    let started_at = graph
+        .read()
+        .expect("object graph poisoned")
+        .disposal_epoch();
 
     // ADR-022 2.6: a boundary declared in this program must not be used by a block that comes
     // before its declaration in source order. Checked before anything runs.
     check_use_before_declaration(ir, funcs)?;
+    check_redeclared_members(ir, &graph.read().expect("object graph poisoned"))?;
 
     // Pre-execution validation (Issue #23): shared-boundary name collision check.
     // Fails fast before registering any symbols or executing any block.
@@ -239,18 +290,7 @@ pub fn run_program_with_origin(
                         vis_to_mark.push((v.path.clone(), effective));
                     }
                     if g.read(&v.path).is_none() {
-                        let resolved = v
-                            .init_expr
-                            .as_ref()
-                            .and_then(eval_const_init_expr)
-                            .or_else(|| {
-                                v.init_literal.as_ref().map(|lit| match lit {
-                                    Literal::Int(n) => Value::Int(*n),
-                                    Literal::Float(f) => Value::Float(*f),
-                                    Literal::String(s) => Value::str(s.clone()),
-                                    Literal::Bool(b) => Value::Bool(*b),
-                                })
-                            });
+                        let resolved = static_init_value(v);
                         let has_static_init = resolved.is_some();
                         // ADR-022: members initialized by the boundary initializer start from
                         // the zero value of their declared (or inferred) type.
@@ -372,7 +412,14 @@ pub fn run_program_with_origin(
                 for (k, v) in &init_changes {
                     all_attached.push((k.clone(), v.clone()));
                 }
-                g.attach("init_modules", init_changes);
+                let frozen = g.frozen_paths();
+                g.attach_full_with_history(
+                    "init_modules",
+                    init_changes,
+                    BTreeSet::new(),
+                    frozen,
+                    is_repl,
+                );
             }
         }
     }
@@ -380,6 +427,11 @@ pub fn run_program_with_origin(
     // Also mark any top-level `public` / `protected` / `strict` var declarations in blocks
     {
         let mut g = graph.write().expect("object graph poisoned");
+        // Declaring a disposed boundary again starts a new generation even if it holds no value yet
+        // (ADR-027). Boundaries with values were revived when the values were attached.
+        for m in &ir.modules {
+            g.revive_boundary(&m.full_name(), is_repl);
+        }
         for block in &ir.blocks {
             for v in &block.init_vars {
                 if v.visibility != Visibility::Private {
@@ -422,6 +474,19 @@ pub fn run_program_with_origin(
     let block_deletes: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![Vec::new(); n]));
     let block_freezes: Arc<Mutex<Vec<Vec<(String, bool)>>>> =
         Arc::new(Mutex::new(vec![Vec::new(); n]));
+    // Track 3: share a single `Arc<FuncRegistry>` snapshot across blocks and refresh only
+    // when a block actually registers new funcs or includes (eliminates O(blocks * registry) clones).
+    let cached_funcs: Arc<RwLock<Arc<FuncRegistry>>> = Arc::new(RwLock::new(Arc::new(
+        funcs.read().expect("func registry poisoned").clone(),
+    )));
+    // Cache `engine_roots` per script run (updated only if `funcs` changes).
+    let cached_engine_roots: Arc<RwLock<Arc<BTreeSet<String>>>> = Arc::new(RwLock::new(Arc::new(
+        cached_funcs
+            .read()
+            .expect("cached_funcs poisoned")
+            .engine_roots
+            .clone(),
+    )));
 
     thread::scope(|scope| {
         for block in &ir.blocks {
@@ -436,6 +501,8 @@ pub fn run_program_with_origin(
             let graph = Arc::clone(graph);
             let locks = Arc::clone(locks);
             let funcs = Arc::clone(funcs);
+            let cached_funcs = Arc::clone(&cached_funcs);
+            let cached_engine_roots = Arc::clone(&cached_engine_roots);
             let stdio = Arc::clone(stdio);
             let anon_counter = Arc::clone(anon_counter);
 
@@ -460,12 +527,15 @@ pub fn run_program_with_origin(
 
                 // 2. Acquire hierarchical locks (`warding` / `unwarded` + ADR-018 `strict var`)
                 let (effective_locks, wait_reads) = {
-                    let strict_paths = graph.read().expect("object graph poisoned").strict_paths();
-                    let engine_roots = funcs
+                    let strict_paths = graph
                         .read()
-                        .expect("func registry poisoned")
-                        .engine_roots
-                        .clone();
+                        .expect("object graph poisoned")
+                        .strict_paths_arc();
+                    let engine_roots = Arc::clone(
+                        &cached_engine_roots
+                            .read()
+                            .expect("cached_engine_roots poisoned"),
+                    );
                     build_effective_locks(block, &strict_paths, &ir.engine_id, &engine_roots)
                 };
                 let _guard = locks.acquire(&effective_locks);
@@ -473,15 +543,16 @@ pub fn run_program_with_origin(
                     locks.wait_if_strict_locked(&wait_reads);
                 }
 
-                // 3. Clone working copy, protection metadata, and latest FuncRegistry (Step 4)
+                // 3. Acquire O(1) CoW snapshots (Step 4)
                 let (working_copy, const_paths, frozen_paths) = {
                     let g = graph.read().expect("object graph poisoned");
-                    (g.clone_working_copy(), g.const_paths(), g.frozen_paths())
+                    (g.snapshot_arc(), g.const_paths(), g.frozen_paths())
                 };
-                let funcs_snapshot = funcs.read().expect("func registry poisoned").clone();
+                let funcs_snapshot =
+                    Arc::clone(&cached_funcs.read().expect("cached_funcs poisoned"));
 
                 // 4. Execute block (Step 5) via selected backend (Interpreter or LLVM JIT)
-                let outcome = match execute_block_with_mode(
+                let outcome = 'commit: { match execute_block_with_mode(
                     block,
                     working_copy,
                     const_paths,
@@ -523,6 +594,29 @@ pub fn run_program_with_origin(
                             let mut freeze_diffs: Vec<(String, bool)> = Vec::new();
                             {
                                 let mut g = graph.write().expect("object graph poisoned");
+                                // A boundary disposed while this program was running must not come
+                                // back, and the block must not commit half of its changes (ADR-027).
+                                if let Some(path) = res
+                                    .changes
+                                    .keys()
+                                    .chain(res.deleted.iter())
+                                    .find(|p| g.disposed_after(p, started_at))
+                                {
+                                    let err = RuntimeError::with_code(
+                                        "lifetime.disposed",
+                                        format!(
+                                            "cannot write to '{path}': its boundary was disposed while this script was running"
+                                        ),
+                                    );
+                                    drop(g);
+                                    block_stdouts.lock().expect("stdout mutex poisoned")
+                                        [block.id] = res.stdout;
+                                    block_stderrs.lock().expect("stderr mutex poisoned")
+                                        [block.id] = res.stderr;
+                                    block_errors.lock().expect("errors mutex poisoned")
+                                        [block.id] = Some(err);
+                                    break 'commit BlockOutcome::NotCommitted;
+                                }
                                 if res.frozen_changed {
                                     let prev_frozen = g.frozen_paths();
                                     for p in res.frozen_paths.difference(&prev_frozen) {
@@ -542,11 +636,12 @@ pub fn run_program_with_origin(
                                     || !res.deleted.is_empty()
                                     || res.frozen_changed
                                 {
-                                    g.attach_full(
+                                    g.attach_full_with_history(
                                         &block.label,
                                         res.changes,
                                         res.deleted,
                                         res.frozen_paths,
+                                        is_repl,
                                     );
                                 }
                             }
@@ -565,6 +660,13 @@ pub fn run_program_with_origin(
                             reg.module_funcs.extend(res.new_module_funcs);
                             reg.module_func_origins.extend(res.new_module_func_origins);
                             reg.loaded_includes.extend(res.new_loaded_includes);
+                            let refreshed = Arc::new(reg.clone());
+                            let roots = Arc::new(reg.engine_roots.clone());
+                            drop(reg);
+                            *cached_funcs.write().expect("cached_funcs poisoned") = refreshed;
+                            *cached_engine_roots
+                                .write()
+                                .expect("cached_engine_roots poisoned") = roots;
                         }
                         if !res.stdout.is_empty() {
                             let mut outs = block_stdouts.lock().expect("stdout mutex poisoned");
@@ -582,7 +684,7 @@ pub fn run_program_with_origin(
                         errors[block.id] = Some(err);
                         BlockOutcome::NotCommitted
                     }
-                };
+                }};
 
                 // 6. Release LockGuard (via Drop) & signal Promise completion
                 drop(_guard);

@@ -21,10 +21,19 @@ fn print_usage() {
     eprintln!("  muton_cli stop   [--profile <name>] [--token <token>] [<ID | endpoint>... | --all]");
     eprintln!("  muton_cli logs   [--profile <name>] [--token <token>] [-n <count>] [<ID | endpoint>]");
     eprintln!("  muton_cli repl   [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--state <file> | --state-dir <dir> | --no-state]");
-    eprintln!("  muton_cli run    [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
+    eprintln!("  muton_cli run    [--oneshot] [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
     eprintln!("  muton_cli parse  <file | -e source>");
     eprintln!("  muton_cli ir     <file | -e source>");
     eprintln!("  muton_cli uml    [--kind object|sequence|dag] [--format mermaid|plantuml] <file | -e source>");
+}
+
+/// ADR-026: running without the saved funcs and consts would leave the state unguarded.
+fn exit_on_restore_failure(state_file: &std::path::Path, err: &str) -> ! {
+    eprintln!(
+        "error: failed to restore state from '{}': {err}\n  hint: the file was not changed; start empty with '--no-state'",
+        state_file.display()
+    );
+    process::exit(1);
 }
 
 fn read_source(args: &[String]) -> String {
@@ -622,9 +631,11 @@ fn run_command() {
             let mut state_file_override: Option<String> = None;
             let mut state_dir_override: Option<String> = None;
             let mut no_state_override: Option<bool> = None;
+            let mut oneshot = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--oneshot" => oneshot = true,
                     "--profile" => {
                         i += 1;
                         profile_name = args.get(i).cloned();
@@ -689,7 +700,11 @@ fn run_command() {
                     let mut client =
                         mutonse::mesh::RemoteClient::connect_with_token(&target, token.as_deref())
                             .await?;
-                    client.exec_snippet(&source, false).await
+                    if oneshot {
+                        client.exec_snippet_oneshot(&source).await
+                    } else {
+                        client.exec_snippet(&source, false).await
+                    }
                 });
                 match res {
                     Ok(out) => {
@@ -740,18 +755,25 @@ fn run_command() {
             engine.enable_live_stdio();
             if let Some(ref sf) = cfg.resolve_state_file(&engine.id) {
                 if let Err(err) = engine.enable_state_file(sf) {
-                    eprintln!(
-                        "warning: failed to restore state from '{}': {err}",
-                        sf.display()
-                    );
+                    exit_on_restore_failure(sf, &err);
                 }
             }
             let run_result = match args.get(i).map(String::as_str) {
                 Some("-e") => {
                     let source = read_source(&args[i..]);
-                    engine.run_source(&source)
+                    if oneshot {
+                        engine.run_source_oneshot(&source)
+                    } else {
+                        engine.run_source(&source)
+                    }
                 }
-                Some(path) => engine.run_file(path),
+                Some(path) => {
+                    if oneshot {
+                        engine.run_file_oneshot(path)
+                    } else {
+                        engine.run_file(path)
+                    }
+                }
                 None => {
                     eprintln!("error: missing file path or '-e <source>'");
                     process::exit(1);

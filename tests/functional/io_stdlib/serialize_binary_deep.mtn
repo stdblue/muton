@@ -1,0 +1,8 @@
+// 目的: 深い入れ子の配列が :serialize("binary") → :restore で往復すること（Protobuf の再帰上限を超えない）
+// 状態: PASS（v0.4.0）
+o { var deep = []; }
+p { var deep = []; }
+var i = 0;
+loop { o.deep = [o.deep]; i = i + 1; if (i >= 300) { break; } }
+o:serialize("binary") >> p:restore;
+stdout << (p.deep == o.deep) << " " << p.deep:len << endl;

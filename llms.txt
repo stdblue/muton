@@ -84,6 +84,9 @@ var port = muton.env:get_or("PORT", "8080") >> muton.str:trim >> :integer >> rec
 - `foreach` は配列と `stdin:lines` だけ。バウンダリーは `obj:keys` / `obj:values` を明示する。対象は開始時に 1 回だけスナップショットされる。
 - `break` は最内の loop か switch、`continue` は最内の loop。
 - ループ全体で 1 トランザクション。途中で失敗するとループ前の状態へ戻る。1 反復ごとに戻したいときはループ内に `try` を置く。
+- 状態ファイル（`--state`）で再起動すると、値のほか `func`・`const`・型・freeze も戻る（v0.4.0、ADR-026）。2 回目の実行で `const` を違う値にすると `access.readonly` で止まるので、時刻など毎回変わる値は `var` にする。
+- `muton_cli run --oneshot <file>`（v0.4.0、`--attach` 併用可）: ファイル直下の変数・`func` を終了時に消す。残るのは `public` / `protected` ＋ドット区切りの名前と `public shared`。残る `func` からファイル直下の名前を参照すると、実行前に `lifetime.dangling_reference`。
+- REPL の `:dispose <path>`（v0.4.0）でバウンダリーごと廃棄する。`:undo` で戻せる。実行中に廃棄された先への書き込みは `lifetime.disposed`。
 
 ## 関数（func）とメッセージ
 

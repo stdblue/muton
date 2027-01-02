@@ -1,4 +1,37 @@
+use std::fmt;
+use std::sync::Arc;
+
 use crate::token::Span;
+
+/// Source text of a `func` / `contract`, kept so that the definition can be written to a
+/// state file and parsed again after a restart (ADR-026).
+#[derive(Debug)]
+pub struct DefText {
+    /// File the definition came from (for messages only).
+    pub path: Option<String>,
+    /// Aliases visible at the definition (`use` / `import ... as`), as `(alias, full path)`.
+    pub aliases: Vec<(String, Vec<String>)>,
+    pub text: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// Empty for definitions that are not saved (libraries and generated functions).
+/// It does not take part in comparison.
+#[derive(Clone, Default)]
+pub struct DefSource(pub Option<Arc<DefText>>);
+
+impl PartialEq for DefSource {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for DefSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "DefSource(..)" } else { "DefSource(-)" })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -28,6 +61,7 @@ pub struct ContractDecl {
     pub name: String,
     pub members: Vec<ContractMember>,
     pub span: Span,
+    pub source: DefSource,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +82,7 @@ pub struct FuncDecl {
     pub return_type: Option<Vec<String>>,
     pub body: Vec<Stmt>,
     pub span: Span,
+    pub source: DefSource,
 }
 
 /// Lock semantics of a memory boundary declaration or block modifier.

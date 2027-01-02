@@ -424,6 +424,7 @@ impl Parser {
             name,
             members,
             span: start_span.merge(close.span),
+            source: DefSource::default(),
         })
     }
 
@@ -485,6 +486,7 @@ impl Parser {
             return_type,
             body,
             span: start_span.merge(body_span),
+            source: DefSource::default(),
         })
     }
 

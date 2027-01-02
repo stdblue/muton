@@ -37,7 +37,7 @@ pub fn run_repl(
         match engine.enable_state_file(sf) {
             Ok(n) if n > 0 => restored_info = Some((n, sf.display().to_string())),
             Ok(_) => {}
-            Err(err) => eprintln!("warning: failed to restore state from '{}': {err}", sf.display()),
+            Err(err) => crate::exit_on_restore_failure(sf, &err),
         }
     }
 
@@ -150,7 +150,10 @@ pub fn run_repl(
         }
     }
 
-    rt.block_on(engine.graceful_shutdown());
+    if let Err(err) = rt.block_on(engine.graceful_shutdown()) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
     if let Some(ref sf) = resolved_state {
         println!("saved state to {}", sf.display());
     }
@@ -244,6 +247,7 @@ pub fn run_remote_repl(target: &str, token: Option<&str>, auto_stop_on_exit: boo
                         println!("  :graph   | :history            Show remote Undo/Redo history nodes");
                         println!("  :undo / :redo / :commit        Undo, redo, or commit on remote muton_se");
                         println!("  :transact / :rollback          Transaction savepoint / rollback on remote muton_se");
+                        println!("  :dispose <path>                Dispose a whole boundary on remote muton_se");
                         println!("  :save [file] / :load [file]    Save/load snapshot on remote muton_se");
                         println!("  :connect <url|id> / :disconnect <id>");
                         println!("  :peers / :services             List remote mesh peers and services");
@@ -398,6 +402,7 @@ fn handle_command(msg_line: &str, engine: &Arc<Engine>, rt: &tokio::runtime::Run
             println!("  :load [file]                   Restore root object state from a snapshot file");
             println!("  :transact                      Begin a transaction savepoint");
             println!("  :rollback                      Roll back to the latest transaction savepoint");
+            println!("  :dispose <path>                Dispose a whole boundary (:undo restores it)");
             println!("  :ir                            Show Block IR of the last executed snippet");
             println!("  :uml [object|sequence|dag] [mermaid|plantuml]");
             println!("                                 Render UML of the engine/boundary");

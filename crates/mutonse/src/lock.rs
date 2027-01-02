@@ -38,6 +38,11 @@ impl LockManager {
         Arc::new(Self::default())
     }
 
+    /// Number of distinct paths currently holding any lock (for diagnostics/leak tests).
+    pub fn active_lock_count(&self) -> usize {
+        self.table.lock().expect("lock table poisoned").len()
+    }
+
     /// Atomically acquire all lock targets for a block (blocking via Condvar until all are available).
     pub fn acquire(self: &Arc<Self>, targets: &[LockTarget]) -> LockGuard {
         let mut requested = Vec::new();

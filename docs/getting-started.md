@@ -34,7 +34,7 @@ cargo test --workspace
 | オプション | 説明 |
 | :--- | :--- |
 | `<file.mtn>` / `--load <file.mtn>` | 起動時に実行するスクリプト（位置引数は `--load` の省略形、複数回指定可）。`--permanent` なしなら実行後に終了 |
-| `--permanent` | サーバーモードで起動し gRPC 待受（`Ctrl+C` または `:shutdown` / `muton_cli stop` で状態保存・ピア離脱してグレースフル終了） |
+| `--permanent` | サーバーモードで起動し gRPC 待受（`Ctrl+C`・`SIGTERM` または `:shutdown` / `muton_cli stop` で状態保存・ピア離脱してグレースフル終了） |
 | `--profile <name>` | `<user_data_dir>/profiles/<name>.conf` を読み込み（未作成なら固有 `engine_id` で自動作成、`--permanent` 時の既定は `default`） |
 | `--engine-id <id>` | エンジン ID を明示上書き |
 | `--listen <endpoint>` | `--permanent` 時の gRPC 待受先（既定: `pipe://muton_se_<id>`。`pipe://...` / `\\.\pipe\...` / `unix://...` / `host:port` 対応） |
@@ -110,6 +110,12 @@ cargo run -p muton-cli --bin muton_cli -- attach main_server
 - **イベントログ**: `<user_data_dir>/logs/<engine_id>.log`
 
 保存先の優先順位：`--no-state` > `--state <file>` > `--state-dir <dir>` > 環境変数 `MUTON_STATE_DIR` > ユーザー別デフォルト。
+
+`v0.4.0` からは、値だけでなく `func`・`const`・型・freeze も保存されます。同じファイルを `--state` で 2 回実行すると、2 回目の `const` は同じ値なら通り、違う値ならエラーになります。状態ファイルを復元できないときは終了コード 1 で止まります（ファイルは変わりません）。
+
+一度だけ動かして一時状態を残したくないときは `muton_cli run --oneshot <file>` を使います。ファイル直下の変数と `func` は終了時に消え、`public` / `protected` のドット区切りの名前と `public shared` は残ります。`--attach <ID>` と組み合わせると、常駐エンジンの側で同じように片付けます。
+
+状態を使わずに実行するには：
 
 ```powershell
 cargo run -p muton-cli -- run --no-state examples/hello.mtn

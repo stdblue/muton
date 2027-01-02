@@ -131,6 +131,7 @@ fn rewrite_module(
             return_type: None,
             body,
             span: *span,
+            source: DefSource::default(),
         }));
         // Wrapped in its own `{ }` block so the declaration is one cell that can run in
         // parallel with independent declarations (the scheduler splits standalone blocks).

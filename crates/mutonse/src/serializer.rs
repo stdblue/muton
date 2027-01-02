@@ -7,8 +7,8 @@ use std::path::Path;
 
 use prost::Message;
 
-use crate::mesh::{proto_to_value, value_to_proto};
 use crate::pb;
+use crate::state_file::{entry_value, object_entry};
 use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value};
 
 pub const TEXT_HEADER: &str = "MUTON_TEXT_V1";
@@ -94,16 +94,9 @@ pub fn decode_text(input: &str) -> Result<Vec<(String, Value)>, String> {
         let (rel, val_str) = line.split_once('=').ok_or_else(|| {
             format!("invalid serialized line {}: missing '='", idx + 2)
         })?;
-        let mut cursor = TextCursor::new(val_str);
-        let val = cursor.parse_value()?;
-        cursor.skip_ws();
-        if !cursor.is_eof() {
-            return Err(format!(
-                "unexpected trailing characters on line {}: '{}'",
-                idx + 2,
-                cursor.rest()
-            ));
-        }
+        let val = decode_value(val_str).map_err(|e| {
+            if e == TOO_DEEP { e } else { format!("line {}: {e}", idx + 2) }
+        })?;
         entries.push((rel.to_string(), val));
     }
     Ok(entries)
@@ -116,13 +109,9 @@ pub fn encode_binary(object_name: &str, entries: &[(String, Value)]) -> Vec<u8> 
         engine_id: object_name.to_string(),
         objects: entries
             .iter()
-            .map(|(rel, val)| pb::PersistedObjectEntry {
-                path: rel.clone(),
-                value: Some(value_to_proto(val)),
-                visibility: 0,
-            })
+            .map(|(rel, val)| object_entry(rel.clone(), val, 0))
             .collect(),
-        public_namespaces: Vec::new(),
+        ..Default::default()
     };
     let mut buf = Vec::with_capacity(BINARY_MAGIC.len() + snap.encoded_len());
     buf.extend_from_slice(BINARY_MAGIC);
@@ -139,11 +128,7 @@ pub fn decode_binary(bytes: &[u8]) -> Result<Vec<(String, Value)>, String> {
         .map_err(|e| format!("failed to decode binary object payload: {e}"))?;
     let mut entries = Vec::with_capacity(snap.objects.len());
     for item in snap.objects {
-        let val = item
-            .value
-            .as_ref()
-            .map(proto_to_value)
-            .unwrap_or(Value::Void);
+        let val = entry_value(&item)?;
         entries.push((item.path, val));
     }
     Ok(entries)
@@ -333,6 +318,23 @@ fn write_file_checked(path: &str, bytes: &[u8]) -> Result<(), String> {
 // ----------------------------------------------------------------------------
 // Text value codec
 // ----------------------------------------------------------------------------
+
+/// One value in the notation of `MUTON_TEXT_V1`.
+pub(crate) fn encode_value(val: &Value) -> String {
+    let mut out = String::new();
+    encode_value_text(val, &mut out);
+    out
+}
+
+pub(crate) fn decode_value(text: &str) -> Result<Value, String> {
+    let mut cursor = TextCursor::new(text);
+    let val = cursor.parse_value()?;
+    cursor.skip_ws();
+    if !cursor.is_eof() {
+        return Err(format!("unexpected trailing characters '{}'", cursor.rest()));
+    }
+    Ok(val)
+}
 
 fn encode_value_text(val: &Value, out: &mut String) {
     match val {
