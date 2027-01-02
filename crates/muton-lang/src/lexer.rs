@@ -634,6 +634,7 @@ impl<'a> Lexer<'a> {
             "string" => TokenKind::KwString,
             "bool" => TokenKind::KwBool,
             "array" => TokenKind::KwArray,
+            "byte" => TokenKind::KwByte,
             "loop" => TokenKind::KwLoop,
             "define" => TokenKind::KwDefine,
             "condition" => TokenKind::KwCondition,

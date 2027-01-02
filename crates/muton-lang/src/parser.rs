@@ -1016,10 +1016,48 @@ impl Parser {
     fn parse_type_name(&mut self) -> Result<(Vec<String>, Span), ParseError> {
         if let Some(name) = self.peek().kind.type_keyword_name() {
             let tok = self.bump();
-            Ok((vec![name.to_string()], tok.span))
+            let (name, end) = self.parse_element_type(name, tok.span)?;
+            Ok((vec![name], end))
         } else {
             self.parse_qualified_ident()
         }
+    }
+
+    /// Parses `[]` or `<T>` after a type keyword. Bytes are the only element type so far (ADR-028):
+    /// `byte[]` and `array<byte>` are two spellings of one type, kept as `byte[]`.
+    fn parse_element_type(&mut self, name: &str, span: Span) -> Result<(String, Span), ParseError> {
+        let element = if name == "array" && self.check(&TokenKind::Lt) {
+            self.bump();
+            let (element, _) = self.parse_type_name()?;
+            element.join(".")
+        } else if self.check(&TokenKind::LBracket) {
+            self.bump();
+            let close = self.expect(&TokenKind::RBracket)?;
+            return self.check_element_type(name, span.merge(close.span));
+        } else {
+            return Ok((name.to_string(), span));
+        };
+        let close = if self.check(&TokenKind::GtEq) {
+            // `array<byte>= x` without a space: the lexer joined `>` and `=`.
+            let tok = &mut self.tokens[self.pos];
+            tok.kind = TokenKind::Eq;
+            tok.span
+        } else {
+            self.expect(&TokenKind::Gt)?.span
+        };
+        self.check_element_type(&element, span.merge(close))
+    }
+
+    fn check_element_type(&self, element: &str, span: Span) -> Result<(String, Span), ParseError> {
+        if element == "byte" {
+            return Ok(("byte[]".to_string(), span));
+        }
+        Err(ParseError {
+            message: format!(
+                "an array of '{element}' cannot be declared: 'byte' is the only element type so far, use 'array' (ADR-028)"
+            ),
+            span,
+        })
     }
 
     fn parse_loop(
@@ -1569,6 +1607,7 @@ impl Parser {
             }
             if self.eat(&TokenKind::Colon).is_some() {
                 let (qualifier, selector, args, end_span) = self.parse_message_suffix()?;
+                check_byte_literal(&left, &selector)?;
                 let span = left.span.merge(end_span);
                 left = Expr {
                     kind: ExprKind::Message {
@@ -1756,6 +1795,7 @@ impl Parser {
                 TokenKind::Colon => {
                     self.bump();
                     let (qualifier, selector, args, end_span) = self.parse_message_suffix()?;
+                    check_byte_literal(&expr, &selector)?;
                     let span = expr.span.merge(end_span);
                     expr = Expr {
                         kind: ExprKind::Message {
@@ -1782,8 +1822,16 @@ impl Parser {
         let mut end_span;
         if let Some(ty_name) = self.peek().kind.type_keyword_name() {
             let tok = self.bump();
-            parts.push(ty_name.to_string());
             end_span = tok.span;
+            let brackets = matches!(self.peek().kind, TokenKind::LBracket)
+                && matches!(self.peek_nth(1).kind, TokenKind::RBracket);
+            if brackets {
+                let (name, span) = self.parse_element_type(ty_name, tok.span)?;
+                parts.push(name);
+                end_span = span;
+            } else {
+                parts.push(ty_name.to_string());
+            }
         } else {
             let (first, first_span) = self.expect_ident()?;
             parts.push(first);
@@ -1972,5 +2020,21 @@ fn token_to_visibility(kind: &TokenKind) -> Visibility {
         TokenKind::KwPublic => Visibility::Public,
         TokenKind::KwProtected => Visibility::Protected,
         _ => Visibility::Private,
+    }
+}
+
+/// `300:byte` can never succeed, so it is rejected before the script starts.
+fn check_byte_literal(target: &Expr, selector: &str) -> Result<(), ParseError> {
+    let check = |e: &Expr| match &e.kind {
+        ExprKind::Literal(Literal::Int(n)) if u8::try_from(*n).is_err() => Err(ParseError {
+            message: format!("{n} does not fit in a byte (0 to 255)"),
+            span: e.span,
+        }),
+        _ => Ok(()),
+    };
+    match (selector, &target.kind) {
+        ("byte", _) => check(target),
+        ("byte[]", ExprKind::Array(elems)) => elems.iter().try_for_each(check),
+        _ => Ok(()),
     }
 }

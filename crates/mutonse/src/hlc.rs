@@ -137,6 +137,12 @@ pub fn compute_etag(value: Option<&Value>, is_frozen: bool) -> u64 {
                     feed_val(h, item);
                 }
             }
+            Value::Byte(b) => feed(h, &[6, *b]),
+            Value::Bytes(items) => {
+                feed(h, &[7]);
+                feed(h, &(items.len() as u64).to_le_bytes());
+                feed(h, items);
+            }
         }
     }
 

@@ -433,6 +433,20 @@ impl RuntimeError {
         }
     }
 
+    /// Raised by `muton.process:exit`. It is not a failure and no `recover` catches it (ADR-029).
+    pub(crate) fn exit(code: i64) -> Self {
+        let mut err = Self::with_code(
+            EXIT_CODE,
+            format!("muton.process:exit({code}) can only end a running script"),
+        );
+        err.user_code = code;
+        err
+    }
+
+    pub(crate) fn is_exit(&self) -> bool {
+        self.code == EXIT_CODE
+    }
+
     pub fn bailed(user_code: i64, msg: impl Into<String>) -> Self {
         Self {
             code: "user.bailed".to_string(),
@@ -483,9 +497,13 @@ pub struct BlockExecResult {
     pub frozen_changed: bool,
     pub new_consts: BTreeSet<String>,
     pub new_stricts: BTreeSet<String>,
+    /// Declared types of file-level variables (`ANY_TYPE` = declared again without a type).
+    pub new_types: HashMap<String, String>,
     pub new_module_funcs: HashMap<(String, String), FuncDecl>,
     pub new_module_func_origins: HashMap<(String, String), String>,
     pub new_loaded_includes: HashMap<String, String>,
+    /// Set when the block called `muton.process:exit` (ADR-029).
+    pub exit_code: Option<i64>,
     pub stdout: String,
     pub stderr: String,
     pub last_expr_value: Option<Value>,
@@ -575,6 +593,17 @@ fn cooperative_loop_yield(iters: &mut usize) {
 /// Prevents unbounded memory growth on infinite recursion while allowing deep recursion
 /// (including `d(1000)` and `d(10000)`) without overflowing the OS thread stack.
 pub const MAX_CALL_DEPTH: usize = 16_384;
+
+/// `RuntimeError::code` that carries `muton.process:exit` up to the block that runs it.
+const EXIT_CODE: &str = "process.exit";
+
+/// Recorded for a variable declared again without a type: it accepts any value.
+pub(crate) const ANY_TYPE: &str = "";
+
+fn is_declared_boundary_member(funcs: &FuncRegistry, path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(parent, _)| funcs.declared_boundaries.contains(parent))
+}
 
 const ARG_RANGE_START: &str = "__arg.";
 const ARG_RANGE_END: &str = "__arg/";
@@ -1042,6 +1071,11 @@ pub fn execute_block(
         }
         if let Some(ty) = &var.explicit_type {
             type_constraints.insert(var.path.clone(), ty.clone());
+        } else if funcs.member_type_constraints.contains_key(&var.path)
+            && !is_declared_boundary_member(funcs, &var.path)
+        {
+            // `var t = ...;` declares a file-level variable again, without its old type.
+            type_constraints.insert(var.path.clone(), ANY_TYPE.to_string());
         }
     }
 
@@ -1082,10 +1116,11 @@ pub fn execute_block(
         current_span: None,
     };
 
+    let mut exit_code: Option<i64> = None;
     if block.is_loop {
         // ADR-014: Execute `define` one-time boundary initializations before entering the loop.
         for stmt in &block.define_stmts {
-            ctx.exec_stmt(stmt)?;
+            ctx.exec_block_stmt(stmt, &mut exit_code)?;
         }
 
         let loop_body = &block.body;
@@ -1093,7 +1128,7 @@ pub fn execute_block(
         // `const` in the loop body (not in `define`) is a new constant in every iteration.
         let body_consts = ctx.pending_consts.clone();
 
-        loop {
+        while exit_code.is_none() {
             // ADR-014: Single cooperative safepoint at the loop header (immediately after `define`,
             // before each iteration body). Initial entry, back-edges, and all `continue` paths
             // pass through this point. No fixed iteration limit (Issue #15).
@@ -1105,7 +1140,7 @@ pub fn execute_block(
 
             let mut should_break = false;
             for stmt in loop_body {
-                match ctx.exec_stmt(stmt)? {
+                match ctx.exec_block_stmt(stmt, &mut exit_code)? {
                     ControlFlow::Normal => {}
                     ControlFlow::Continue => break,
                     ControlFlow::Break | ControlFlow::Eof | ControlFlow::Return(_) => {
@@ -1120,7 +1155,7 @@ pub fn execute_block(
         }
     } else {
         for stmt in &block.body {
-            match ctx.exec_stmt(stmt)? {
+            match ctx.exec_block_stmt(stmt, &mut exit_code)? {
                 ControlFlow::Normal => {}
                 ControlFlow::Break | ControlFlow::Continue | ControlFlow::Eof | ControlFlow::Return(_) => break,
             }
@@ -1131,14 +1166,18 @@ pub fn execute_block(
     let mut changes = BTreeMap::new();
     for out_path in block.outputs.iter().chain(ctx.mutated_paths.iter()) {
         if let Some(val) = ctx.memory.get(out_path) {
+            // `exit` can end the block before a variable it declares gets its value.
+            if exit_code.is_some() && matches!(val, Value::Void) {
+                continue;
+            }
             changes.insert(out_path.clone(), val.clone());
         }
     }
 
     // Promote any remaining pending consts (e.g. declared without initializer)
     let mut new_consts = ctx.const_paths.clone();
-    for p in ctx.pending_consts {
-        new_consts.insert(p);
+    if exit_code.is_none() {
+        new_consts.extend(ctx.pending_consts);
     }
     // Names local to this block or to a func are free again once it ends.
     let block_dot = format!(".block_{}.", block.id);
@@ -1150,6 +1189,8 @@ pub fn execute_block(
         .collect();
     new_consts.retain(|p| !p.starts_with(ARG_RANGE_START) && !local.contains(p));
     ctx.strict_paths.retain(|p| !local.contains(p));
+    ctx.type_constraints
+        .retain(|p, _| !p.starts_with(ARG_RANGE_START) && !local.contains(p));
 
     Ok(BlockExecResult {
         changes,
@@ -1158,9 +1199,11 @@ pub fn execute_block(
         frozen_changed: ctx.frozen_changed,
         new_consts,
         new_stricts: ctx.strict_paths,
+        new_types: ctx.type_constraints,
         new_module_funcs: ctx.local_module_funcs,
         new_module_func_origins: ctx.local_module_func_origins,
         new_loaded_includes: ctx.local_loaded_includes,
+        exit_code,
         stdout: ctx.stdout,
         stderr: ctx.stderr,
         last_expr_value: ctx.last_expr_value,
@@ -1292,7 +1335,7 @@ enum Frame<'a, 'f> {
     },
     ForEachStep {
         ident: String,
-        elements: Vec<Value>,
+        elements: Value,
         idx: usize,
         body: StmtList<'a>,
         prev_map: Option<String>,
@@ -1589,12 +1632,11 @@ impl<'f> ExecContext<'f> {
     /// Reject a value that does not fit the type declared for `path`
     /// (variable, boundary member, or contract field).
     fn check_declared_type(&self, path: &str, val: &Value) -> Result<(), RuntimeError> {
-        for expected in [
-            self.type_constraints.get(path),
-            self.funcs.member_type_constraints.get(path),
-        ]
-        .into_iter()
-        .flatten()
+        // The declaration in this block replaces the one confirmed earlier.
+        if let Some(expected) = self
+            .type_constraints
+            .get(path)
+            .or_else(|| self.funcs.member_type_constraints.get(path))
         {
             if !value_matches_type(val, expected) {
                 return Err(RuntimeError::with_code(
@@ -2038,9 +2080,26 @@ impl<'f> ExecContext<'f> {
                     self.strict_paths.insert(sp);
                 }
             }
+            self.type_constraints.extend(child.type_constraints);
             self.ext_map_valid = false;
         }
         Ok(())
+    }
+
+    /// Run a statement of the block itself. `muton.process:exit` ends the block like `break`.
+    fn exec_block_stmt(
+        &mut self,
+        stmt: &Stmt,
+        exit_code: &mut Option<i64>,
+    ) -> Result<ControlFlow, RuntimeError> {
+        match self.exec_stmt(stmt) {
+            Err(err) if err.is_exit() => {
+                *exit_code = Some(err.user_code);
+                self.last_expr_value = None;
+                Ok(ControlFlow::Break)
+            }
+            res => res,
+        }
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<ControlFlow, RuntimeError> {
@@ -3938,6 +3997,14 @@ impl<'f> ExecContext<'f> {
         while let Some(frame) = frames.pop() {
             // Unwind on runtime error until a `TryAttempt` or `PipeRecover` handler catches it
             if let Some(err) = pending_err.take() {
+                if err.is_exit() {
+                    // Nothing is rolled back or caught: the block ends here with what it has done.
+                    if let Frame::CallReturn { saved, .. } = frame {
+                        self.pop_call_frame(*saved);
+                    }
+                    pending_err = Some(err);
+                    continue;
+                }
                 match frame {
                     Frame::TryAttempt {
                         body,
@@ -4612,20 +4679,17 @@ impl<'f> ExecContext<'f> {
                 }
                 Frame::ForEachIter { ident, body } => {
                     let iter_val = val_stack.pop().unwrap_or(Value::Void);
-                    let elements = match iter_val {
-                        Value::Array(elems) => elems,
-                        other => {
-                            return Err(RuntimeError::with_code(
-                                "type.mismatch",
-                                format!("foreach expects an array, found {other:?}"),
-                            ));
-                        }
-                    };
+                    if iter_val.element_count().is_none() {
+                        return Err(RuntimeError::with_code(
+                            "type.mismatch",
+                            format!("foreach expects an array, found {iter_val:?}"),
+                        ));
+                    }
                     let item_key = format!("__arg.{ident}");
                     let prev_map = self.name_map.insert(ident.clone(), item_key);
                     frames.push(Frame::ForEachStep {
                         ident,
-                        elements: elements.to_vec(),
+                        elements: iter_val,
                         idx: 0,
                         body,
                         prev_map,
@@ -4639,8 +4703,7 @@ impl<'f> ExecContext<'f> {
                     body,
                     prev_map,
                 } => {
-                    if idx < elements.len() {
-                        let elem = elements[idx].clone();
+                    if let Some(elem) = elements.element(idx) {
                         let item_key = format!("__arg.{ident}");
                         self.memory.insert(item_key, elem);
                         let run_body = body.clone();
@@ -5155,6 +5218,10 @@ impl<'f> ExecContext<'f> {
                                 val_stack.push(Value::Int(res));
                             }
                             Value::Float(f) => val_stack.push(Value::Float(-f)),
+                            Value::Byte(0) => val_stack.push(v),
+                            Value::Byte(b) => {
+                                return Err(byte_overflow(format!("-{b}")));
+                            }
                             other => {
                                 return Err(RuntimeError::with_code(
                                     "type.mismatch",
@@ -5198,16 +5265,15 @@ impl<'f> ExecContext<'f> {
                 }
                 Frame::IndexAfterArr { idx_val } => {
                     let arr = val_stack.pop().unwrap_or(Value::Void);
-                    match (arr, idx_val) {
-                        (Value::Array(elems), Value::Int(i))
-                            if i >= 0 && (i as usize) < elems.len() =>
-                        {
-                            val_stack.push(elems[i as usize].clone());
-                        }
-                        _ => {
-                            return Err(RuntimeError::new("invalid array index operation"));
-                        }
-                    }
+                    let index = match idx_val {
+                        Value::Int(i) => usize::try_from(i).ok(),
+                        Value::Byte(b) => Some(usize::from(b)),
+                        _ => None,
+                    };
+                    let Some(elem) = index.and_then(|i| arr.element(i)) else {
+                        return Err(RuntimeError::new("invalid array index operation"));
+                    };
+                    val_stack.push(elem);
                     Ok(())
                 }
                 Frame::CallArgs {
@@ -5393,22 +5459,24 @@ impl<'f> ExecContext<'f> {
                         }
                         if matches!(
                             selector.as_str(),
-                            "integer" | "float" | "string" | "bool" | "array" | "accessor"
+                            "integer" | "float" | "string" | "bool" | "array" | "byte" | "byte[]"
+                                | "accessor"
                         ) {
                             let cast = val
                                 .cast_to(&selector)
-                                .map_err(|e| RuntimeError::with_code("type.mismatch", e))?;
+                                .map_err(|e| RuntimeError::with_code(e.code, e.message))?;
                             val_stack.push(cast);
                             return Ok(());
                         }
                         if selector == "len" || selector == "count" {
                             match val {
-                                Value::Array(items) => {
-                                    val_stack.push(Value::Int(items.len() as i64));
+                                Value::Array(_) | Value::Bytes(_) => {
+                                    let n = val.element_count().unwrap_or(0);
+                                    val_stack.push(Value::Int(n as i64));
                                     return Ok(());
                                 }
-                                Value::String(s) if selector == "len" => {
-                                    val_stack.push(Value::Int(visible_text(&s).chars().count() as i64));
+                                Value::String(ref s) if selector == "len" => {
+                                    val_stack.push(Value::Int(visible_text(s).chars().count() as i64));
                                     return Ok(());
                                 }
                                 _ => {}
@@ -5757,7 +5825,9 @@ impl<'f> ExecContext<'f> {
                 Value::array(keys)
             }
             "count" => match self.memory.get(&prefix) {
-                Some(Value::Array(items)) => Value::Int(items.len() as i64),
+                Some(v @ (Value::Array(_) | Value::Bytes(_))) => {
+                    Value::Int(v.element_count().unwrap_or(0) as i64)
+                }
                 _ => {
                     let count = usize::from(self.memory.contains_key(&prefix))
                         + self.memory.keys_with_prefix(&prefix_dot).len();
@@ -5807,7 +5877,9 @@ impl<'f> ExecContext<'f> {
                 Value::Bool(removed)
             }
             "len" => match self.memory.get(&prefix) {
-                Some(Value::Array(items)) => Value::Int(items.len() as i64),
+                Some(v @ (Value::Array(_) | Value::Bytes(_))) => {
+                    Value::Int(v.element_count().unwrap_or(0) as i64)
+                }
                 Some(Value::String(s)) => Value::Int(visible_text(s).chars().count() as i64),
                 _ => Value::Int(self.memory.keys_with_prefix(&prefix_dot).len() as i64),
             },
@@ -5823,6 +5895,18 @@ impl<'f> ExecContext<'f> {
                             }
                         }
                         Arc::make_mut(items).push(item);
+                        let new_len = items.len() as i64;
+                        self.mutated_paths.insert(prefix);
+                        Value::Int(new_len)
+                    }
+                    Some(Value::Bytes(items)) => {
+                        let Value::Byte(b) = item else {
+                            return Err(RuntimeError::with_code(
+                                "type.mismatch",
+                                format!("':push' to byte[] '{prefix}' expects a byte, got {item:?} (use ':byte')"),
+                            ));
+                        };
+                        Arc::make_mut(items).push(b);
                         let new_len = items.len() as i64;
                         self.mutated_paths.insert(prefix);
                         Value::Int(new_len)
@@ -5957,12 +6041,12 @@ impl<'f> ExecContext<'f> {
             "id" if is_engine_target(&prefix, &self.engine_id) => {
                 Value::str(self.engine_id.clone())
             }
-            "integer" | "float" | "string" | "bool" | "array" | "accessor"
+            "integer" | "float" | "string" | "bool" | "array" | "byte" | "byte[]" | "accessor"
                 if args.is_empty() =>
             {
                 if let Some(val) = self.memory.get(&prefix) {
                     val.cast_to(selector)
-                        .map_err(|e| RuntimeError::with_code("type.mismatch", e))?
+                        .map_err(|e| RuntimeError::with_code(e.code, e.message))?
                 } else {
                     return Err(RuntimeError::with_code(
                         "type.mismatch",
@@ -6110,16 +6194,16 @@ impl<'f> ExecContext<'f> {
             }
         };
         let get_array = |idx: usize| -> Result<Arc<Vec<Value>>, RuntimeError> {
-            match values.get(idx) {
-                Some(Value::Array(arr)) => Ok(Arc::clone(arr)),
-                other => Err(RuntimeError::with_code(
+            values.get(idx).and_then(Value::elements).ok_or_else(|| {
+                RuntimeError::with_code(
                     "type.mismatch",
                     format!(
-                        "muton.array:{selector}: argument {} must be array, got {other:?}",
-                        idx + 1
+                        "muton.array:{selector}: argument {} must be array, got {:?}",
+                        idx + 1,
+                        values.get(idx)
                     ),
-                )),
-            }
+                )
+            })
         };
         let get_callable = |idx: usize| -> Result<&CallableSpec, RuntimeError> {
             callables
@@ -6145,6 +6229,17 @@ impl<'f> ExecContext<'f> {
                     ),
                 )),
             }
+        };
+
+        // Functions that only pick or reorder elements keep a `byte[]` a `byte[]` (ADR-028 2.5).
+        let same_kind = |items: Vec<Value>| match values.first() {
+            Some(Value::Bytes(_)) => Value::bytes(
+                items
+                    .into_iter()
+                    .filter_map(|v| if let Value::Byte(b) = v { Some(b) } else { None })
+                    .collect(),
+            ),
+            _ => Value::array(items),
         };
 
         match selector {
@@ -6193,7 +6288,7 @@ impl<'f> ExecContext<'f> {
                         out.push(item.clone());
                     }
                 }
-                Ok(Value::array(out))
+                Ok(same_kind(out))
             }
             "filter_indexed" => {
                 check_arity(2)?;
@@ -6207,7 +6302,7 @@ impl<'f> ExecContext<'f> {
                         out.push(item.clone());
                     }
                 }
-                Ok(Value::array(out))
+                Ok(same_kind(out))
             }
             "reduce" => {
                 check_arity(3)?;
@@ -6233,7 +6328,7 @@ impl<'f> ExecContext<'f> {
                 for item in arr.iter() {
                     let _ = self.invoke_callable(&cb, vec![item.clone()])?;
                 }
-                Ok(Value::Array(arr))
+                Ok(values[0].clone())
             }
             "each_indexed" => {
                 check_arity(2)?;
@@ -6242,7 +6337,7 @@ impl<'f> ExecContext<'f> {
                 for (i, item) in arr.iter().enumerate() {
                     let _ = self.invoke_callable(&cb, vec![Value::Int(i as i64), item.clone()])?;
                 }
-                Ok(Value::Array(arr))
+                Ok(values[0].clone())
             }
             "any" => {
                 check_arity(2)?;
@@ -6288,7 +6383,7 @@ impl<'f> ExecContext<'f> {
                 let arr = get_array(0)?;
                 let mut out: Vec<Value> = arr.iter().cloned().collect();
                 out.reverse();
-                Ok(Value::array(out))
+                Ok(same_kind(out))
             }
             "enumerate" => {
                 check_arity(1)?;
@@ -6314,7 +6409,7 @@ impl<'f> ExecContext<'f> {
                 } else {
                     keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
                 }
-                Ok(Value::array(keyed.into_iter().map(|(_, v)| v).collect()))
+                Ok(same_kind(keyed.into_iter().map(|(_, v)| v).collect()))
             }
             "sort_by" | "sort_by_desc" => {
                 check_arity(2)?;
@@ -6337,7 +6432,7 @@ impl<'f> ExecContext<'f> {
                 } else {
                     keyed.sort_by(|(a, _), (b, _)| cmp_validated_keys(a, b));
                 }
-                Ok(Value::array(keyed.into_iter().map(|(_, v)| v).collect()))
+                Ok(same_kind(keyed.into_iter().map(|(_, v)| v).collect()))
             }
             other => Err(RuntimeError::with_code(
                 "message.unknown",
@@ -6372,7 +6467,7 @@ fn validate_sort_keys(keyed: &[(Value, Value)]) -> Result<(), RuntimeError> {
         Bool,
     }
     let kind = match first {
-        Value::Int(_) => KeyKind::Num,
+        Value::Int(_) | Value::Byte(_) => KeyKind::Num,
         Value::Float(f) if !f.is_nan() => KeyKind::Num,
         Value::Float(_) => {
             return Err(RuntimeError::with_code(
@@ -6391,7 +6486,7 @@ fn validate_sort_keys(keyed: &[(Value, Value)]) -> Result<(), RuntimeError> {
     };
     for (k, _) in keyed.iter().skip(1) {
         match (&kind, k) {
-            (KeyKind::Num, Value::Int(_)) => {}
+            (KeyKind::Num, Value::Int(_) | Value::Byte(_)) => {}
             (KeyKind::Num, Value::Float(f)) if !f.is_nan() => {}
             (KeyKind::Num, Value::Float(_)) => {
                 return Err(RuntimeError::with_code(
@@ -6422,6 +6517,8 @@ fn nested_array(items: Vec<Value>) -> Result<Value, RuntimeError> {
 
 fn cmp_validated_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
+        (Value::Byte(x), _) => cmp_validated_keys(&Value::Int(i64::from(*x)), b),
+        (_, Value::Byte(y)) => cmp_validated_keys(a, &Value::Int(i64::from(*y))),
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
         (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
         (Value::Int(x), Value::Float(y)) => (*x as f64).total_cmp(y),
@@ -6630,7 +6727,9 @@ pub(crate) fn value_matches_type(val: &Value, expected: &str) -> bool {
         "float" => matches!(val, Value::Float(_)),
         "string" => matches!(val, Value::String(s) if s.as_str() != crate::native::JSON_NULL_SENTINEL),
         "bool" => matches!(val, Value::Bool(_)),
-        "array" => matches!(val, Value::Array(_)),
+        "array" => matches!(val, Value::Array(_) | Value::Bytes(_)),
+        "byte" => matches!(val, Value::Byte(_)),
+        "byte[]" => matches!(val, Value::Bytes(_)),
         _ => true,
     }
 }
@@ -6705,7 +6804,48 @@ fn extract_member_chain(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+fn op_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Shl => "<<<",
+        BinaryOp::Shr => ">>>",
+        _ => "?",
+    }
+}
+
+fn byte_overflow(operation: String) -> RuntimeError {
+    RuntimeError::with_code("math.overflow", format!("byte overflow in {operation}"))
+        .with_hint("a byte holds 0 to 255; convert with ':integer' before the calculation")
+}
+
+/// A calculation between two bytes stays a byte and stops outside 0 to 255. Next to an integer or
+/// a float, and in comparisons, a byte counts as an integer (ADR-028 2.3).
 fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, RuntimeError> {
+    let widen = |v: Value| match v {
+        Value::Byte(b) => Value::Int(i64::from(b)),
+        other => other,
+    };
+    match (&left, &right) {
+        (Value::Byte(a), Value::Byte(b)) => {
+            let (a, b) = (*a, *b);
+            let result = eval_binary(op, widen(left), widen(right))?;
+            return match result {
+                Value::Int(n) => u8::try_from(n)
+                    .map(Value::Byte)
+                    .map_err(|_| byte_overflow(format!("{a} {} {b}", op_symbol(op)))),
+                other => Ok(other),
+            };
+        }
+        (Value::Byte(_), Value::Int(_) | Value::Float(_))
+        | (Value::Int(_) | Value::Float(_), Value::Byte(_)) => {
+            return eval_binary(op, widen(left), widen(right));
+        }
+        _ => {}
+    }
     match op {
         BinaryOp::Add => match (left, right) {
             (Value::Int(a), Value::Int(b)) => a.checked_add(b).map(Value::Int).ok_or_else(|| {
@@ -6863,6 +7003,15 @@ fn values_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
         (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+        (Value::Byte(a), Value::Int(_) | Value::Float(_)) => {
+            values_equal(&Value::Int(i64::from(*a)), right)
+        }
+        (Value::Int(_) | Value::Float(_), Value::Byte(b)) => {
+            values_equal(left, &Value::Int(i64::from(*b)))
+        }
+        (Value::Bytes(a), Value::Array(b)) | (Value::Array(b), Value::Bytes(a)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(&Value::Byte(*x), y))
+        }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(x, y))
         }
@@ -6990,6 +7139,8 @@ fn value_type_name(val: &Value) -> &'static str {
         Value::String(_) => "String",
         Value::Bool(_) => "Bool",
         Value::Array(_) => "Array",
+        Value::Byte(_) => "Byte",
+        Value::Bytes(_) => "Bytes",
         Value::Void => "Void",
     }
 }

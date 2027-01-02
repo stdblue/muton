@@ -16,7 +16,7 @@ mod json;
 use std::sync::Arc;
 
 use json::Json;
-use mutonse::mesh::{proto_to_value, value_to_proto};
+use mutonse::mesh::{proto_to_value, request, value_to_proto};
 use mutonse::pb::mutonse_mesh_client::MutonseMeshClient;
 use mutonse::pb::{
     CallMessageRequest, GetPublicRequest, HandshakeRequest, PutObjectRequest,
@@ -232,12 +232,12 @@ impl McpServer {
     ) -> Result<Value, String> {
         let mut client = self.connect().await?;
         let resp = client
-            .call_message(CallMessageRequest {
+            .call_message(request(CallMessageRequest {
                 sender_engine_id: self.client_id.clone(),
                 target_path: target.to_string(),
                 selector: selector.to_string(),
                 args: args.iter().map(value_to_proto).collect(),
-            })
+            }))
             .await
             .map_err(|e| format!("gRPC CallMessage failed: {e}"))?
             .into_inner();
@@ -247,16 +247,15 @@ impl McpServer {
         Ok(resp
             .result
             .as_ref()
-            .map(proto_to_value)
-            .unwrap_or(Value::Void))
+            .map_or(Ok(Value::Void), proto_to_value)?)
     }
 
     async fn rpc_get_object(&self, path: &str) -> Result<String, String> {
         let mut client = self.connect().await?;
         let snap = client
-            .get_public_objects(GetPublicRequest {
+            .get_public_objects(request(GetPublicRequest {
                 namespace_prefix: path.to_string(),
-            })
+            }))
             .await
             .map_err(|e| format!("gRPC GetPublicObjects failed: {e}"))?
             .into_inner();
@@ -268,8 +267,7 @@ impl McpServer {
         let val = entry
             .value
             .as_ref()
-            .map(proto_to_value)
-            .unwrap_or(Value::Void);
+            .map_or(Ok(Value::Void), proto_to_value)?;
         Ok(val.to_string())
     }
 
@@ -297,9 +295,9 @@ impl McpServer {
     async fn fetch_objects_json(&self) -> Result<Json, String> {
         let mut client = self.connect().await?;
         let snap = client
-            .get_public_objects(GetPublicRequest {
+            .get_public_objects(request(GetPublicRequest {
                 namespace_prefix: String::new(),
-            })
+            }))
             .await
             .map_err(|e| format!("gRPC GetPublicObjects failed: {e}"))?
             .into_inner();
@@ -307,10 +305,10 @@ impl McpServer {
             let val = entry
                 .value
                 .as_ref()
-                .map(proto_to_value)
-                .unwrap_or(Value::Void);
-            (entry.path, value_to_json(&val))
-        });
+                .map_or(Ok(Value::Void), proto_to_value)?;
+            Ok((entry.path, value_to_json(&val)))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
         Ok(Json::obj([
             ("engine_id", Json::s(snap.engine_id)),
             ("objects", Json::obj(entries)),
@@ -397,6 +395,8 @@ fn value_to_json(v: &Value) -> Json {
         Value::Float(f) => Json::Float(*f),
         Value::String(s) => Json::String(s.to_string()),
         Value::Array(items) => Json::Array(items.iter().map(value_to_json).collect()),
+        Value::Byte(b) => Json::Int(i64::from(*b)),
+        Value::Bytes(items) => Json::Array(items.iter().map(|b| Json::Int(i64::from(*b))).collect()),
     }
 }
 

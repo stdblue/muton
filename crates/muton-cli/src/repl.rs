@@ -12,6 +12,7 @@ pub fn run_repl(
     state_file: Option<String>,
     state_dir: Option<String>,
     no_state: bool,
+    history_limit: Option<usize>,
 ) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -28,8 +29,10 @@ pub fn run_repl(
         state_file,
         state_dir,
         no_state,
+        history_limit,
         ..Default::default()
     };
+    state_cfg.apply_history_limit(&engine);
     let resolved_state = state_cfg.resolve_state_file(&engine.id);
 
     let mut restored_info: Option<(usize, String)> = None;
@@ -142,6 +145,9 @@ pub fn run_repl(
                     if let Some((path, val)) = out.anonymous_result {
                         println!("=> {path} = {val}");
                     }
+                }
+                if let Some(code) = out.exit_code {
+                    println!("(exit {code})");
                 }
             }
             Err(err) => {

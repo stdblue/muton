@@ -3,19 +3,23 @@ use std::sync::Arc;
 
 /// Runtime value.
 ///
-/// Strings and arrays are held behind `Arc` and shared between copies
+/// Strings, arrays and bytes are held behind `Arc` and shared between copies
 /// (value-level copy-on-write, v0.2.3). Cloning a `Value` is O(1) for them.
 /// The only way to change shared contents is `Arc::make_mut`, which copies the
 /// contents first when anything else (another variable, a block snapshot, a
 /// `try` rollback snapshot, the history) still holds them. Value semantics
 /// (no reference aliasing) is therefore kept by construction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Value {
     Int(i64),
     Float(f64),
     String(Arc<String>),
     Bool(bool),
     Array(Arc<Vec<Value>>),
+    /// A single `byte`, 0 to 255 (ADR-028).
+    Byte(u8),
+    /// `byte[]`, one byte of memory per element (ADR-028).
+    Bytes(Arc<Vec<u8>>),
     /// Internal-only unit/void result for statements and functions with no return value.
     /// Not a user-visible core type or literal (ADR-011).
     Void,
@@ -70,6 +74,62 @@ pub fn array_nesting(items: &[Value]) -> Option<usize> {
     measure(items, MAX_VALUE_NESTING, &mut std::collections::HashMap::new())
 }
 
+/// Shown in error messages. Bytes can be a whole file, so only the first ones are printed.
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Int(v) => f.debug_tuple("Int").field(v).finish(),
+            Value::Float(v) => f.debug_tuple("Float").field(v).finish(),
+            Value::String(v) => f.debug_tuple("String").field(v).finish(),
+            Value::Bool(v) => f.debug_tuple("Bool").field(v).finish(),
+            Value::Array(v) => f.debug_tuple("Array").field(v).finish(),
+            Value::Byte(v) => f.debug_tuple("Byte").field(v).finish(),
+            Value::Bytes(v) => {
+                write!(f, "Bytes({} bytes: {}", v.len(), to_hex(&v[..v.len().min(16)]))?;
+                f.write_str(if v.len() > 16 { "...)" } else { ")" })
+            }
+            Value::Void => f.write_str("Void"),
+        }
+    }
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    use fmt::Write;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+        write!(out, "{b:02x}").expect("writing to a String never fails");
+        out
+    })
+}
+
+pub fn from_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    if hex.len() % 2 != 0 {
+        return Err("odd number of hex digits".to_string());
+    }
+    hex.as_bytes()
+        .chunks(2)
+        .enumerate()
+        .map(|(i, pair)| match (digit(pair[0]), digit(pair[1])) {
+            (Some(high), Some(low)) => Ok(high << 4 | low),
+            _ => Err(format!("not a hex digit at position {}", i * 2 + 1)),
+        })
+        .collect()
+}
+
+/// Why a `:type` conversion failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CastError {
+    /// Error code of the language.
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl From<String> for CastError {
+    fn from(message: String) -> Self {
+        CastError { code: "type.mismatch", message }
+    }
+}
+
 impl Value {
     /// Copy of this value with every string replaced by its visible text
     /// (for arguments handed to plugins, which do not know the JSON mark).
@@ -91,6 +151,47 @@ impl Value {
         Value::Array(Arc::new(items))
     }
 
+    /// Build a `byte[]` value.
+    pub fn bytes(items: Vec<u8>) -> Value {
+        Value::Bytes(Arc::new(items))
+    }
+
+    /// Elements of an `array` or a `byte[]`.
+    pub fn elements(&self) -> Option<Arc<Vec<Value>>> {
+        match self {
+            Value::Array(items) => Some(Arc::clone(items)),
+            Value::Bytes(items) => Some(Arc::new(items.iter().map(|b| Value::Byte(*b)).collect())),
+            _ => None,
+        }
+    }
+
+    /// Number of elements of an `array` or a `byte[]`.
+    pub fn element_count(&self) -> Option<usize> {
+        match self {
+            Value::Array(items) => Some(items.len()),
+            Value::Bytes(items) => Some(items.len()),
+            _ => None,
+        }
+    }
+
+    /// Element `index` of an `array` or a `byte[]`.
+    pub fn element(&self, index: usize) -> Option<Value> {
+        match self {
+            Value::Array(items) => items.get(index).cloned(),
+            Value::Bytes(items) => items.get(index).map(|b| Value::Byte(*b)),
+            _ => None,
+        }
+    }
+
+    /// Whether the value is or holds a `byte` or `byte[]`, which versions before 0.4.1 do not know.
+    pub fn has_bytes(&self) -> bool {
+        match self {
+            Value::Byte(_) | Value::Bytes(_) => true,
+            Value::Array(items) => items.iter().any(Value::has_bytes),
+            _ => false,
+        }
+    }
+
     pub fn is_truthy(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
@@ -98,11 +199,62 @@ impl Value {
             Value::Float(f) => *f != 0.0,
             Value::String(s) => !s.is_empty(),
             Value::Array(a) => !a.is_empty(),
+            Value::Byte(b) => *b != 0,
+            Value::Bytes(b) => !b.is_empty(),
             Value::Void => false,
         }
     }
 
-    pub fn cast_to(&self, type_name: &str) -> Result<Value, String> {
+    /// Conversion written as `value:type`.
+    pub fn cast_to(&self, type_name: &str) -> Result<Value, CastError> {
+        match type_name {
+            "byte" => self.cast_to_byte().map(Value::Byte),
+            "byte[]" => match self {
+                Value::Bytes(_) => Ok(self.clone()),
+                Value::Array(items) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        item.cast_to_byte().map_err(|e| CastError {
+                            message: format!("element [{i}]: {}", e.message),
+                            ..e
+                        })
+                    })
+                    .collect::<Result<Vec<u8>, _>>()
+                    .map(Value::bytes),
+                Value::String(_) => Err(CastError::from(
+                    "cannot convert string to byte[] without an encoding (use muton.bytes:from_utf8)"
+                        .to_string(),
+                )),
+                other => Err(format!("cannot convert {other:?} to byte[]").into()),
+            },
+            _ => self.cast_to_core(type_name).map_err(CastError::from),
+        }
+    }
+
+    fn cast_to_byte(&self) -> Result<u8, CastError> {
+        let out_of_range = || CastError {
+            code: "value.out_of_range",
+            message: format!("{self} does not fit in a byte (0 to 255)"),
+        };
+        match self {
+            Value::Byte(b) => Ok(*b),
+            Value::Int(n) => u8::try_from(*n).map_err(|_| out_of_range()),
+            Value::Float(f) if f.is_finite() && f.fract() != 0.0 => Err(format!(
+                "cannot convert float {f} to byte without precision loss (use muton.math:floor/trunc/round first)"
+            )
+            .into()),
+            Value::Float(f) if (0.0..=255.0).contains(f) => Ok(*f as u8),
+            Value::Float(_) => Err(out_of_range()),
+            Value::String(_) => Err(CastError::from(
+                "cannot convert string to byte (use ':integer' for digits, muton.bytes:from_utf8 for text)"
+                    .to_string(),
+            )),
+            other => Err(format!("cannot convert {other:?} to byte").into()),
+        }
+    }
+
+    fn cast_to_core(&self, type_name: &str) -> Result<Value, String> {
         match type_name {
             "integer" => match self {
                 Value::Int(v) => Ok(Value::Int(*v)),
@@ -120,6 +272,7 @@ impl Value {
                     }
                 }
                 Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
+                Value::Byte(b) => Ok(Value::Int(i64::from(*b))),
                 Value::String(s) => visible_text(s)
                     .parse::<i64>()
                     .map(Value::Int)
@@ -130,6 +283,7 @@ impl Value {
                 Value::Float(v) => Ok(Value::Float(*v)),
                 Value::Int(v) => Ok(Value::Float(*v as f64)),
                 Value::Bool(b) => Ok(Value::Float(if *b { 1.0 } else { 0.0 })),
+                Value::Byte(b) => Ok(Value::Float(f64::from(*b))),
                 Value::String(s) => visible_text(s)
                     .parse::<f64>()
                     .map(Value::Float)
@@ -175,6 +329,9 @@ impl fmt::Display for Value {
                 }
                 write!(f, "]")
             }
+            Value::Byte(v) => write!(f, "{v}"),
+            // Same as an array of numbers.
+            Value::Bytes(items) => write!(f, "{items:?}"),
             Value::Void => write!(f, ""),
         }
     }

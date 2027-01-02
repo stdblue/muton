@@ -62,21 +62,104 @@ pub fn value_to_proto(v: &Value) -> pb::ValueProto {
         Value::Array(items) => pb::value_proto::Kind::ArrayVal(pb::ValueList {
             items: items.iter().map(value_to_proto).collect(),
         }),
+        Value::Byte(b) => pb::value_proto::Kind::ByteVal(u32::from(*b)),
+        Value::Bytes(items) => pb::value_proto::Kind::BytesVal(items.to_vec()),
     };
     pb::ValueProto { kind: Some(kind) }
 }
 
-pub fn proto_to_value(p: &pb::ValueProto) -> Value {
-    match &p.kind {
+/// Fails on a kind of value added by a later version, instead of losing it silently.
+pub fn proto_to_value(p: &pb::ValueProto) -> Result<Value, String> {
+    Ok(match &p.kind {
         Some(pb::value_proto::Kind::IntVal(n)) => Value::Int(*n),
         Some(pb::value_proto::Kind::FloatVal(f)) => Value::Float(*f),
         Some(pb::value_proto::Kind::StringVal(s)) => Value::str(s.clone()),
         Some(pb::value_proto::Kind::BoolVal(b)) => Value::Bool(*b),
-        Some(pb::value_proto::Kind::NullVal(_)) | None => Value::Void,
+        Some(pb::value_proto::Kind::NullVal(_)) => Value::Void,
         Some(pb::value_proto::Kind::ArrayVal(list)) => {
-            Value::array(list.items.iter().map(proto_to_value).collect())
+            Value::array(list.items.iter().map(proto_to_value).collect::<Result<_, _>>()?)
         }
+        Some(pb::value_proto::Kind::ByteVal(n)) => Value::Byte(
+            u8::try_from(*n).map_err(|_| format!("received a byte with the value {n}"))?,
+        ),
+        Some(pb::value_proto::Kind::BytesVal(items)) => Value::bytes(items.clone()),
+        None => return Err("received a value of a kind this version does not know".to_string()),
+    })
+}
+
+/// Metadata that tells the other side that this side reads `byte` and `byte[]` (ADR-028 2.9).
+/// Versions before 0.4.1 would read them as nothing, so bytes are only sent where it is present.
+const READS_BYTES: &str = "muton-reads-bytes";
+
+/// A request that says what this version can read in the answer.
+pub fn request<T>(message: T) -> Request<T> {
+    let mut req = Request::new(message);
+    req.metadata_mut()
+        .insert(READS_BYTES, tonic::metadata::MetadataValue::from_static("1"));
+    req
+}
+
+const PEER_TOO_OLD: &str = "the other side is older than v0.4.1 and cannot receive byte or byte[]";
+
+fn reads_bytes<T>(req: &Request<T>) -> bool {
+    req.metadata().contains_key(READS_BYTES)
+}
+
+fn answer_call(engine: &Engine, request: Request<pb::CallMessageRequest>) -> pb::CallMessageResponse {
+    let can_read = reads_bytes(&request);
+    let req = request.into_inner();
+    let result = req
+        .args
+        .iter()
+        .map(proto_to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|args| {
+            run_script(|| engine.handle_remote_call(&req.target_path, &req.selector, &args))
+        })
+        .and_then(|val| {
+            if val.has_bytes() && !can_read {
+                return Err(PEER_TOO_OLD.to_string());
+            }
+            Ok(value_to_proto(&val))
+        });
+    match result {
+        Ok(val) => pb::CallMessageResponse { ok: true, result: Some(val), error: String::new() },
+        Err(error) => pb::CallMessageResponse { ok: false, result: None, error },
     }
+}
+
+/// Log that a peer does not get `path`, which it would otherwise read as nothing.
+fn log_withheld(engine: &Engine, path: &str) {
+    engine.log_event(
+        crate::event_log::LogLevel::Warn,
+        "mesh",
+        format!("'{path}' was not sent: {PEER_TOO_OLD}"),
+    );
+}
+
+/// Before sending bytes, make sure that the engine at the other end reads them. Plugins have no
+/// handshake and are trusted to be built with a current `mutonse.proto`.
+async fn check_peer_reads_bytes(
+    channel: tonic::transport::Channel,
+    client_engine_id: &str,
+) -> Result<(), String> {
+    let answer = MutonseMeshClient::new(channel)
+        .handshake(request(pb::HandshakeRequest { client_engine_id: client_engine_id.to_string() }))
+        .await;
+    match answer {
+        Ok(resp) if !version_reads_bytes(&resp.get_ref().version) => Err(PEER_TOO_OLD.to_string()),
+        Ok(_) => Ok(()),
+        Err(status) if status.code() == tonic::Code::Unimplemented => Ok(()),
+        Err(status) => Err(format!("handshake failed: {status}")),
+    }
+}
+
+fn version_reads_bytes(version: &str) -> bool {
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|p| p.parse::<u64>().unwrap_or(0));
+    let mut next = || parts.next().unwrap_or(0);
+    (next(), next(), next()) >= (0, 4, 1)
 }
 
 #[derive(Clone)]
@@ -90,23 +173,7 @@ impl MutonPlugin for MeshService {
         &self,
         request: Request<pb::CallMessageRequest>,
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
-        let req = request.into_inner();
-        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
-        match run_script(|| {
-            self.engine
-                .handle_remote_call(&req.target_path, &req.selector, &args)
-        }) {
-            Ok(val) => Ok(Response::new(pb::CallMessageResponse {
-                ok: true,
-                result: Some(value_to_proto(&val)),
-                error: String::new(),
-            })),
-            Err(err) => Ok(Response::new(pb::CallMessageResponse {
-                ok: false,
-                result: None,
-                error: err,
-            })),
-        }
+        Ok(Response::new(answer_call(&self.engine, request)))
     }
 }
 
@@ -148,11 +215,19 @@ impl MutonseMesh for MeshService {
         &self,
         request: Request<pb::GetPublicRequest>,
     ) -> Result<Response<pb::ObjectSnapshot>, Status> {
+        let can_read = reads_bytes(&request);
         let prefix = request.into_inner().namespace_prefix;
         let entries = self
             .engine
             .public_snapshot(&prefix)
             .into_iter()
+            .filter(|(path, value)| {
+                let send = can_read || !value.has_bytes();
+                if !send {
+                    log_withheld(&self.engine, path);
+                }
+                send
+            })
             .map(|(path, value)| {
                 let is_shared = self.engine.is_shared(&path);
                 let hlc = self.engine.hlc_of(&path);
@@ -176,7 +251,10 @@ impl MutonseMesh for MeshService {
         request: Request<pb::PutObjectRequest>,
     ) -> Result<Response<pb::PutObjectResponse>, Status> {
         let req = request.into_inner();
-        let value = req.value.as_ref().map(proto_to_value);
+        let value = match req.value.as_ref().map(proto_to_value).transpose() {
+            Ok(value) => value,
+            Err(error) => return Ok(Response::new(pb::PutObjectResponse { ok: false, error })),
+        };
         if !req.is_delete && req.freeze_op == 0 && value.is_none() {
             return Ok(Response::new(pb::PutObjectResponse {
                 ok: false,
@@ -209,6 +287,8 @@ impl MutonseMesh for MeshService {
         &self,
         request: Request<pb::JoinMeshRequest>,
     ) -> Result<Response<Self::JoinMeshStream>, Status> {
+        let can_read = reads_bytes(&request);
+        let engine = Arc::clone(&self.engine);
         let req = request.into_inner();
         let client_id = req.client_engine_id;
         let prefix = req.namespace_prefix;
@@ -237,6 +317,10 @@ impl MutonseMesh for MeshService {
                         return None;
                     }
                     if !prefix.is_empty() && path != prefix && !path.starts_with(&prefix_dot) {
+                        return None;
+                    }
+                    if !can_read && value.as_ref().is_some_and(Value::has_bytes) {
+                        log_withheld(&engine, &path);
                         return None;
                     }
                     Some(Ok(pb::MeshEvent {
@@ -280,23 +364,7 @@ impl MutonseMesh for MeshService {
         &self,
         request: Request<pb::CallMessageRequest>,
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
-        let req = request.into_inner();
-        let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
-        match run_script(|| {
-            self.engine
-                .handle_remote_call(&req.target_path, &req.selector, &args)
-        }) {
-            Ok(val) => Ok(Response::new(pb::CallMessageResponse {
-                ok: true,
-                result: Some(value_to_proto(&val)),
-                error: String::new(),
-            })),
-            Err(err) => Ok(Response::new(pb::CallMessageResponse {
-                ok: false,
-                result: None,
-                error: err,
-            })),
-        }
+        Ok(Response::new(answer_call(&self.engine, request)))
     }
 
     async fn announce_service(
@@ -341,6 +409,7 @@ impl MutonseMesh for MeshService {
         request: Request<pb::ExecSnippetRequest>,
     ) -> Result<Response<pb::ExecSnippetResponse>, Status> {
         let _principal = authenticate_admin(&self.engine, request.metadata())?;
+        let can_read = reads_bytes(&request);
         let req = request.into_inner();
         let res = run_script(|| {
             if req.oneshot {
@@ -354,6 +423,10 @@ impl MutonseMesh for MeshService {
         match res {
             Ok(out) => {
                 let (anon_path, anon_val) = match out.anonymous_result {
+                    // An older client only prints the value.
+                    Some((p, v)) if !can_read && v.has_bytes() => {
+                        (p, Some(value_to_proto(&Value::str(v.to_string()))))
+                    }
                     Some((p, v)) => (p, Some(value_to_proto(&v))),
                     None => (String::new(), None),
                 };
@@ -365,6 +438,7 @@ impl MutonseMesh for MeshService {
                     anonymous_value: anon_val,
                     error: String::new(),
                     oneshot: req.oneshot,
+                    exit_code: out.exit_code.unwrap_or(0) as u32,
                 }))
             }
             Err(err) => Ok(Response::new(pb::ExecSnippetResponse {
@@ -375,6 +449,7 @@ impl MutonseMesh for MeshService {
                 anonymous_value: None,
                 error: err.to_string(),
                 oneshot: req.oneshot,
+                exit_code: 0,
             })),
         }
     }
@@ -982,9 +1057,9 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
         .map_err(|e| format!("failed to connect to mutonse at '{endpoint}': {e}"))?;
 
     let hs = client
-        .handshake(pb::HandshakeRequest {
+        .handshake(request(pb::HandshakeRequest {
             client_engine_id: engine.id.clone(),
-        })
+        }))
         .await
         .map_err(|e| format!("handshake failed: {e}"))?
         .into_inner();
@@ -1001,9 +1076,9 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
     }
 
     let snap = client
-        .get_public_objects(pb::GetPublicRequest {
+        .get_public_objects(request(pb::GetPublicRequest {
             namespace_prefix: String::new(),
-        })
+        }))
         .await
         .map_err(|e| format!("get_public_objects failed: {e}"))?
         .into_inner();
@@ -1012,8 +1087,9 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
     let mut shared_entries = BTreeMap::new();
     for entry in snap.entries {
         if let Some(v) = entry.value {
+            let v = proto_to_value(&v).map_err(|e| format!("'{}': {e}", entry.path))?;
             if entry.is_shared {
-                shared_entries.insert(entry.path, proto_to_value(&v));
+                shared_entries.insert(entry.path, v);
             } else {
                 let remote_prefix = format!("mutonse.{remote_id}.");
                 let mounted_path = if entry.path.starts_with(&remote_prefix) {
@@ -1021,7 +1097,7 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
                 } else {
                     format!("{remote_prefix}{}", entry.path)
                 };
-                mounted.insert(mounted_path, proto_to_value(&v));
+                mounted.insert(mounted_path, v);
             }
         }
     }
@@ -1032,10 +1108,10 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
 
     // Subscribe to live mesh updates (both objects and newly announced services) from the remote peer
     let mut stream = client
-        .join_mesh(pb::JoinMeshRequest {
+        .join_mesh(request(pb::JoinMeshRequest {
             client_engine_id: engine.id.clone(),
             namespace_prefix: String::new(),
-        })
+        }))
         .await
         .map_err(|e| format!("join_mesh failed: {e}"))?
         .into_inner();
@@ -1064,10 +1140,21 @@ pub async fn connect_peer(engine: Arc<Engine>, target: String) -> Result<PeerInf
                         format!("{remote_prefix_bg}{}", event.path)
                     }
                 };
+                let value = match event.value.as_ref().map(proto_to_value).transpose() {
+                    Ok(value) => value,
+                    Err(e) => {
+                        engine_bg.log_event(
+                            crate::event_log::LogLevel::Warn,
+                            "mesh",
+                            format!("ignored an update of '{target_path}': {e}"),
+                        );
+                        continue;
+                    }
+                };
                 engine_bg.apply_mesh_replica_event(
                     &event.origin_engine_id,
                     target_path,
-                    event.value.as_ref().map(proto_to_value),
+                    value,
                     event.hlc,
                     is_shared,
                     event.is_delete,
@@ -1096,9 +1183,13 @@ pub async fn push_remote_put(
     is_delete: bool,
     freeze_op: u32,
 ) -> Result<(), String> {
-    let mut client = MutonseMeshClient::connect(endpoint.clone())
+    let channel = connect_channel(&endpoint)
         .await
         .map_err(|e| format!("failed to connect to peer '{endpoint}': {e}"))?;
+    if value.as_ref().is_some_and(Value::has_bytes) {
+        check_peer_reads_bytes(channel.clone(), &sender_engine_id).await?;
+    }
+    let mut client = MutonseMeshClient::new(channel);
 
     let resp = client
         .put_object(pb::PutObjectRequest {
@@ -1287,11 +1378,25 @@ async fn call_with_limits(
         })?;
     let mut plugin_client = MutonPluginClient::new(channel.clone());
 
+    if args.iter().any(Value::has_bytes) {
+        let check = check_peer_reads_bytes(channel.clone(), &req.sender_engine_id);
+        // Nothing has been sent yet, so running out of time here is a failure to connect.
+        tokio::time::timeout_at(connect_by, check)
+            .await
+            .unwrap_or_else(|_| Err("the handshake timed out".to_string()))
+            .map_err(|e| {
+                crate::executor::RuntimeError::with_code(
+                    "remote.error",
+                    format!("cannot send byte[] to '{endpoint}': {e}"),
+                )
+            })?;
+    }
+
     let alive_channel = channel.clone();
     let rpc = async {
-        match plugin_client.call_message(req.clone()).await {
+        match plugin_client.call_message(request(req.clone())).await {
             Err(status) if status.code() == tonic::Code::Unimplemented => {
-                MutonseMeshClient::new(channel).call_message(req).await
+                MutonseMeshClient::new(channel).call_message(request(req)).await
             }
             other => other,
         }
@@ -1322,11 +1427,10 @@ async fn call_with_limits(
         .into_inner();
 
     if resp.ok {
-        Ok(resp
-            .result
+        resp.result
             .as_ref()
-            .map(proto_to_value)
-            .unwrap_or(Value::Void))
+            .map_or(Ok(Value::Void), proto_to_value)
+            .map_err(|e| crate::executor::RuntimeError::with_code("remote.error", e))
     } else {
         Err(crate::executor::RuntimeError::retryable(
             "remote.error",
@@ -1421,6 +1525,8 @@ pub struct RemoteExecOutput {
     pub stdout: String,
     pub stderr: String,
     pub anonymous_result: Option<(String, Value)>,
+    /// Code of `muton.process:exit`, 0 if the script ended normally.
+    pub exit_code: i32,
 }
 
 /// gRPC client used by `muton_cli` to attach to a running `muton_se` server
@@ -1503,7 +1609,7 @@ impl RemoteClient {
         interactive: bool,
         oneshot: bool,
     ) -> Result<RemoteExecOutput, String> {
-        let req = self.attach_auth(tonic::Request::new(pb::ExecSnippetRequest {
+        let req = self.attach_auth(request(pb::ExecSnippetRequest {
             source: source.to_string(),
             interactive,
             oneshot,
@@ -1530,7 +1636,8 @@ impl RemoteClient {
         let anonymous_result = if !resp.anonymous_path.is_empty() {
             resp.anonymous_value
                 .as_ref()
-                .map(|v| (resp.anonymous_path.clone(), proto_to_value(v)))
+                .map(|v| proto_to_value(v).map(|v| (resp.anonymous_path.clone(), v)))
+                .transpose()?
         } else {
             None
         };
@@ -1538,6 +1645,7 @@ impl RemoteClient {
             stdout: resp.stdout,
             stderr: resp.stderr,
             anonymous_result,
+            exit_code: resp.exit_code as i32,
         })
     }
 

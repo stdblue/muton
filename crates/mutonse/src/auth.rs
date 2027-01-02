@@ -238,7 +238,7 @@ pub fn generate_admin_token() -> String {
 }
 
 #[cfg(windows)]
-fn fill_os_random(buf: &mut [u8]) -> bool {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> bool {
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     #[link(name = "bcrypt")]
     unsafe extern "system" {
@@ -262,7 +262,7 @@ fn fill_os_random(buf: &mut [u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn fill_os_random(buf: &mut [u8]) -> bool {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> bool {
     use std::io::Read;
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         f.read_exact(buf).is_ok()
@@ -272,7 +272,7 @@ fn fill_os_random(buf: &mut [u8]) -> bool {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn fill_os_random(_buf: &mut [u8]) -> bool {
+pub(crate) fn fill_os_random(_buf: &mut [u8]) -> bool {
     false
 }
 

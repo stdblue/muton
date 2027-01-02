@@ -11,6 +11,8 @@ pub enum InferredType {
     String,
     Bool,
     Array,
+    Byte,
+    Bytes,
     Named(String),
     Dynamic,
 }
@@ -23,6 +25,8 @@ impl fmt::Display for InferredType {
             InferredType::String => write!(f, "string"),
             InferredType::Bool => write!(f, "bool"),
             InferredType::Array => write!(f, "array"),
+            InferredType::Byte => write!(f, "byte"),
+            InferredType::Bytes => write!(f, "byte[]"),
             InferredType::Named(n) => write!(f, "{n}"),
             InferredType::Dynamic => write!(f, "dynamic"),
         }
@@ -243,6 +247,8 @@ struct IrBuilder {
     last_reader: BTreeMap<String, BTreeSet<usize>>,
     /// Last block ID that strict-locked a given target path
     last_strict: BTreeMap<String, usize>,
+    /// Last block that may call `muton.process:exit`; every later block waits for it (ADR-029).
+    last_exit: Option<usize>,
     /// Full paths declared with `strict var` in this script (ADR-018)
     strict_vars: BTreeSet<String>,
 }
@@ -272,6 +278,7 @@ impl IrBuilder {
             last_writer: BTreeMap::new(),
             last_reader: BTreeMap::new(),
             last_strict: BTreeMap::new(),
+            last_exit: None,
             strict_vars: BTreeSet::new(),
         }
     }
@@ -2562,6 +2569,15 @@ impl IrBuilder {
             }
         }
 
+        if let Some(prev) = self.last_exit {
+            if prev != id {
+                deps.insert(prev);
+            }
+        }
+        if writes.contains(EXIT_BOUNDARY) {
+            self.last_exit = Some(id);
+        }
+
         for p in &writes {
             // Clear reader sets subsumed by this new write
             let overlapped_readers: Vec<String> = self
@@ -3012,6 +3028,9 @@ fn paths_overlap(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
 }
 
+/// Virtual boundary written by `muton.process:exit`, which ends the whole script (ADR-029).
+const EXIT_BOUNDARY: &str = "muton.process";
+
 /// Known pure read-only L5 built-ins and pure native namespaces that do not mutate `target_path`.
 ///
 /// `muton.array` and `muton.net` only run their callback, whose effects are collected separately.
@@ -3023,10 +3042,11 @@ fn is_pure_readonly_message(
     if matches!(
         target_path,
         "muton.math" | "muton.str" | "muton.array" | "muton.time" | "muton.env" | "muton.net" | "muton.path"
+            | "muton.random" | "muton.csv" | "muton.bytes" | "muton.compress"
     ) {
         return true;
     }
-    if target_path == "muton.json"
+    if matches!(target_path, "muton.json" | "muton.toml" | "muton.yaml")
         && matches!(selector, "from_text" | "to_text" | "is_null" | "or_else" | "NULL")
     {
         return true;
@@ -3047,6 +3067,8 @@ fn is_pure_readonly_message(
                 | "string"
                 | "bool"
                 | "array"
+                | "byte"
+                | "byte[]"
         )
     {
         return true;
@@ -3089,6 +3111,8 @@ fn infer_binding_type(binding: &VarBinding) -> InferredType {
             "string" => InferredType::String,
             "bool" => InferredType::Bool,
             "array" => InferredType::Array,
+            "byte" => InferredType::Byte,
+            "byte[]" => InferredType::Bytes,
             _ => InferredType::Named(joined),
         };
     }
@@ -3116,6 +3140,8 @@ fn infer_expr_type(expr: &Expr) -> InferredType {
             "string" => InferredType::String,
             "bool" => InferredType::Bool,
             "array" => InferredType::Array,
+            "byte" => InferredType::Byte,
+            "byte[]" => InferredType::Bytes,
             _ => InferredType::Dynamic,
         },
         _ => InferredType::Dynamic,

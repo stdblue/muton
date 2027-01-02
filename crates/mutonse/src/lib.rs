@@ -4,6 +4,7 @@
 
 mod admin_ls;
 pub mod auth;
+pub(crate) mod codec;
 pub mod config;
 pub mod event_log;
 pub mod executor;
@@ -103,6 +104,8 @@ pub struct RunOutput {
     pub executed_blocks: usize,
     pub ir: IrProgram,
     pub anonymous_result: Option<(String, Value)>,
+    /// Set when the script ended itself with `muton.process:exit(code)` (ADR-029).
+    pub exit_code: Option<i64>,
 }
 
 /// Core muton script engine instance holding an Object Graph, Lock Manager, and Mesh peers.
@@ -610,6 +613,7 @@ impl Engine {
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
+            exit_code: res.exit_code,
         })
     }
 
@@ -705,6 +709,7 @@ impl Engine {
             executed_blocks: res.executed_blocks,
             ir,
             anonymous_result: res.anonymous_result,
+            exit_code: res.exit_code,
         })
     }
 
@@ -2255,6 +2260,11 @@ impl Engine {
             .set_max_history(max_history);
     }
 
+    /// Whether there is any state worth saving (values, or a history of changes).
+    pub fn has_state(&self) -> bool {
+        !self.graph.read().expect("object graph poisoned").is_pristine()
+    }
+
     /// Number of distinct paths currently holding a lock (for leak diagnostics).
     pub fn active_lock_count(&self) -> usize {
         self.locks.active_lock_count()
@@ -2395,6 +2405,11 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.env"
             | "muton.http"
             | "muton.net"
+            | "muton.process"
+            | "muton.random"
+            | "muton.csv"
+            | "muton.bytes"
+            | "muton.compress"
     )
 }
 

@@ -36,6 +36,9 @@ impl NativeRegistry {
         register_time_builtins(&mut reg);
         register_env_builtins(&mut reg);
         register_http_builtins(&mut reg);
+        register_process_builtins(&mut reg);
+        register_random_builtins(&mut reg);
+        crate::codec::register_builtins(&mut reg);
         reg
     }
 
@@ -62,7 +65,7 @@ fn map_io_error(op: &str, path: &str, err: std::io::Error) -> RuntimeError {
     RuntimeError::with_code(code, format!("{op}('{path}') failed: {err}"))
 }
 
-fn check_arity(fn_name: &str, args: &[Value], expected: usize) -> Result<(), RuntimeError> {
+pub(crate) fn check_arity(fn_name: &str, args: &[Value], expected: usize) -> Result<(), RuntimeError> {
     if args.len() != expected {
         Err(RuntimeError::with_code(
             "call.arity_mismatch",
@@ -206,13 +209,70 @@ fn register_fs_builtins(reg: &mut NativeRegistry) {
         Ok(Value::str(content))
     });
 
-    // muton.fs:write(path, content) -> bool
+    // muton.fs:read_bytes(path) -> byte[]
+    reg.register("muton.fs", "read_bytes", |args| {
+        check_arity("muton.fs:read_bytes", args, 1)?;
+        let path = expect_str_arg("muton.fs:read_bytes", args, 0)?;
+        fs::read(path)
+            .map(Value::bytes)
+            .map_err(|e| map_io_error("muton.fs:read_bytes", path, e))
+    });
+
+    // muton.fs:write(path, content) -> bool (`content` is a string or byte[], here and below)
     reg.register("muton.fs", "write", |args| {
         check_arity("muton.fs:write", args, 2)?;
         let path = expect_str_arg("muton.fs:write", args, 0)?;
-        let content = expect_str_arg("muton.fs:write", args, 1)?;
+        let content = expect_content_arg("muton.fs:write", args, 1)?;
         fs::write(path, content).map_err(|e| map_io_error("muton.fs:write", path, e))?;
         Ok(Value::Bool(true))
+    });
+
+    // muton.fs:append(path, content) -> bool
+    // One write in append mode, so lines added by several processes do not overwrite each other.
+    reg.register("muton.fs", "append", |args| {
+        use std::io::Write;
+        check_arity("muton.fs:append", args, 2)?;
+        let path = expect_str_arg("muton.fs:append", args, 0)?;
+        let content = expect_content_arg("muton.fs:append", args, 1)?;
+        fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(content))
+            .map_err(|e| map_io_error("muton.fs:append", path, e))?;
+        Ok(Value::Bool(true))
+    });
+
+    // muton.fs:size(path) -> integer (bytes)
+    reg.register("muton.fs", "size", |args| {
+        check_arity("muton.fs:size", args, 1)?;
+        let path = expect_str_arg("muton.fs:size", args, 0)?;
+        let meta = fs::metadata(path).map_err(|e| map_io_error("muton.fs:size", path, e))?;
+        if !meta.is_file() {
+            return Err(RuntimeError::with_code(
+                "io.error",
+                format!("muton.fs:size('{path}') failed: not a regular file"),
+            ));
+        }
+        Ok(Value::Int(meta.len() as i64))
+    });
+
+    // muton.fs:modified(path) -> integer (Unix seconds, like `muton.time:now`)
+    reg.register("muton.fs", "modified", |args| {
+        check_arity("muton.fs:modified", args, 1)?;
+        let path = expect_str_arg("muton.fs:modified", args, 0)?;
+        let time = fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map_err(|e| map_io_error("muton.fs:modified", path, e))?;
+        let secs = match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            // Before 1970: round towards the past, like the times after it.
+            Err(e) => {
+                let d = e.duration();
+                -(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0)
+            }
+        };
+        Ok(Value::Int(secs))
     });
 
     // muton.fs:write_atomic(path, content) -> bool
@@ -221,8 +281,8 @@ fn register_fs_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.fs", "write_atomic", |args| {
         check_arity("muton.fs:write_atomic", args, 2)?;
         let path = expect_str_arg("muton.fs:write_atomic", args, 0)?;
-        let content = expect_str_arg("muton.fs:write_atomic", args, 1)?;
-        write_atomic(std::path::Path::new(path), content.as_bytes())
+        let content = expect_content_arg("muton.fs:write_atomic", args, 1)?;
+        write_atomic(std::path::Path::new(path), content)
             .map_err(|e| map_io_error("muton.fs:write_atomic", path, e))?;
         Ok(Value::Bool(true))
     });
@@ -318,7 +378,7 @@ fn register_path_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.path", "join_all", |args| {
         check_arity("muton.path:join_all", args, 1)?;
         let items = match &args[0] {
-            Value::Array(arr) => arr,
+            v @ (Value::Array(_) | Value::Bytes(_)) => v.elements().unwrap_or_default(),
             other => {
                 return Err(RuntimeError::with_code(
                     "type.mismatch",
@@ -402,7 +462,23 @@ fn register_path_builtins(reg: &mut NativeRegistry) {
     });
 }
 
-fn expect_str_arg<'a>(
+/// What a file is filled with: text (as UTF-8) or bytes.
+fn expect_content_arg<'a>(
+    fn_name: &str,
+    args: &'a [Value],
+    idx: usize,
+) -> Result<&'a [u8], RuntimeError> {
+    match args.get(idx) {
+        Some(Value::Bytes(bytes)) => Ok(bytes),
+        Some(Value::String(s)) => Ok(visible_text(s).as_bytes()),
+        other => Err(RuntimeError::with_code(
+            "type.mismatch",
+            format!("{fn_name}: argument {} must be string or byte[], got {other:?}", idx + 1),
+        )),
+    }
+}
+
+pub(crate) fn expect_str_arg<'a>(
     fn_name: &str,
     args: &'a [Value],
     idx: usize,
@@ -488,7 +564,8 @@ fn register_json_builtins(reg: &mut NativeRegistry) {
     });
 }
 
-enum JsonNode {
+#[derive(Clone)]
+pub(crate) enum JsonNode {
     Scalar(Value),
     Array(Vec<JsonNode>),
     Object(BTreeMap<String, JsonNode>),
@@ -497,6 +574,10 @@ enum JsonNode {
 impl JsonNode {
     fn from_value(v: &Value) -> Self {
         match v {
+            Value::Byte(b) => JsonNode::Scalar(Value::Int(i64::from(*b))),
+            Value::Bytes(items) => JsonNode::Array(
+                items.iter().map(|b| JsonNode::Scalar(Value::Int(i64::from(*b)))).collect(),
+            ),
             Value::Array(items) => {
                 JsonNode::Array(items.iter().map(JsonNode::from_value).collect())
             }
@@ -512,27 +593,38 @@ impl JsonNode {
         }
     }
 
+    /// JSON text of this node.
     fn write_to(&self, out: &mut String) {
+        self.write_json(out, false);
+    }
+
+    /// `keep_float` writes `1.0` as `1.0`, not `1`, for text that is read back into values.
+    fn write_json(&self, out: &mut String, keep_float: bool) {
         match self {
             JsonNode::Scalar(Value::Void) => out.push_str("null"),
             JsonNode::Scalar(Value::String(s)) if s.as_str() == JSON_NULL_SENTINEL => out.push_str("null"),
             JsonNode::Scalar(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
             JsonNode::Scalar(Value::Int(n)) => out.push_str(&n.to_string()),
             JsonNode::Scalar(Value::Float(f)) => {
-                if f.is_finite() {
+                if f.is_finite() && keep_float {
+                    out.push_str(&format!("{f:?}"));
+                } else if f.is_finite() {
                     out.push_str(&f.to_string());
                 } else {
                     out.push_str("null");
                 }
             }
             JsonNode::Scalar(Value::String(s)) => write_json_string(s, out),
+            JsonNode::Scalar(v @ (Value::Byte(_) | Value::Bytes(_))) => {
+                JsonNode::from_value(v).write_json(out, keep_float)
+            }
             JsonNode::Scalar(Value::Array(items)) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    JsonNode::from_value(item).write_to(out);
+                    JsonNode::from_value(item).write_json(out, keep_float);
                 }
                 out.push(']');
             }
@@ -542,7 +634,7 @@ impl JsonNode {
                     if i > 0 {
                         out.push(',');
                     }
-                    item.write_to(out);
+                    item.write_json(out, keep_float);
                 }
                 out.push(']');
             }
@@ -554,7 +646,7 @@ impl JsonNode {
                     }
                     write_json_string(k, out);
                     out.push(':');
-                    v.write_to(out);
+                    v.write_json(out, keep_float);
                 }
                 out.push('}');
             }
@@ -578,7 +670,7 @@ fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn entries_to_json_node(entries: &[(String, Value)]) -> Result<JsonNode, String> {
+pub(crate) fn entries_to_json_node(entries: &[(String, Value)]) -> Result<JsonNode, String> {
     if entries.len() == 1 && entries[0].0 == "." {
         return Ok(JsonNode::from_value(&entries[0].1));
     }
@@ -615,7 +707,7 @@ fn insert_nested(map: &mut BTreeMap<String, JsonNode>, segments: &[&str], val: J
     }
 }
 
-fn flatten_json_node(prefix: &str, node: &JsonNode, out: &mut Vec<(String, Value)>) {
+pub(crate) fn flatten_json_node(prefix: &str, node: &JsonNode, out: &mut Vec<(String, Value)>) {
     match node {
         JsonNode::Object(map) => {
             if map.is_empty() {
@@ -654,7 +746,7 @@ fn json_node_to_value(node: &JsonNode) -> Value {
         JsonNode::Array(items) => Value::array(items.iter().map(json_node_to_value).collect()),
         JsonNode::Object(_) => {
             let mut s = String::from(JSON_OBJ_SENTINEL_PREFIX);
-            node.write_to(&mut s);
+            node.write_json(&mut s, true);
             Value::str(s)
         }
     }
@@ -936,7 +1028,12 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
     });
     reg.register("muton.str", "join", |args| {
         let items = match args.first() {
-            Some(Value::Array(elems)) => elems.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            Some(v @ (Value::Array(_) | Value::Bytes(_))) => v
+                .elements()
+                .unwrap_or_default()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             Some(other) => {
                 return Err(RuntimeError::with_code(
                     "type.mismatch",
@@ -1098,7 +1195,7 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
             ));
         }
         let items = match &args[0] {
-            Value::Array(arr) => arr.as_slice(),
+            v @ (Value::Array(_) | Value::Bytes(_)) => v.elements().unwrap_or_default(),
             other => {
                 return Err(RuntimeError::with_code(
                     "type.mismatch",
@@ -1107,7 +1204,7 @@ fn register_str_builtins(reg: &mut NativeRegistry) {
             }
         };
         let template = expect_str_arg("muton.str:format", args, 1)?;
-        format_template(items, template).map(Value::str)
+        format_template(&items, template).map(Value::str)
     });
 }
 
@@ -1241,7 +1338,7 @@ fn expect_num_arg(fn_name: &str, args: &[Value], idx: usize) -> Result<f64, Runt
     }
 }
 
-fn expect_int_arg(fn_name: &str, args: &[Value], idx: usize) -> Result<i64, RuntimeError> {
+pub(crate) fn expect_int_arg(fn_name: &str, args: &[Value], idx: usize) -> Result<i64, RuntimeError> {
     match args.get(idx) {
         Some(Value::Int(n)) => Ok(*n),
         Some(other) => Err(RuntimeError::with_code(
@@ -1264,12 +1361,14 @@ fn expect_num_array_arg(
     idx: usize,
 ) -> Result<Vec<f64>, RuntimeError> {
     match args.get(idx) {
-        Some(Value::Array(elems)) => {
+        Some(v @ (Value::Array(_) | Value::Bytes(_))) => {
+            let elems = v.elements().unwrap_or_default();
             let mut out = Vec::with_capacity(elems.len());
             for (i, e) in elems.iter().enumerate() {
                 match e {
                     Value::Float(f) => out.push(*f),
                     Value::Int(n) => out.push(*n as f64),
+                    Value::Byte(b) => out.push(f64::from(*b)),
                     other => {
                         return Err(RuntimeError::with_code(
                             "type.mismatch",
@@ -1715,6 +1814,38 @@ fn require_ts_arg(fn_name: &str, args: &[Value]) -> Result<i64, RuntimeError> {
     expect_int_arg(fn_name, args, 0)
 }
 
+/// Headers as an array of `[name, value]` pairs.
+fn expect_header_arg(
+    fn_name: &str,
+    args: &[Value],
+    idx: usize,
+) -> Result<Vec<(String, String)>, RuntimeError> {
+    let mismatch = || {
+        RuntimeError::with_code(
+            "type.mismatch",
+            format!(
+                "{fn_name}: argument {} must be an array of [name, value] string pairs, such as [[\"Authorization\", \"Bearer ...\"]]",
+                idx + 1
+            ),
+        )
+    };
+    let Some(Value::Array(items)) = args.get(idx) else {
+        return Err(mismatch());
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Array(pair) => match pair.as_slice() {
+                [Value::String(n), Value::String(v)] => {
+                    Ok((visible_text(n).to_string(), visible_text(v).to_string()))
+                }
+                _ => Err(mismatch()),
+            },
+            _ => Err(mismatch()),
+        })
+        .collect()
+}
+
 fn register_http_builtins(reg: &mut NativeRegistry) {
     reg.register("muton.http", "get", |args| {
         if args.len() != 2 {
@@ -1776,6 +1907,20 @@ fn register_http_builtins(reg: &mut NativeRegistry) {
         let resp = crate::http_client::send_request(method, url, body, timeout_ms, None)?;
         crate::http_client::ensure_success_body(resp, url).map(Value::str)
     });
+    // muton.http:request_with_headers(method, url, headers, body, timeout_ms) -> string
+    reg.register("muton.http", "request_with_headers", |args| {
+        const NAME: &str = "muton.http:request_with_headers";
+        check_arity(NAME, args, 5)?;
+        let method = expect_str_arg(NAME, args, 0)?;
+        let url = expect_str_arg(NAME, args, 1)?;
+        let headers = expect_header_arg(NAME, args, 2)?;
+        let body = expect_str_arg(NAME, args, 3)?;
+        let timeout_ms = expect_int_arg(NAME, args, 4)?;
+        let resp = crate::http_client::send_request_with_headers(
+            method, url, &headers, body, timeout_ms, None,
+        )?;
+        crate::http_client::ensure_success_body(resp, url).map(Value::str)
+    });
     reg.register("muton.http", "is_unknown_outcome", |args| {
         if args.len() != 1 {
             return Err(RuntimeError::with_code(
@@ -1788,6 +1933,88 @@ fn register_http_builtins(reg: &mut NativeRegistry) {
         }
         let code = expect_str_arg("muton.http:is_unknown_outcome", args, 0)?;
         Ok(Value::Bool(crate::http_client::is_unknown_outcome_code(code)))
+    });
+}
+
+/// `muton.process:exit(code)` ends the running script with that exit code (ADR-029).
+fn register_process_builtins(reg: &mut NativeRegistry) {
+    reg.register("muton.process", "exit", |args| {
+        check_arity("muton.process:exit", args, 1)?;
+        let code = expect_int_arg("muton.process:exit", args, 0)?;
+        if !(0..=255).contains(&code) {
+            return Err(RuntimeError::with_code(
+                "value.out_of_range",
+                format!("muton.process:exit: code must be 0 to 255, got {code}"),
+            ));
+        }
+        Err(RuntimeError::exit(code))
+    });
+}
+
+/// Random bytes from the operating system. There is no weaker fallback.
+fn random_bytes<const N: usize>() -> Result<[u8; N], RuntimeError> {
+    let mut buf = [0u8; N];
+    if crate::auth::fill_os_random(&mut buf) {
+        Ok(buf)
+    } else {
+        Err(RuntimeError::with_code(
+            "io.error",
+            "muton.random: the operating system's random source is not available",
+        ))
+    }
+}
+
+fn random_u64() -> Result<u64, RuntimeError> {
+    random_bytes::<8>().map(u64::from_le_bytes)
+}
+
+fn register_random_builtins(reg: &mut NativeRegistry) {
+    // muton.random:uuid -> string (version 4, RFC 9562)
+    reg.register("muton.random", "uuid", |args| {
+        check_arity("muton.random:uuid", args, 0)?;
+        let mut b = random_bytes::<16>()?;
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        let mut out = String::with_capacity(36);
+        for (i, byte) in b.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                out.push('-');
+            }
+            out.push_str(&format!("{byte:02x}"));
+        }
+        Ok(Value::str(out))
+    });
+    // muton.random:integer(min, max) -> integer, both ends included
+    reg.register("muton.random", "integer", |args| {
+        check_arity("muton.random:integer", args, 2)?;
+        let min = expect_int_arg("muton.random:integer", args, 0)?;
+        let max = expect_int_arg("muton.random:integer", args, 1)?;
+        if min > max {
+            return Err(RuntimeError::with_code(
+                "value.out_of_range",
+                format!("muton.random:integer: min ({min}) is greater than max ({max})"),
+            ));
+        }
+        let span = max.wrapping_sub(min) as u64;
+        let offset = if span == u64::MAX {
+            random_u64()?
+        } else {
+            // Draw again above the largest multiple, so that every value is equally likely.
+            let count = span + 1;
+            let limit = u64::MAX - (u64::MAX % count + 1) % count;
+            loop {
+                let r = random_u64()?;
+                if r <= limit {
+                    break r % count;
+                }
+            }
+        };
+        Ok(Value::Int(min.wrapping_add(offset as i64)))
+    });
+    // muton.random:float -> float in [0, 1)
+    reg.register("muton.random", "float", |args| {
+        check_arity("muton.random:float", args, 0)?;
+        Ok(Value::Float((random_u64()? >> 11) as f64 / (1u64 << 53) as f64))
     });
 }
 
