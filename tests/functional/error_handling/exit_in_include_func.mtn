@@ -1,0 +1,6 @@
+// 目的: 取り込んだファイルの func が muton.script:exit を呼んでも、後の {} は動かない（ADR-029）
+// 状態: PASS（v0.4.1）
+warding i "fixtures/exits_in_func.mtn";
+{ stdout << "前\n"; }
+{ i:stop(8); }
+{ stdout << "後の {} も動かない\n"; }

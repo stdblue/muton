@@ -104,7 +104,7 @@ pub struct RunOutput {
     pub executed_blocks: usize,
     pub ir: IrProgram,
     pub anonymous_result: Option<(String, Value)>,
-    /// Set when the script ended itself with `muton.process:exit(code)` (ADR-029).
+    /// Set when the script ended itself with `muton.script:exit(code)` (ADR-029).
     pub exit_code: Option<i64>,
 }
 
@@ -544,12 +544,7 @@ impl Engine {
                 .or(default_sid)
                 .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)))
         };
-        let ir = muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, &sid, header.warding);
-        let file_ns = format!("mutonse.{}.{}", self.id, sid);
-        if oneshot {
-            check_oneshot_dangling_refs(&ir, &file_ns)?;
-        }
-        let mut warnings = ir.warnings.clone();
+        let mut warnings = Vec::new();
         let mut include_stack = Vec::new();
         if let Some(sf) = source_file {
             include_stack.push(sf.to_string());
@@ -562,7 +557,18 @@ impl Engine {
             &mut prevalidated,
             &mut warnings,
         )?;
-
+        let ir = muton_lang::ir::lower_to_ir_with_includes(
+            &program,
+            &self.id,
+            &sid,
+            header.warding,
+            include_may_exit(&prevalidated, base_dir),
+        );
+        warnings.splice(0..0, ir.warnings.iter().cloned());
+        let file_ns = format!("mutonse.{}.{}", self.id, sid);
+        if oneshot {
+            check_oneshot_dangling_refs(&ir, &file_ns)?;
+        }
         struct OneshotGuard<'a> {
             engine: &'a Engine,
             file_ns: Option<String>,
@@ -664,9 +670,7 @@ impl Engine {
         muton_lang::alias::resolve_aliases_keeping_source(&mut program, source, None)
             .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
         let boundary = header.boundary.as_deref().unwrap_or("repl");
-        let ir =
-            muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, boundary, header.warding);
-        let mut warnings = ir.warnings.clone();
+        let mut warnings = Vec::new();
         let mut include_stack = Vec::new();
         let mut prevalidated = std::collections::HashMap::new();
         self.prevalidate_includes_program(
@@ -676,6 +680,14 @@ impl Engine {
             &mut prevalidated,
             &mut warnings,
         )?;
+        let ir = muton_lang::ir::lower_to_ir_with_includes(
+            &program,
+            &self.id,
+            boundary,
+            header.warding,
+            include_may_exit(&prevalidated, None),
+        );
+        warnings.splice(0..0, ir.warnings.iter().cloned());
         {
             let mut reg = self.funcs.write().expect("func registry poisoned");
             reg.prevalidated_includes.extend(prevalidated);
@@ -2411,12 +2423,42 @@ fn is_builtin_virtual_import(mod_name: &str) -> bool {
             | "muton.env"
             | "muton.http"
             | "muton.net"
-            | "muton.process"
+            | "muton.script"
             | "muton.random"
             | "muton.csv"
             | "muton.bytes"
             | "muton.compress"
     )
+}
+
+/// Tells whether the script file at an include path, resolved from `base_dir`, may call
+/// `muton.script:exit` itself or through a file it includes (ADR-029).
+///
+/// Any use of the name `exit` counts. A false hit only makes later blocks wait.
+fn include_may_exit(
+    prevalidated: &std::collections::HashMap<String, executor::PrevalidatedInclude>,
+    base_dir: Option<&Path>,
+) -> impl Fn(&str) -> bool + 'static {
+    let exiting: std::collections::HashSet<String> = prevalidated
+        .iter()
+        .map(|(path, file)| (path, format!("{:?}", file.program)))
+        .filter(|(_, ast)| ast.contains("\"exit\""))
+        .map(|(path, _)| path.clone())
+        .collect();
+    // A file that includes others is counted as soon as any included file may exit.
+    let including: std::collections::HashSet<String> = prevalidated
+        .iter()
+        .filter(|(_, file)| !exiting.is_empty() && format!("{:?}", file.program).contains("Include {"))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let base_dir = base_dir.map(Path::to_path_buf);
+    move |path| {
+        let resolved = base_dir.as_ref().map_or_else(|| PathBuf::from(path), |dir| dir.join(path));
+        fs::canonicalize(resolved).is_ok_and(|p| {
+            let p = p.to_string_lossy();
+            exiting.contains(p.as_ref()) || including.contains(p.as_ref())
+        })
+    }
 }
 
 /// Parse a `mutonse:<selector> [args...]` or `mutonse:<selector>(arg1, arg2)` command body

@@ -1,0 +1,3 @@
+import muton.script;
+var n = 0;
+func stop(code) { n = 1; muton.script:exit(code); }

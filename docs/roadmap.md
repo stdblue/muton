@@ -165,7 +165,7 @@ flowchart LR
 
 ### 実装対象（`v0.4.0` までの確認で見つかったもの、2027-01-02 決定）
 
-- `muton.fs` の追記・サイズ・更新時刻、`muton.random`（UUID・乱数）、`muton.http` の任意のヘッダー、`muton.process:exit(code)`（#38、[ADR-029](design-decisions.md)）。
+- `muton.fs` の追記・サイズ・更新時刻、`muton.random`（UUID・乱数）、`muton.http` の任意のヘッダー、`muton.script:exit(code)`（#38、[ADR-029](design-decisions.md)）。
 - 失敗した `run --state` でも、確定済みの `{}` の変更を保存する。Undo 履歴の上限を CLI と設定ファイルで変えられるようにする（`--history-limit`）。
 - ファイル直下の型宣言を、別の `{}` や REPL の次の行からの代入でも検査する。
 

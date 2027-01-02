@@ -113,7 +113,7 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 - 復元は全部か、なしか。読めない・定義を解析できない・ライブラリが見つからないときは、終了コード 1 で起動を止め、状態ファイルを変えない。つながらないプラグインと、型の合わない値は、イベントログに警告を残して続ける。
 - **耐久確定とメモリ確定の境界（`v0.4.0`）**: `commit` / `:commit` はメモリ上の Undo 履歴を確定するだけ（ディスクには書かない）。耐久確定は `save_state` / `:save` / グレースフル終了時に行い、チェックサム付きエンベロープ（`MTNS\x01` + 長さ + IEEE CRC-32、旧生の Protobuf v1/v2 も読み込み互換）をユニークな一時ファイルへ書き出し、`sync_all` → 元ファイルを消さない原子的置換 → 親ディレクトリ同期（Unix）の完了をもって確定する。書き込み途中に残った `.muton-tmp-*` は起動時の復元には影響せず、10 分より古いものは起動時と保存時に消す。
 - **停止時の保存（`v0.4.0`）**: `muton_se --permanent` は `Ctrl+C`・`SIGTERM`（Windows では `Ctrl+Break`・コンソールを閉じる操作・システムの終了も）・`:shutdown` で、確定済みの状態を保存して終わる。`kill -9` や電源断では、最後に保存した時点に戻る。
-- **スクリプトが失敗したとき・`muton.process:exit` で終えたとき（`v0.4.1`）**: `muton_cli run --state` は、確定済みの `{}` の変更を保存してから終わる。終了コードは、失敗なら 1、`exit(code)` なら `code`（[ADR-029](design-decisions.md)）。
+- **スクリプトが失敗したとき・`muton.script:exit` で終えたとき（`v0.4.1`）**: `muton_cli run --state` は、確定済みの `{}` の変更を保存してから終わる。終了コードは、失敗なら 1、`exit(code)` なら `code`（[ADR-029](design-decisions.md)）。
 - **Undo 履歴の上限（`v0.4.1`）**: 既定は 100 件。`muton_cli repl` と `muton_se` の `--history-limit <n>`、または設定ファイルの `history_limit` で変える。`0` は無制限。常駐エンジンでは、起動するときに指定する（`--attach` とは併用できない）。
 - 状態ファイルには `func` のソースが入る。読み込むだけでは実行されないが、呼べば動く。出どころの分からない状態ファイルを `--state` や `:load` に渡さないこと。
 - CLI オプション：`--state <file>` / `--state-dir <dir>` で保存先を指定、`--no-state` で無効化。REPL からは `:save [file]` / `:load [file]` で手動保存・復元も可能。
@@ -131,6 +131,7 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 - **ユーザー別ランタイム領域**: Windows は `%LOCALAPPDATA%\muton\`、Unix は `$HOME/.muton/`（`0700`/`0600`）配下に `profiles/<name>.conf`、`state/<engine_id>.bin`、`run/<engine_id>.token`、`logs/<engine_id>.log` を分離配置する。
 - **Bearer トークン認証（Phase 1）**: `Engine` 起動時に 256-bit ランダム管理トークンを生成し `run/<engine_id>.token` へ書き出す。`ExecCommand` / `ExecSnippet` の gRPC 呼び出しでは `authorization: Bearer <token>` の検証を必須とする（`muton_cli` はローカルのトークンファイルを自動読み込み、`--token` / `MUTON_ADMIN_TOKEN` 指定も可）。
 - **グレースフル終了（`Engine::graceful_shutdown`）**: `Ctrl+C` または認証済み `:shutdown`（`muton_cli stop`）を受け取ると、進行中 gRPC をドレインしたうえで **① `public shared` 最新状態のピアフラッシュ → ② オーナーサービスの `unregister` ＆ `LeavePeer` RPC 送信（相手側の `mutonse.<peer_id>.*` マウント削除）→ ③ `save_state` → ④ エンドポイント・トークン削除** を順に実行する。
+- **スクリプトの離脱とエンジンの離脱（[ADR-029](design-decisions.md)）**: `muton.script:exit(code)` は、呼んだスクリプトだけを終える。エンジンをメッシュから離脱させて止めるのは `mutonse:shutdown` である。REPL の `:exit` は匿名のスクリプト空間の離脱で、その結果、稼働するオブジェクトが無くなったエンジンは停止する。
 - **起動プロファイル（`--profile <name>`）**: 標準プロファイル `default` を中心とし、`muton_cli` が非 `permanent` で起動した `muton_se` は `:quit` / EOF 時に自動でグレースフル終了する。
 - **構造化イベントログ**: `EventLogger` によりライフサイクル・認証・メッシュ・管理コマンドをリングバッファ（512 件）および `logs/<engine_id>.log` に記録し、`-v`/`--verbose`/`--log-level` で制御、`:logs [N]` および `muton_cli logs` で参照できる。
 

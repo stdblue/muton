@@ -122,8 +122,8 @@ var text = muton.fs:read_bytes("log.gz") >> muton.compress:gunzip >> muton.bytes
 - `uuid() -> string`（UUID v4）, `integer(min, max) -> integer`（両端を含む。`min > max` は `value.out_of_range`）, `float() -> float`（0 以上 1 未満）
 - 種（seed）は指定できず、同じ並びは再現できない
 
-### `muton.process`（`v0.4.1` — [ADR-029](design-decisions.md)）
-- `exit(code)`: スクリプトを終了コード `code`（0〜255）で終える。それまでの変更は確定し、`try` / `recover` では捕まらず、後に書いた `{}` は動かない。取り消して止めたいときは `bail` を使う
+### `muton.script`（`v0.4.1` — [ADR-029](design-decisions.md)）
+- `exit(code)`: スクリプトを終了コード `code`（0〜255）で終える。それまでの変更は確定し、`try` / `recover` では捕まらず、後に書いた `{}` は動かない。取り消して止めたいときは `bail` を使う。終わるのはこのスクリプトだけで、エンジンは止めない（エンジンを止めるのは `mutonse:shutdown`）
 
 ### `muton.path`（純粋パス操作・I/O なし）
 - `join(base, child) -> string`, `join_all(parts_array) -> string`

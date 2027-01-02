@@ -9,7 +9,7 @@
 - **バイトの型 `byte` とバイト列の型 `byte[]`**（[ADR-028](docs/design-decisions.md)、うぇね決定 2027-01-02）: `array<byte>` と `bytes` は `byte[]` の別の書き方です。変換は `1:byte`、`[1, 2]:byte[]` のように必ず明示します。使い方は [言語仕様 4.3](docs/muton-script.md) にまとめました。
 - **バイナリと圧縮**: `muton.fs:read_bytes` で UTF-8 でないファイルも読め、`write` / `write_atomic` は `byte[]` も書けます。`muton.compress` は gzip と zlib、`muton.bytes` は UTF-8・16 進との変換です。
 - **CSV / TOML / YAML**: `muton.csv`、`muton.toml`、`muton.yaml`。
-- **`muton.process:exit(code)`**（Issue #38、[ADR-029](docs/design-decisions.md)）: スクリプトを任意の終了コードで終えます。
+- **`muton.script:exit(code)`**（Issue #38、[ADR-029](docs/design-decisions.md)）: スクリプトを任意の終了コードで終えます。エンジンは止めません。
 - **`muton.fs:append` / `size` / `modified`**: 複数のプロセスから追記しても、互いの行を消しません。
 - **`muton.random`**: `uuid` / `integer(min, max)` / `float`。
 - **`muton.http:request_with_headers`**: 任意のヘッダーを付けて送れます。

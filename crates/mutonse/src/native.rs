@@ -1936,15 +1936,15 @@ fn register_http_builtins(reg: &mut NativeRegistry) {
     });
 }
 
-/// `muton.process:exit(code)` ends the running script with that exit code (ADR-029).
+/// `muton.script:exit(code)` ends the running script with that exit code (ADR-029).
 fn register_process_builtins(reg: &mut NativeRegistry) {
-    reg.register("muton.process", "exit", |args| {
-        check_arity("muton.process:exit", args, 1)?;
-        let code = expect_int_arg("muton.process:exit", args, 0)?;
+    reg.register("muton.script", "exit", |args| {
+        check_arity("muton.script:exit", args, 1)?;
+        let code = expect_int_arg("muton.script:exit", args, 0)?;
         if !(0..=255).contains(&code) {
             return Err(RuntimeError::with_code(
                 "value.out_of_range",
-                format!("muton.process:exit: code must be 0 to 255, got {code}"),
+                format!("muton.script:exit: code must be 0 to 255, got {code}"),
             ));
         }
         Err(RuntimeError::exit(code))

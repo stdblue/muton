@@ -165,7 +165,7 @@ pub struct ExecSnippetResponse {
     pub error: String,
     #[prost(bool, tag = "7")]
     pub oneshot: bool,
-    /// Code of `muton.process:exit`, 0 if the script ended normally (ADR-029).
+    /// Code of `muton.script:exit`, 0 if the script ended normally (ADR-029).
     #[prost(uint32, tag = "8")]
     pub exit_code: u32,
 }

@@ -127,7 +127,7 @@ message ExecSnippetResponse {
   string error = 6;
   // True if the engine honoured `oneshot`. Engines older than v0.4.0 never set it.
   bool oneshot = 7;
-  // Code of muton.process:exit, 0 if the script ended normally (ADR-029).
+  // Code of muton.script:exit, 0 if the script ended normally (ADR-029).
   uint32 exit_code = 8;
 }
 

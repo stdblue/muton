@@ -433,11 +433,11 @@ impl RuntimeError {
         }
     }
 
-    /// Raised by `muton.process:exit`. It is not a failure and no `recover` catches it (ADR-029).
+    /// Raised by `muton.script:exit`. It is not a failure and no `recover` catches it (ADR-029).
     pub(crate) fn exit(code: i64) -> Self {
         let mut err = Self::with_code(
             EXIT_CODE,
-            format!("muton.process:exit({code}) can only end a running script"),
+            format!("muton.script:exit({code}) can only end a running script"),
         );
         err.user_code = code;
         err
@@ -502,7 +502,7 @@ pub struct BlockExecResult {
     pub new_module_funcs: HashMap<(String, String), FuncDecl>,
     pub new_module_func_origins: HashMap<(String, String), String>,
     pub new_loaded_includes: HashMap<String, String>,
-    /// Set when the block called `muton.process:exit` (ADR-029).
+    /// Set when the block called `muton.script:exit` (ADR-029).
     pub exit_code: Option<i64>,
     pub stdout: String,
     pub stderr: String,
@@ -594,7 +594,7 @@ fn cooperative_loop_yield(iters: &mut usize) {
 /// (including `d(1000)` and `d(10000)`) without overflowing the OS thread stack.
 pub const MAX_CALL_DEPTH: usize = 16_384;
 
-/// `RuntimeError::code` that carries `muton.process:exit` up to the block that runs it.
+/// `RuntimeError::code` that carries `muton.script:exit` up to the block that runs it.
 const EXIT_CODE: &str = "process.exit";
 
 /// Recorded for a variable declared again without a type: it accepts any value.
@@ -2086,7 +2086,7 @@ impl<'f> ExecContext<'f> {
         Ok(())
     }
 
-    /// Run a statement of the block itself. `muton.process:exit` ends the block like `break`.
+    /// Run a statement of the block itself. `muton.script:exit` ends the block like `break`.
     fn exec_block_stmt(
         &mut self,
         stmt: &Stmt,

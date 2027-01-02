@@ -20,7 +20,7 @@ LLM（と人間）が「まとんは普通こう書く」を学ぶためのサ�
 | [10_text_processing.mtn](10_text_processing.mtn) | stdin の行処理、muton.str、正規表現 |
 | [11_json_fs_time_env.mtn](11_json_fs_time_env.mtn) | JSON と NULL、ファイル、時刻、環境変数、数学 |
 | [12_const_and_serialize.mtn](12_const_and_serialize.mtn) | const、serialize / restore |
-| [13_bytes_and_formats.mtn](13_bytes_and_formats.mtn) | byte / byte[]、圧縮、CSV / TOML / YAML、`muton.process:exit`（v0.4.1） |
+| [13_bytes_and_formats.mtn](13_bytes_and_formats.mtn) | byte / byte[]、圧縮、CSV / TOML / YAML、`muton.script:exit`（v0.4.1） |
 
 1 つの要点だけを示す短いサンプルです。
 
