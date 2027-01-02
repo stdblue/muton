@@ -298,10 +298,12 @@ impl Engine {
     /// 2. Unregister all mesh services owned by this engine and notify connected peers of departure.
     /// 3. Persist local root state snapshot (if a state file is configured).
     /// 4. Clean up local endpoint discovery entry and admin token file.
-    pub async fn graceful_shutdown(&self) {
+    ///
+    /// Returns the error if the configured state file could not be written.
+    pub async fn graceful_shutdown(&self) -> Result<(), String> {
         self.request_shutdown();
         if self.shutdown_done.swap(true, Ordering::SeqCst) {
-            return;
+            return Ok(());
         }
 
         let peers_snapshot = self.peers.read().expect("peers lock poisoned").clone();
@@ -380,6 +382,7 @@ impl Engine {
         }
 
         // 3. Persist state snapshot if configured
+        let mut saved = Ok(());
         if let Some(sf) = self.state_file_path() {
             match self.save_state(&sf) {
                 Ok(n) => self.log_event(
@@ -387,11 +390,11 @@ impl Engine {
                     "lifecycle",
                     format!("saved {n} root object(s) to {}", sf.display()),
                 ),
-                Err(err) => self.log_event(
-                    event_log::LogLevel::Warn,
-                    "lifecycle",
-                    format!("failed to save state to '{}': {err}", sf.display()),
-                ),
+                Err(err) => {
+                    let msg = format!("failed to save state to '{}': {err}", sf.display());
+                    self.log_event(event_log::LogLevel::Warn, "lifecycle", msg.clone());
+                    saved = Err(msg);
+                }
             }
         }
 
@@ -403,6 +406,7 @@ impl Engine {
             "lifecycle",
             format!("graceful shutdown complete for mutonse.{}", self.id),
         );
+        saved
     }
 
     /// Inject an in-memory string as `stdin` for this engine (useful for tests/embedding).
@@ -1712,11 +1716,10 @@ impl Engine {
             }
         }
 
-        let working_copy = self
-            .graph
-            .read()
-            .expect("object graph poisoned")
-            .clone_working_copy();
+        let (working_copy, started_at) = {
+            let g = self.graph.read().expect("object graph poisoned");
+            (g.clone_working_copy(), g.disposal_epoch())
+        };
         let funcs_snapshot = self.funcs.read().expect("func registry poisoned").clone();
         let resolved_target = if !target_path.starts_with("mutonse.")
             && !funcs_snapshot.shared_roots.contains(target_path.split('.').next().unwrap_or(""))
@@ -1756,6 +1759,9 @@ impl Engine {
                 .collect();
             {
                 let mut g = self.graph.write().expect("object graph poisoned");
+                if let Some(path) = changes.keys().find(|p| g.disposed_after(p, started_at)) {
+                    return Err(format!("object '{path}' belongs to a disposed boundary"));
+                }
                 g.attach(format!("remote_call:{target_path}:{selector}"), changes);
             }
             self.propagate_changes(&pairs, &[], &[]);
@@ -1805,7 +1811,14 @@ impl Engine {
                 }
             }
         }
-        g.attach(format!("share:{remote_id}"), shared);
+        let frozen = g.frozen_paths();
+        g.attach_full_with_history(
+            format!("share:{remote_id}"),
+            shared,
+            BTreeSet::new(),
+            frozen,
+            false,
+        );
     }
 
     pub(crate) fn apply_mesh_replica_event(
@@ -1850,17 +1863,18 @@ impl Engine {
         if is_delete {
             let mut del = BTreeSet::new();
             del.insert(target_path);
-            g.attach_full(format!("mesh_del:{origin_id}"), BTreeMap::new(), del, frozen);
+            g.attach_full_with_history(format!("mesh_del:{origin_id}"), BTreeMap::new(), del, frozen, false);
         } else if let Some(v) = value {
             let mut changes = BTreeMap::new();
             changes.insert(target_path, v);
-            g.attach_full(format!("mesh:{origin_id}"), changes, BTreeSet::new(), frozen);
+            g.attach_full_with_history(format!("mesh:{origin_id}"), changes, BTreeSet::new(), frozen, false);
         } else if freeze_op != 0 {
-            g.attach_full(
+            g.attach_full_with_history(
                 format!("mesh_freeze:{origin_id}"),
                 BTreeMap::new(),
                 BTreeSet::new(),
                 frozen,
+                false,
             );
         }
     }
@@ -2293,7 +2307,7 @@ impl Engine {
         let mut g = self.graph.write().expect("object graph poisoned");
         let mut reg = self.funcs.write().expect("func registry poisoned");
         let funcs = reg.extract_boundary_funcs(&resolved);
-        let (count, _gen) = g.record_disposal(&resolved, funcs);
+        let count = g.record_disposal(&resolved, funcs);
         let hist_warnings = g.take_history_warnings();
         drop(reg);
         drop(g);
@@ -2316,6 +2330,7 @@ impl Engine {
     pub fn enable_state_file(&self, path: impl Into<PathBuf>) -> Result<usize, String> {
         let path = path.into();
         let restored = self.load_state(&path)?;
+        state_file::remove_stale_temp_files(&path);
         *self.state_file.write().expect("state_file lock poisoned") = Some(path);
         Ok(restored)
     }
@@ -2428,7 +2443,7 @@ fn parse_admin_message_call(body: &str) -> (String, Vec<Value>) {
 }
 
 /// Reject `--oneshot` scripts whose surviving boundaries (`protected`/`public` + FQON or
-/// `public shared`) reference variables or modules owned by the temporary file boundary (ADR-027).
+/// `public shared`) reference variables, funcs or modules owned by the temporary file boundary (ADR-027).
 fn check_oneshot_dangling_refs(ir: &IrProgram, file_ns: &str) -> Result<(), EngineError> {
     use muton_lang::ast::{Expr, ExprKind, ForInit, Stmt};
 
@@ -2454,6 +2469,20 @@ fn check_oneshot_dangling_refs(ir: &IrProgram, file_ns: &str) -> Result<(), Engi
             }
         }
     }
+    // Scripts taken in with `warding name "path";` live in the file boundary too.
+    for b in &ir.blocks {
+        for s in &b.body {
+            if let Stmt::Include { name, .. } = s {
+                let full = name.join(".");
+                let local = full.strip_prefix(&file_ns_dot).unwrap_or(&full);
+                if let [single] = local.split('.').collect::<Vec<_>>().as_slice() {
+                    local_mods.insert(single.to_string());
+                }
+            }
+        }
+    }
+    // File-level funcs are reclaimed as well, whether they are called or passed by name.
+    local_vars.extend(ir.funcs.iter().map(|f| f.name.clone()));
     if local_vars.is_empty() && local_mods.is_empty() {
         return Ok(());
     }
@@ -2753,8 +2782,13 @@ fn check_oneshot_dangling_refs(ir: &IrProgram, file_ns: &str) -> Result<(), Engi
             .vars
             .iter()
             .filter_map(|v| v.path.rsplit('.').next().map(str::to_string))
+            .chain(m.funcs.iter().map(|f| f.name.clone()))
             .collect();
         for f in &m.funcs {
+            // Runs once at the declaration, before the file boundary is reclaimed (ADR-022).
+            if f.name.starts_with(muton_lang::boundary_init::BOUNDARY_INIT_PREFIX) {
+                continue;
+            }
             let mut shadowed = own_vars.clone();
             for p in &f.params {
                 shadowed.insert(p.name.clone());
@@ -5450,7 +5484,7 @@ stdout << c << "|" << d << "|" << e << endl;
 
             // Drain gRPC server and run graceful_shutdown sequence
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle_a).await;
-            node_a.graceful_shutdown().await;
+            node_a.graceful_shutdown().await.unwrap();
 
             // Verify node_b received latest shared value and cleaned up node_a's mounts & services
             assert_eq!(node_b.read("cluster.val"), Some(Value::Int(99)));

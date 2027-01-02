@@ -145,6 +145,8 @@ pub struct ExecSnippetRequest {
     pub source: String,
     #[prost(bool, tag = "2")]
     pub interactive: bool,
+    #[prost(bool, tag = "3")]
+    pub oneshot: bool,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -161,6 +163,8 @@ pub struct ExecSnippetResponse {
     pub anonymous_value: Option<ValueProto>,
     #[prost(string, tag = "6")]
     pub error: String,
+    #[prost(bool, tag = "7")]
+    pub oneshot: bool,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -21,7 +21,7 @@ fn print_usage() {
     eprintln!("  muton_cli stop   [--profile <name>] [--token <token>] [<ID | endpoint>... | --all]");
     eprintln!("  muton_cli logs   [--profile <name>] [--token <token>] [-n <count>] [<ID | endpoint>]");
     eprintln!("  muton_cli repl   [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--public [host:port]] [--listen <host:port>] [--state <file> | --state-dir <dir> | --no-state]");
-    eprintln!("  muton_cli run    [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
+    eprintln!("  muton_cli run    [--oneshot] [--profile <name>] [--attach <ID|url>] [--token <token>] [--jit] [--engine-id <id>] [--state <file> | --state-dir <dir> | --no-state] <file | -e source>");
     eprintln!("  muton_cli parse  <file | -e source>");
     eprintln!("  muton_cli ir     <file | -e source>");
     eprintln!("  muton_cli uml    [--kind object|sequence|dag] [--format mermaid|plantuml] <file | -e source>");
@@ -672,10 +672,6 @@ fn run_command() {
                 i += 1;
             }
             if let Some(target) = attach_target {
-                if oneshot {
-                    eprintln!("error: --oneshot is not yet supported with --attach");
-                    process::exit(1);
-                }
                 let source = match args.get(i).map(String::as_str) {
                     Some("-e") => read_source(&args[i..]),
                     Some(path) => match fs::read(path) {
@@ -704,7 +700,11 @@ fn run_command() {
                     let mut client =
                         mutonse::mesh::RemoteClient::connect_with_token(&target, token.as_deref())
                             .await?;
-                    client.exec_snippet(&source, false).await
+                    if oneshot {
+                        client.exec_snippet_oneshot(&source).await
+                    } else {
+                        client.exec_snippet(&source, false).await
+                    }
                 });
                 match res {
                     Ok(out) => {
