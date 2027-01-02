@@ -81,6 +81,39 @@ fn decode_state_payload(bytes: &[u8]) -> Result<pb::RootStateSnapshot, String> {
     pb::RootStateSnapshot::decode(payload).map_err(|e| format!("failed to decode: {e}"))
 }
 
+/// Writing a temporary file takes seconds at most. An older one was left by a killed process.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn temp_file_prefix(file_name: &str) -> String {
+    format!(".{file_name}.muton-tmp-")
+}
+
+/// Remove temporary files that a killed process left next to the state file `path`. The age limit
+/// keeps files that another engine is writing right now. Failures are harmless and ignored.
+pub(crate) fn remove_stale_temp_files(path: &Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let prefix = temp_file_prefix(&name.to_string_lossy());
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let stale = entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry.metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > STALE_TEMP_AGE)
+            });
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Persist `bytes` to `path` via a unique sibling temp file, `sync_all`,
 /// atomic rename (without ever deleting `path` first), and parent directory sync.
 fn write_state_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -99,7 +132,8 @@ fn write_state_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .to_string_lossy();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(
-        ".{file_name}.muton-tmp-{}-{seq}",
+        "{}{}-{seq}",
+        temp_file_prefix(&file_name),
         std::process::id()
     ));
 
@@ -346,6 +380,7 @@ impl Engine {
         let encoded = payload.encode_to_vec();
         let framed = encode_state_envelope(&encoded);
         write_state_atomic(path, &framed)?;
+        remove_stale_temp_files(path);
         Ok(count)
     }
 
@@ -957,6 +992,34 @@ mod tests {
         e.save_state(&file).unwrap();
         let upgraded = fs::read(&file).unwrap();
         assert!(upgraded.starts_with(STATE_ENVELOPE_MAGIC));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_temp_files_are_removed_but_recent_and_foreign_ones_stay() {
+        let dir = temp_dir("stale_tmp");
+        let file = dir.join("s.bin");
+        let a = engine("st_stale");
+        repl(&a, "var n = 1;");
+        a.save_state(&file).unwrap();
+
+        let old = std::time::SystemTime::now() - STALE_TEMP_AGE * 2;
+        let make = |name: &str, aged: bool| {
+            let f = fs::File::create(dir.join(name)).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+            dir.join(name)
+        };
+        let stale = make(".s.bin.muton-tmp-1-0", true);
+        let recent = make(".s.bin.muton-tmp-2-0", false);
+        let other = make(".other.bin.muton-tmp-3-0", true);
+
+        engine("st_stale_2").enable_state_file(&file).unwrap();
+        assert!(!stale.exists() && recent.exists() && other.exists());
+        make(".s.bin.muton-tmp-1-0", true);
+        a.save_state(&file).unwrap();
+        assert!(!stale.exists() && recent.exists() && other.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -92,10 +92,10 @@ impl MutonPlugin for MeshService {
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
         let req = request.into_inner();
         let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
-        match self
-            .engine
-            .handle_remote_call(&req.target_path, &req.selector, &args)
-        {
+        match run_script(|| {
+            self.engine
+                .handle_remote_call(&req.target_path, &req.selector, &args)
+        }) {
             Ok(val) => Ok(Response::new(pb::CallMessageResponse {
                 ok: true,
                 result: Some(value_to_proto(&val)),
@@ -107,6 +107,16 @@ impl MutonPlugin for MeshService {
                 error: err,
             })),
         }
+    }
+}
+
+/// Run script code from an RPC handler. A script can run for a long time or forever, so the worker
+/// thread is handed back first: otherwise the engine might not notice a stop request meanwhile.
+fn run_script<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
@@ -272,10 +282,10 @@ impl MutonseMesh for MeshService {
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
         let req = request.into_inner();
         let args: Vec<Value> = req.args.iter().map(proto_to_value).collect();
-        match self
-            .engine
-            .handle_remote_call(&req.target_path, &req.selector, &args)
-        {
+        match run_script(|| {
+            self.engine
+                .handle_remote_call(&req.target_path, &req.selector, &args)
+        }) {
             Ok(val) => Ok(Response::new(pb::CallMessageResponse {
                 ok: true,
                 result: Some(value_to_proto(&val)),
@@ -332,11 +342,15 @@ impl MutonseMesh for MeshService {
     ) -> Result<Response<pb::ExecSnippetResponse>, Status> {
         let _principal = authenticate_admin(&self.engine, request.metadata())?;
         let req = request.into_inner();
-        let res = if req.interactive {
-            self.engine.run_interactive(&req.source)
-        } else {
-            self.engine.run_source(&req.source)
-        };
+        let res = run_script(|| {
+            if req.oneshot {
+                self.engine.run_source_oneshot(&req.source)
+            } else if req.interactive {
+                self.engine.run_interactive(&req.source)
+            } else {
+                self.engine.run_source(&req.source)
+            }
+        });
         match res {
             Ok(out) => {
                 let (anon_path, anon_val) = match out.anonymous_result {
@@ -350,6 +364,7 @@ impl MutonseMesh for MeshService {
                     anonymous_path: anon_path,
                     anonymous_value: anon_val,
                     error: String::new(),
+                    oneshot: req.oneshot,
                 }))
             }
             Err(err) => Ok(Response::new(pb::ExecSnippetResponse {
@@ -359,6 +374,7 @@ impl MutonseMesh for MeshService {
                 anonymous_path: String::new(),
                 anonymous_value: None,
                 error: err.to_string(),
+                oneshot: req.oneshot,
             })),
         }
     }
@@ -1472,9 +1488,25 @@ impl RemoteClient {
         source: &str,
         interactive: bool,
     ) -> Result<RemoteExecOutput, String> {
+        self.send_snippet(source, interactive, false).await
+    }
+
+    /// Execute a script on the attached `muton_se` and have that engine reclaim the script's file
+    /// boundary when it ends, whether it succeeds or fails (ADR-027).
+    pub async fn exec_snippet_oneshot(&mut self, source: &str) -> Result<RemoteExecOutput, String> {
+        self.send_snippet(source, false, true).await
+    }
+
+    async fn send_snippet(
+        &mut self,
+        source: &str,
+        interactive: bool,
+        oneshot: bool,
+    ) -> Result<RemoteExecOutput, String> {
         let req = self.attach_auth(tonic::Request::new(pb::ExecSnippetRequest {
             source: source.to_string(),
             interactive,
+            oneshot,
         }))?;
         let resp = self
             .client
@@ -1482,6 +1514,16 @@ impl RemoteClient {
             .await
             .map_err(|e| format!("remote execution failed: {e}"))?
             .into_inner();
+        if oneshot && !resp.oneshot {
+            let result = if resp.ok {
+                "the script finished".to_string()
+            } else {
+                resp.error
+            };
+            return Err(format!(
+                "the attached engine does not support --oneshot, so the script's state remains there ({result})"
+            ));
+        }
         if !resp.ok {
             return Err(resp.error);
         }

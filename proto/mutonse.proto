@@ -114,6 +114,8 @@ message CallMessageResponse {
 message ExecSnippetRequest {
   string source = 1;
   bool interactive = 2;
+  // Reclaim the script's file boundary when it ends (ADR-027).
+  bool oneshot = 3;
 }
 
 message ExecSnippetResponse {
@@ -123,6 +125,8 @@ message ExecSnippetResponse {
   string anonymous_path = 4;
   ValueProto anonymous_value = 5;
   string error = 6;
+  // True if the engine honoured `oneshot`. Engines older than v0.4.0 never set it.
+  bool oneshot = 7;
 }
 
 message ExecCommandRequest {
