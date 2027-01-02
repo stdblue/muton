@@ -23,6 +23,7 @@ mod state_file;
 pub mod stdio;
 pub mod value;
 pub mod wasm_plugin;
+pub mod working_memory;
 #[cfg(test)]
 mod name_resolution_tests;
 
@@ -117,7 +118,6 @@ pub struct Engine {
     script_counter: AtomicUsize,
     anon_counter: Arc<AtomicUsize>,
     mode: ExecutionMode,
-    tx_stack: Mutex<Vec<usize>>,
     mesh_tx: broadcast::Sender<MeshUpdate>,
     hlc: HlcClock,
     peers: RwLock<BTreeMap<String, String>>,
@@ -202,7 +202,6 @@ impl Engine {
             script_counter: AtomicUsize::new(1),
             anon_counter: Arc::new(AtomicUsize::new(1)),
             mode,
-            tx_stack: Mutex::new(Vec::new()),
             mesh_tx: mesh::new_mesh_channel(),
             hlc: HlcClock::new(),
             peers: RwLock::new(BTreeMap::new()),
@@ -436,7 +435,17 @@ impl Engine {
     /// checking `//! muton:version`, applying `//! muton:boundary`, and resolving `import`s
     /// relative to its directory.
     pub fn run_file(&self, path: impl AsRef<Path>) -> Result<RunOutput, EngineError> {
-        let path = path.as_ref();
+        self.run_file_inner(path.as_ref(), false)
+    }
+
+    /// Execute a `.mtn` file in `--oneshot` mode (ADR-027): runs in an anonymous `script_<n>`
+    /// file boundary and always reclaims file-owned temporary state & definitions on exit,
+    /// keeping `protected`/`public` FQON and `public shared` boundaries.
+    pub fn run_file_oneshot(&self, path: impl AsRef<Path>) -> Result<RunOutput, EngineError> {
+        self.run_file_inner(path.as_ref(), true)
+    }
+
+    fn run_file_inner(&self, path: &Path, oneshot: bool) -> Result<RunOutput, EngineError> {
         let bytes = fs::read(path).map_err(|e| {
             EngineError::Runtime(RuntimeError::new(format!(
                 "failed to read '{}': {e}",
@@ -459,35 +468,45 @@ impl Engine {
             .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
             .to_string();
-        let default_sid = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|stem| {
-                let cleaned: String = stem
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                cleaned
-            })
-            .filter(|s| !s.is_empty());
+        let default_sid = if oneshot {
+            None
+        } else {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|stem| {
+                    let cleaned: String = stem
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    cleaned
+                })
+                .filter(|s| !s.is_empty())
+        };
         self.run_source_with_header_and_origin(
             &source,
             base_dir.as_deref(),
             header,
             Some(&canonical),
             default_sid,
+            oneshot,
         )
     }
 
     /// Parse, lower to Block IR, and execute a muton script across the multi-threaded scheduler.
     pub fn run_source(&self, source: &str) -> Result<RunOutput, EngineError> {
-        self.run_source_with_base(source, None)
+        self.run_source_with_base(source, None, false)
+    }
+
+    /// Parse and execute source in `--oneshot` mode (ADR-027).
+    pub fn run_source_oneshot(&self, source: &str) -> Result<RunOutput, EngineError> {
+        self.run_source_with_base(source, None, true)
     }
 
     fn run_source_with_base(
         &self,
         source: &str,
         base_dir: Option<&Path>,
+        oneshot: bool,
     ) -> Result<RunOutput, EngineError> {
         let header = muton_lang::header::parse_header_str(source)
             .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
@@ -495,7 +514,7 @@ impl Engine {
             muton_lang::header::check_version_compatibility(req_ver, ENGINE_VERSION)
                 .map_err(|e| EngineError::Runtime(RuntimeError::new(e.to_string())))?;
         }
-        self.run_source_with_header_and_origin(source, base_dir, header, None, None)
+        self.run_source_with_header_and_origin(source, base_dir, header, None, None, oneshot)
     }
 
     fn run_source_with_header_and_origin(
@@ -505,15 +524,24 @@ impl Engine {
         header: muton_lang::header::FileHeader,
         source_file: Option<&str>,
         default_sid: Option<String>,
+        oneshot: bool,
     ) -> Result<RunOutput, EngineError> {
         let mut program = muton_lang::parse(source)?;
         muton_lang::alias::resolve_aliases_keeping_source(&mut program, source, source_file)
             .map_err(|e| EngineError::Runtime(RuntimeError::with_code(e.code, e.to_string())))?;
-        let sid = header
-            .boundary
-            .or(default_sid)
-            .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)));
+        let sid = if oneshot {
+            format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed))
+        } else {
+            header
+                .boundary
+                .or(default_sid)
+                .unwrap_or_else(|| format!("script_{}", self.script_counter.fetch_add(1, Ordering::Relaxed)))
+        };
         let ir = muton_lang::ir::lower_to_ir_with_warding(&program, &self.id, &sid, header.warding);
+        let file_ns = format!("mutonse.{}.{}", self.id, sid);
+        if oneshot {
+            check_oneshot_dangling_refs(&ir, &file_ns)?;
+        }
         let mut warnings = ir.warnings.clone();
         let mut include_stack = Vec::new();
         if let Some(sf) = source_file {
@@ -527,6 +555,23 @@ impl Engine {
             &mut prevalidated,
             &mut warnings,
         )?;
+
+        struct OneshotGuard<'a> {
+            engine: &'a Engine,
+            file_ns: Option<String>,
+        }
+        impl Drop for OneshotGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(ns) = self.file_ns.take() {
+                    self.engine.purge_oneshot_boundary(&ns);
+                }
+            }
+        }
+        let _oneshot_guard = OneshotGuard {
+            engine: self,
+            file_ns: oneshot.then_some(file_ns),
+        };
+
         {
             let mut reg = self.funcs.write().expect("func registry poisoned");
             reg.prevalidated_includes.extend(prevalidated);
@@ -544,6 +589,7 @@ impl Engine {
             &self.anon_counter,
             source_file,
         )?;
+        self.drain_history_warnings(&mut warnings);
         self.finish_run(&mut res)?;
         let mut stderr = res.stderr;
         for w in &warnings {
@@ -561,6 +607,25 @@ impl Engine {
             ir,
             anonymous_result: res.anonymous_result,
         })
+    }
+
+    fn drain_history_warnings(&self, warnings: &mut Vec<String>) {
+        let hist_warnings = self
+            .graph
+            .write()
+            .expect("object graph poisoned")
+            .take_history_warnings();
+        for w in hist_warnings {
+            self.log_event(event_log::LogLevel::Warn, "history", w.clone());
+            warnings.push(w);
+        }
+    }
+
+    fn purge_oneshot_boundary(&self, file_ns: &str) {
+        let mut g = self.graph.write().expect("object graph poisoned");
+        let mut reg = self.funcs.write().expect("func registry poisoned");
+        g.purge_prefix_everywhere(file_ns);
+        let _ = reg.extract_boundary_funcs(file_ns);
     }
 
     /// Share what the blocks committed, then report the ones that failed (ADR-025).
@@ -619,6 +684,7 @@ impl Engine {
             self.mode,
             &self.anon_counter,
         )?;
+        self.drain_history_warnings(&mut warnings);
         self.finish_run(&mut res)?;
         let mut stderr = res.stderr;
         for w in &warnings {
@@ -1421,6 +1487,15 @@ impl Engine {
                     out.push_str("no active transaction\n");
                 }
             }
+            "dispose" => {
+                let Some(target) = parts.get(1) else {
+                    return Err("usage: :dispose <boundary_path>".to_string());
+                };
+                let (resolved, count) = self.dispose_boundary(target)?;
+                out.push_str(&format!(
+                    "disposed boundary '{resolved}' (removed {count} object(s))\n"
+                ));
+            }
             "save" => {
                 let target = parts
                     .get(1)
@@ -1747,6 +1822,9 @@ impl Engine {
             self.hlc.observe(remote_hlc);
         }
         let mut g = self.graph.write().expect("object graph poisoned");
+        if g.is_disposed(&target_path) {
+            return;
+        }
         if !g.should_accept_remote(&target_path, remote_hlc, origin_id) {
             return;
         }
@@ -1858,6 +1936,9 @@ impl Engine {
                         "CAS conflict on '{path}': expected etag {expected_etag:#x}, found {cur_etag:#x}"
                     ));
                 }
+            }
+            if g.is_disposed(path) {
+                return Err(format!("object '{path}' belongs to a disposed boundary"));
             }
             if !g.should_accept_remote(path, remote_hlc, sender_id) {
                 return Ok(());
@@ -2090,42 +2171,136 @@ impl Engine {
 
     /// Begin an interactive transaction savepoint.
     pub fn begin_transaction(&self) -> usize {
-        let cursor = self.graph.read().expect("object graph poisoned").cursor();
-        let mut stack = self.tx_stack.lock().expect("tx stack poisoned");
-        stack.push(cursor);
-        stack.len()
+        self.graph
+            .write()
+            .expect("object graph poisoned")
+            .begin_transaction()
     }
 
     /// Roll back to the most recent transaction savepoint.
     pub fn rollback_transaction(&self) -> bool {
-        let savepoint = {
-            let mut stack = self.tx_stack.lock().expect("tx stack poisoned");
-            stack.pop()
-        };
-        match savepoint {
-            Some(sp) => self
-                .graph
-                .write()
-                .expect("object graph poisoned")
-                .rollback_to(sp),
-            None => false,
+        let (rolled, disposals) = self
+            .graph
+            .write()
+            .expect("object graph poisoned")
+            .rollback_transaction_with_disposals();
+        if !disposals.is_empty() {
+            let mut reg = self.funcs.write().expect("func registry poisoned");
+            for d in disposals {
+                reg.restore_boundary_funcs(*d.funcs);
+            }
         }
+        rolled
     }
 
-    /// Undo one version in the Object Graph (interactive mode).
+    /// Undo one version in the Object Graph (interactive mode), restoring disposed boundary
+    /// metadata & `FuncRegistry` entries when stepping back over a disposal node (ADR-027).
     pub fn undo(&self) -> bool {
-        self.graph.write().expect("object graph poisoned").undo()
+        let (ok, disposed) = self
+            .graph
+            .write()
+            .expect("object graph poisoned")
+            .undo_with_disposal();
+        if let Some(d) = disposed {
+            self.funcs
+                .write()
+                .expect("func registry poisoned")
+                .restore_boundary_funcs(*d.funcs);
+        }
+        ok
     }
 
-    /// Redo one version in the Object Graph (interactive mode).
+    /// Redo one version in the Object Graph (interactive mode), re-disposing boundary
+    /// definitions when stepping forward over a disposal node (ADR-027).
     pub fn redo(&self) -> bool {
-        self.graph.write().expect("object graph poisoned").redo()
+        let (ok, prefix) = self
+            .graph
+            .write()
+            .expect("object graph poisoned")
+            .redo_with_disposal();
+        if let Some(p) = prefix {
+            let _ = self
+                .funcs
+                .write()
+                .expect("func registry poisoned")
+                .extract_boundary_funcs(&p);
+        }
+        ok
     }
 
     /// Finalize current Object Graph state and discard Undo buffers (and clear transaction stack).
     pub fn commit(&self) {
         self.graph.write().expect("object graph poisoned").commit();
-        self.tx_stack.lock().expect("tx stack poisoned").clear();
+    }
+
+    /// Configure the Undo history retention limit (`None` = unlimited, ADR-027).
+    pub fn set_max_history(&self, max_history: Option<usize>) {
+        self.graph
+            .write()
+            .expect("object graph poisoned")
+            .set_max_history(max_history);
+    }
+
+    /// Number of distinct paths currently holding a lock (for leak diagnostics).
+    pub fn active_lock_count(&self) -> usize {
+        self.locks.active_lock_count()
+    }
+
+    /// Dispose an entire named boundary (values, attributes, and `FuncRegistry` definitions),
+    /// ordering strictly via an exclusive `warding` lock and recording a tombstone generation
+    /// so delayed writes cannot resurrect it (ADR-027).
+    /// Returns `(resolved_path, removed_object_count)`.
+    pub fn dispose_boundary(&self, target: &str) -> Result<(String, usize), String> {
+        let target = target.trim();
+        let engine_root = format!("mutonse.{}", self.id);
+        if target.is_empty() || target == engine_root || target == "mutonse" {
+            return Err(format!("cannot dispose root boundary '{target}'"));
+        }
+
+        let candidates = if target.starts_with("mutonse.") {
+            vec![target.to_string()]
+        } else {
+            vec![
+                format!("mutonse.{}.repl.{target}", self.id),
+                format!("mutonse.{}.{target}", self.id),
+                target.to_string(),
+            ]
+        };
+
+        let resolved = {
+            let g = self.graph.read().expect("object graph poisoned");
+            let reg = self.funcs.read().expect("func registry poisoned");
+            candidates
+                .into_iter()
+                .find(|cand| {
+                    let prefix_dot = format!("{cand}.");
+                    g.current_node()
+                        .snapshot
+                        .keys()
+                        .any(|k| k == cand || k.starts_with(&prefix_dot))
+                        || reg.has_boundary(cand)
+                })
+                .ok_or_else(|| format!("boundary '{target}' not found"))?
+        };
+
+        // Serialize disposal against any in-flight block touching this boundary.
+        let _guard = self.locks.acquire(&[muton_lang::ir::LockTarget {
+            target_path: resolved.clone(),
+            mode: muton_lang::ir::LockMode::Write,
+            warding: true,
+        }]);
+
+        let mut g = self.graph.write().expect("object graph poisoned");
+        let mut reg = self.funcs.write().expect("func registry poisoned");
+        let funcs = reg.extract_boundary_funcs(&resolved);
+        let (count, _gen) = g.record_disposal(&resolved, funcs);
+        let hist_warnings = g.take_history_warnings();
+        drop(reg);
+        drop(g);
+        for w in hist_warnings {
+            self.log_event(event_log::LogLevel::Warn, "history", w);
+        }
+        Ok((resolved, count))
     }
 
     /// Current number of version nodes held in the Object Graph.
@@ -2252,6 +2427,351 @@ fn parse_admin_message_call(body: &str) -> (String, Vec<Value>) {
     (selector, args)
 }
 
+/// Reject `--oneshot` scripts whose surviving boundaries (`protected`/`public` + FQON or
+/// `public shared`) reference variables or modules owned by the temporary file boundary (ADR-027).
+fn check_oneshot_dangling_refs(ir: &IrProgram, file_ns: &str) -> Result<(), EngineError> {
+    use muton_lang::ast::{Expr, ExprKind, ForInit, Stmt};
+
+    let file_ns_dot = format!("{file_ns}.");
+    let mut local_vars: BTreeSet<String> = BTreeSet::new();
+    for b in &ir.blocks {
+        for v in &b.init_vars {
+            if let Some(rest) = v.path.strip_prefix(&file_ns_dot) {
+                if !rest.is_empty() && !rest.contains('.') {
+                    local_vars.insert(rest.to_string());
+                }
+            }
+        }
+    }
+    let mut local_mods: BTreeSet<String> = BTreeSet::new();
+    for m in &ir.modules {
+        let full = m.full_name();
+        if let Some(rest) = full.strip_prefix(&file_ns_dot) {
+            if let Some(first) = rest.split('.').next() {
+                if !first.is_empty() {
+                    local_mods.insert(first.to_string());
+                }
+            }
+        }
+    }
+    if local_vars.is_empty() && local_mods.is_empty() {
+        return Ok(());
+    }
+
+    struct DangleChecker<'a> {
+        local_vars: &'a BTreeSet<String>,
+        local_mods: &'a BTreeSet<String>,
+        file_ns_dot: &'a str,
+        owner: &'a str,
+        func_name: &'a str,
+    }
+
+    impl<'a> DangleChecker<'a> {
+        fn err(&self, sym: &str) -> EngineError {
+            EngineError::Runtime(RuntimeError::with_code(
+                "lifetime.dangling_reference",
+                format!(
+                    "oneshot boundary '{}:{}' references file-local symbol '{sym}' which would be reclaimed on exit",
+                    self.owner, self.func_name
+                ),
+            ))
+        }
+
+        fn member_chain(expr: &Expr, out: &mut Vec<String>) -> bool {
+            match &expr.kind {
+                ExprKind::Ident(name) => {
+                    out.push(name.clone());
+                    true
+                }
+                ExprKind::Member { target, field } => {
+                    if Self::member_chain(target, out) {
+                        out.push(field.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+
+        fn walk_expr(&self, expr: &Expr, shadowed: &BTreeSet<String>) -> Result<(), EngineError> {
+            match &expr.kind {
+                ExprKind::Literal(_) => Ok(()),
+                ExprKind::Ident(name) => {
+                    if !shadowed.contains(name)
+                        && (self.local_vars.contains(name) || self.local_mods.contains(name))
+                    {
+                        return Err(self.err(name));
+                    }
+                    Ok(())
+                }
+                ExprKind::Member { target, .. } => {
+                    let mut chain = Vec::new();
+                    if Self::member_chain(expr, &mut chain) {
+                        let full = chain.join(".");
+                        if full.starts_with(self.file_ns_dot) {
+                            return Err(self.err(&full));
+                        }
+                        if let Some(root) = chain.first() {
+                            if !shadowed.contains(root)
+                                && (self.local_mods.contains(root) || self.local_vars.contains(root))
+                            {
+                                return Err(self.err(root));
+                            }
+                        }
+                        Ok(())
+                    } else {
+                        self.walk_expr(target, shadowed)
+                    }
+                }
+                ExprKind::Array(elems) => {
+                    for e in elems {
+                        self.walk_expr(e, shadowed)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::Unary { expr: inner, .. } => self.walk_expr(inner, shadowed),
+                ExprKind::Binary { left, right, .. } => {
+                    self.walk_expr(left, shadowed)?;
+                    self.walk_expr(right, shadowed)
+                }
+                ExprKind::Assign { target, value, .. } => {
+                    self.walk_expr(target, shadowed)?;
+                    self.walk_expr(value, shadowed)
+                }
+                ExprKind::Index { target, index } => {
+                    self.walk_expr(target, shadowed)?;
+                    self.walk_expr(index, shadowed)
+                }
+                ExprKind::Call { callee, args } => {
+                    self.walk_expr(callee, shadowed)?;
+                    for a in args {
+                        self.walk_expr(a, shadowed)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::Message { target, args, .. } => {
+                    self.walk_expr(target, shadowed)?;
+                    for a in args {
+                        self.walk_expr(a, shadowed)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::PipeRecover {
+                    expr: inner,
+                    err_var,
+                    recover_body,
+                } => {
+                    self.walk_expr(inner, shadowed)?;
+                    let mut inner_shadow = shadowed.clone();
+                    if let Some(ev) = err_var {
+                        inner_shadow.insert(ev.clone());
+                    }
+                    self.walk_stmts(recover_body, &mut inner_shadow)
+                }
+                ExprKind::Lambda {
+                    captures,
+                    params,
+                    body,
+                    ..
+                } => {
+                    for cap in captures {
+                        let full = cap.join(".");
+                        if full.starts_with(self.file_ns_dot) {
+                            return Err(self.err(&full));
+                        }
+                        if let Some(root) = cap.first() {
+                            if !shadowed.contains(root)
+                                && (self.local_vars.contains(root) || self.local_mods.contains(root))
+                            {
+                                return Err(self.err(root));
+                            }
+                        }
+                    }
+                    let mut inner_shadow = shadowed.clone();
+                    for p in params {
+                        inner_shadow.insert(p.name.clone());
+                    }
+                    self.walk_stmts(body, &mut inner_shadow)
+                }
+            }
+        }
+
+        fn walk_vardecl(
+            &self,
+            decl: &muton_lang::ast::VarDecl,
+            shadowed: &mut BTreeSet<String>,
+        ) -> Result<(), EngineError> {
+            for b in &decl.bindings {
+                if let Some(ref init) = b.init {
+                    self.walk_expr(init, shadowed)?;
+                }
+                shadowed.insert(b.name.clone());
+            }
+            Ok(())
+        }
+
+        fn walk_stmts(
+            &self,
+            stmts: &[Stmt],
+            shadowed: &mut BTreeSet<String>,
+        ) -> Result<(), EngineError> {
+            for s in stmts {
+                self.walk_stmt(s, shadowed)?;
+            }
+            Ok(())
+        }
+
+        fn walk_stmt(
+            &self,
+            stmt: &Stmt,
+            shadowed: &mut BTreeSet<String>,
+        ) -> Result<(), EngineError> {
+            match stmt {
+                Stmt::VarDecl(v) | Stmt::Define(v) => self.walk_vardecl(v, shadowed),
+                Stmt::Condition { expr, .. } | Stmt::Expr { expr, .. } => {
+                    self.walk_expr(expr, shadowed)
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { stmts: body, .. } => {
+                    let mut inner = shadowed.clone();
+                    self.walk_stmts(body, &mut inner)
+                }
+                Stmt::While { condition, body, .. } | Stmt::DoWhile { body, condition, .. } => {
+                    self.walk_expr(condition, shadowed)?;
+                    let mut inner = shadowed.clone();
+                    self.walk_stmts(body, &mut inner)
+                }
+                Stmt::For {
+                    init,
+                    condition,
+                    post,
+                    body,
+                    ..
+                } => {
+                    let mut inner = shadowed.clone();
+                    match init {
+                        ForInit::VarDecl(v) => self.walk_vardecl(v, &mut inner)?,
+                        ForInit::Expr(e) => self.walk_expr(e, &inner)?,
+                        ForInit::Empty => {}
+                    }
+                    if let Some(c) = condition {
+                        self.walk_expr(c, &inner)?;
+                    }
+                    if let Some(p) = post {
+                        self.walk_expr(p, &inner)?;
+                    }
+                    self.walk_stmts(body, &mut inner)
+                }
+                Stmt::ForEach {
+                    ident,
+                    iterable,
+                    body,
+                    ..
+                } => {
+                    self.walk_expr(iterable, shadowed)?;
+                    let mut inner = shadowed.clone();
+                    inner.insert(ident.clone());
+                    self.walk_stmts(body, &mut inner)
+                }
+                Stmt::If {
+                    condition,
+                    then_body,
+                    else_ifs,
+                    else_body,
+                    ..
+                } => {
+                    self.walk_expr(condition, shadowed)?;
+                    self.walk_stmts(then_body, &mut shadowed.clone())?;
+                    for (cond, eb) in else_ifs {
+                        self.walk_expr(cond, shadowed)?;
+                        self.walk_stmts(eb, &mut shadowed.clone())?;
+                    }
+                    if let Some(eb) = else_body {
+                        self.walk_stmts(eb, &mut shadowed.clone())?;
+                    }
+                    Ok(())
+                }
+                Stmt::Switch {
+                    expr,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    self.walk_expr(expr, shadowed)?;
+                    for c in cases {
+                        self.walk_stmts(&c.body, &mut shadowed.clone())?;
+                    }
+                    if let Some(def) = default {
+                        self.walk_stmts(def, &mut shadowed.clone())?;
+                    }
+                    Ok(())
+                }
+                Stmt::Return { value: Some(e), .. } => self.walk_expr(e, shadowed),
+                Stmt::Bail { args, .. } => {
+                    for a in args {
+                        self.walk_expr(a, shadowed)?;
+                    }
+                    Ok(())
+                }
+                Stmt::TryRecover {
+                    retries,
+                    body,
+                    err_var,
+                    recover_body,
+                    ..
+                } => {
+                    if let Some(r) = retries {
+                        self.walk_expr(r, shadowed)?;
+                    }
+                    self.walk_stmts(body, &mut shadowed.clone())?;
+                    if let Some(rb) = recover_body {
+                        let mut inner = shadowed.clone();
+                        if let Some(ev) = err_var {
+                            inner.insert(ev.clone());
+                        }
+                        self.walk_stmts(rb, &mut inner)?;
+                    }
+                    Ok(())
+                }
+                Stmt::Return { value: None, .. }
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Use { .. }
+                | Stmt::Include { .. }
+                | Stmt::Empty(_) => Ok(()),
+            }
+        }
+    }
+
+    for m in &ir.modules {
+        let full = m.full_name();
+        if full == file_ns || full.starts_with(&file_ns_dot) {
+            continue;
+        }
+        let own_vars: BTreeSet<String> = m
+            .vars
+            .iter()
+            .filter_map(|v| v.path.rsplit('.').next().map(str::to_string))
+            .collect();
+        for f in &m.funcs {
+            let mut shadowed = own_vars.clone();
+            for p in &f.params {
+                shadowed.insert(p.name.clone());
+            }
+            let checker = DangleChecker {
+                local_vars: &local_vars,
+                local_mods: &local_mods,
+                file_ns_dot: &file_ns_dot,
+                owner: &full,
+                func_name: &f.name,
+            };
+            checker.walk_stmts(&f.body, &mut shadowed)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2274,7 +2794,7 @@ mod tests {
     fn run_while_loop_promise_dag_and_undo_commit() {
         let engine = Engine::new("local");
         let out = engine
-            .run_source(
+            .run_interactive(
                 r#"
                 var i = 0;
                 i = i + 5;
@@ -2286,18 +2806,18 @@ mod tests {
             .unwrap();
         assert_eq!(out.executed_blocks, 2);
         assert_eq!(
-            engine.read("mutonse.local.script_1.i"),
+            engine.read("mutonse.local.repl.i"),
             Some(Value::Int(10))
         );
 
         // Undo back to Block 0's output (`i = 5`)
         assert!(engine.undo());
-        assert_eq!(engine.read("mutonse.local.script_1.i"), Some(Value::Int(5)));
+        assert_eq!(engine.read("mutonse.local.repl.i"), Some(Value::Int(5)));
 
         // Redo forward to Block 1's output (`i = 10`)
         assert!(engine.redo());
         assert_eq!(
-            engine.read("mutonse.local.script_1.i"),
+            engine.read("mutonse.local.repl.i"),
             Some(Value::Int(10))
         );
 
@@ -2306,7 +2826,7 @@ mod tests {
         engine.commit();
         assert_eq!(engine.history_len(), 1);
         assert_eq!(
-            engine.read("mutonse.local.script_1.i"),
+            engine.read("mutonse.local.repl.i"),
             Some(Value::Int(10))
         );
     }
@@ -6789,5 +7309,209 @@ try {
             lines["strs"],
             r#"{"items":["hello","{\"not\":\"obj\"}"]}"#
         );
+    }
+
+    #[test]
+    fn track2_history_limit_90_percent_warning_and_non_repl_no_history() {
+        let engine = Engine::new("local");
+
+        // Non-REPL execution does not accumulate Undo history nodes.
+        engine.run_source("var a = 1;\na = 2;\na = 3;").unwrap();
+        engine.run_source("var b = 10;\nb = 20;").unwrap();
+        assert_eq!(engine.history_len(), 1);
+        assert_eq!(engine.active_lock_count(), 0);
+
+        // REPL execution accumulates history, warns once at 90%, trims at 100%, resets on commit.
+        engine.run_interactive("var c = 0;").unwrap();
+        assert_eq!(engine.history_len(), 2);
+
+        let mut warned_90 = 0;
+        let mut warned_trim = 0;
+        for step in 1..=110 {
+            let out = engine
+                .run_interactive(&format!("c = {step};"))
+                .unwrap();
+            for w in &out.warnings {
+                if w.contains("90%") || w.contains("90/100") {
+                    warned_90 += 1;
+                }
+                if w.contains("trimmed") {
+                    warned_trim += 1;
+                }
+            }
+        }
+        assert_eq!(warned_90, 1, "90% warning must fire once per episode");
+        assert_eq!(warned_trim, 1, "trim warning must fire once per cap episode");
+        assert_eq!(engine.history_len(), object_graph::DEFAULT_MAX_HISTORY);
+        assert_eq!(engine.read("mutonse.local.repl.c"), Some(Value::Int(110)));
+        assert_eq!(engine.active_lock_count(), 0);
+
+        // Commit clears history and resets warning state so hitting 90% again warns once.
+        engine.commit();
+        assert_eq!(engine.history_len(), 1);
+        let mut second_warn = 0;
+        for step in 111..=205 {
+            let out = engine
+                .run_interactive(&format!("c = {step};"))
+                .unwrap();
+            for w in &out.warnings {
+                if w.contains("90%") || w.contains("90/100") {
+                    second_warn += 1;
+                }
+            }
+        }
+        assert_eq!(second_warn, 1);
+
+        // Active transaction savepoint stays intact across history trim.
+        engine.commit();
+        assert_eq!(engine.begin_transaction(), 1);
+        engine.run_interactive("c = 500;").unwrap();
+        for step in 501..=610 {
+            engine.run_interactive(&format!("c = {step};")).unwrap();
+        }
+        assert!(engine.rollback_transaction());
+        assert_eq!(engine.read("mutonse.local.repl.c"), Some(Value::Int(205)));
+        assert_eq!(engine.active_lock_count(), 0);
+    }
+
+    #[test]
+    fn track2_oneshot_reclaims_file_boundary_and_rejects_dangling_refs() {
+        let engine = Engine::new("local");
+
+        // Normal oneshot: file-local state/func reclaimed; public FQON and public shared kept.
+        let out = engine
+            .run_source_oneshot(
+                r#"
+                var tmp = 42;
+                func helper() { return 1; }
+                public app.store {
+                    var value = 100;
+                }
+                public shared cluster_cfg {
+                    var mode = "prod";
+                }
+                stdout << tmp << ":" << helper();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "42:1");
+        assert_eq!(engine.read("mutonse.local.script_1.tmp"), None);
+        assert!(!engine.funcs.read().unwrap().script_funcs.contains_key("helper"));
+        assert_eq!(
+            engine.read("mutonse.local.app.store.value"),
+            Some(Value::Int(100))
+        );
+        assert_eq!(
+            engine.read("cluster_cfg.mode"),
+            Some(Value::str("prod".to_string()))
+        );
+        assert_eq!(engine.active_lock_count(), 0);
+
+        // Failing oneshot still reclaims temporary file boundary.
+        let err = engine
+            .run_source_oneshot(
+                r#"
+                var temp_fail = 7;
+                bail 1, "boom";
+                "#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert_eq!(engine.read("mutonse.local.script_2.temp_fail"), None);
+        assert_eq!(engine.active_lock_count(), 0);
+
+        // Surviving boundary func referencing file-local var is rejected before execution.
+        let dangle = engine
+            .run_source_oneshot(
+                r#"
+                var secret = 99;
+                public app.bad {
+                    func leak() { return secret; }
+                }
+                "#,
+            )
+            .unwrap_err();
+        match dangle {
+            EngineError::Runtime(e) => assert_eq!(e.code, "lifetime.dangling_reference"),
+            other => panic!("expected dangling reference error, got {other:?}"),
+        }
+        assert_eq!(engine.read("mutonse.local.app.bad.leak"), None);
+        assert_eq!(engine.active_lock_count(), 0);
+    }
+
+    #[test]
+    fn track2_dispose_boundary_undo_redo_commit_and_no_resurrection() {
+        let engine = Arc::new(Engine::new("local"));
+        engine
+            .run_interactive(
+                r#"
+                public bank {
+                    var balance = 10;
+                    const tag = "main";
+                    func deposit(n) { balance += n; return balance; }
+                }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.read("mutonse.local.bank.balance"),
+            Some(Value::Int(10))
+        );
+
+        let (resolved, count) = engine.dispose_boundary("bank").unwrap();
+        assert_eq!(resolved, "mutonse.local.bank");
+        assert_eq!(count, 2);
+        assert_eq!(engine.read("mutonse.local.bank.balance"), None);
+        assert!(engine.run_interactive("stdout << bank:deposit(5);").is_err());
+
+        // Delayed remote write must not resurrect the disposed boundary.
+        let res = engine.apply_remote_put(
+            "peer1",
+            "mutonse.local.bank.balance",
+            Some(Value::Int(999)),
+            0,
+            10,
+            false,
+            0,
+        );
+        assert!(res.is_err());
+        assert_eq!(engine.read("mutonse.local.bank.balance"), None);
+
+        // Undo fully restores values, const attribute, AND func definitions.
+        assert!(engine.undo());
+        assert_eq!(
+            engine.read("mutonse.local.bank.balance"),
+            Some(Value::Int(10))
+        );
+        let out = engine
+            .run_interactive("stdout << bank:deposit(5);")
+            .unwrap();
+        assert_eq!(out.stdout, "15");
+        assert!(engine.run_interactive("bank.tag = \"bad\";").is_err());
+
+        // Dispose via admin command `:dispose`, then commit trims history.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let msg = rt
+            .block_on(engine.execute_admin_command(":dispose bank"))
+            .unwrap();
+        assert!(msg.contains("disposed boundary 'mutonse.local.bank'"), "{msg}");
+        assert_eq!(engine.read("mutonse.local.bank.balance"), None);
+
+        // Undo -> Redo toggles disposal cleanly.
+        assert!(engine.undo());
+        assert_eq!(
+            engine.read("mutonse.local.bank.balance"),
+            Some(Value::Int(15))
+        );
+        assert!(engine.redo());
+        assert_eq!(engine.read("mutonse.local.bank.balance"), None);
+        assert!(engine.run_interactive("stdout << bank:deposit(1);").is_err());
+
+        engine.commit();
+        assert_eq!(engine.history_len(), 1);
+        assert_eq!(engine.read("mutonse.local.bank.balance"), None);
+        assert_eq!(engine.active_lock_count(), 0);
     }
 }

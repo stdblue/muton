@@ -389,6 +389,10 @@ pub fn run_program_with_origin(
             || !strict_to_mark.is_empty()
         {
             let mut g = graph.write().expect("object graph poisoned");
+            // Explicit boundary declaration starts a fresh living generation (ADR-027).
+            for m in &ir.modules {
+                g.clear_disposed(&m.full_name());
+            }
             for ns in public_ns_to_mark {
                 g.mark_public_namespace(ns);
             }
@@ -408,7 +412,14 @@ pub fn run_program_with_origin(
                 for (k, v) in &init_changes {
                     all_attached.push((k.clone(), v.clone()));
                 }
-                g.attach("init_modules", init_changes);
+                let frozen = g.frozen_paths();
+                g.attach_full_with_history(
+                    "init_modules",
+                    init_changes,
+                    BTreeSet::new(),
+                    frozen,
+                    is_repl,
+                );
             }
         }
     }
@@ -458,6 +469,19 @@ pub fn run_program_with_origin(
     let block_deletes: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![Vec::new(); n]));
     let block_freezes: Arc<Mutex<Vec<Vec<(String, bool)>>>> =
         Arc::new(Mutex::new(vec![Vec::new(); n]));
+    // Track 3: share a single `Arc<FuncRegistry>` snapshot across blocks and refresh only
+    // when a block actually registers new funcs or includes (eliminates O(blocks * registry) clones).
+    let cached_funcs: Arc<RwLock<Arc<FuncRegistry>>> = Arc::new(RwLock::new(Arc::new(
+        funcs.read().expect("func registry poisoned").clone(),
+    )));
+    // Cache `engine_roots` per script run (updated only if `funcs` changes).
+    let cached_engine_roots: Arc<RwLock<Arc<BTreeSet<String>>>> = Arc::new(RwLock::new(Arc::new(
+        cached_funcs
+            .read()
+            .expect("cached_funcs poisoned")
+            .engine_roots
+            .clone(),
+    )));
 
     thread::scope(|scope| {
         for block in &ir.blocks {
@@ -472,6 +496,8 @@ pub fn run_program_with_origin(
             let graph = Arc::clone(graph);
             let locks = Arc::clone(locks);
             let funcs = Arc::clone(funcs);
+            let cached_funcs = Arc::clone(&cached_funcs);
+            let cached_engine_roots = Arc::clone(&cached_engine_roots);
             let stdio = Arc::clone(stdio);
             let anon_counter = Arc::clone(anon_counter);
 
@@ -496,12 +522,15 @@ pub fn run_program_with_origin(
 
                 // 2. Acquire hierarchical locks (`warding` / `unwarded` + ADR-018 `strict var`)
                 let (effective_locks, wait_reads) = {
-                    let strict_paths = graph.read().expect("object graph poisoned").strict_paths();
-                    let engine_roots = funcs
+                    let strict_paths = graph
                         .read()
-                        .expect("func registry poisoned")
-                        .engine_roots
-                        .clone();
+                        .expect("object graph poisoned")
+                        .strict_paths_arc();
+                    let engine_roots = Arc::clone(
+                        &cached_engine_roots
+                            .read()
+                            .expect("cached_engine_roots poisoned"),
+                    );
                     build_effective_locks(block, &strict_paths, &ir.engine_id, &engine_roots)
                 };
                 let _guard = locks.acquire(&effective_locks);
@@ -509,12 +538,13 @@ pub fn run_program_with_origin(
                     locks.wait_if_strict_locked(&wait_reads);
                 }
 
-                // 3. Clone working copy, protection metadata, and latest FuncRegistry (Step 4)
+                // 3. Acquire O(1) CoW snapshots (Step 4)
                 let (working_copy, const_paths, frozen_paths) = {
                     let g = graph.read().expect("object graph poisoned");
-                    (g.clone_working_copy(), g.const_paths(), g.frozen_paths())
+                    (g.snapshot_arc(), g.const_paths(), g.frozen_paths())
                 };
-                let funcs_snapshot = funcs.read().expect("func registry poisoned").clone();
+                let funcs_snapshot =
+                    Arc::clone(&cached_funcs.read().expect("cached_funcs poisoned"));
 
                 // 4. Execute block (Step 5) via selected backend (Interpreter or LLVM JIT)
                 let outcome = match execute_block_with_mode(
@@ -574,15 +604,19 @@ pub fn run_program_with_origin(
                                 for sp in res.new_stricts {
                                     g.mark_strict(sp);
                                 }
+                                // Never let delayed writes resurrect a disposed boundary (ADR-027).
+                                res.changes.retain(|k, _| !g.is_disposed(k));
+                                res.deleted.retain(|k| !g.is_disposed(k));
                                 if !res.changes.is_empty()
                                     || !res.deleted.is_empty()
                                     || res.frozen_changed
                                 {
-                                    g.attach_full(
+                                    g.attach_full_with_history(
                                         &block.label,
                                         res.changes,
                                         res.deleted,
                                         res.frozen_paths,
+                                        is_repl,
                                     );
                                 }
                             }
@@ -601,6 +635,13 @@ pub fn run_program_with_origin(
                             reg.module_funcs.extend(res.new_module_funcs);
                             reg.module_func_origins.extend(res.new_module_func_origins);
                             reg.loaded_includes.extend(res.new_loaded_includes);
+                            let refreshed = Arc::new(reg.clone());
+                            let roots = Arc::new(reg.engine_roots.clone());
+                            drop(reg);
+                            *cached_funcs.write().expect("cached_funcs poisoned") = refreshed;
+                            *cached_engine_roots
+                                .write()
+                                .expect("cached_engine_roots poisoned") = roots;
                         }
                         if !res.stdout.is_empty() {
                             let mut outs = block_stdouts.lock().expect("stdout mutex poisoned");

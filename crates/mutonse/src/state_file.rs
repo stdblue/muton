@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use muton_lang::ast::{ContractDecl, DefSource, FuncDecl, Item, Stmt, Visibility};
 use prost::Message;
@@ -17,6 +18,130 @@ use crate::{Engine, ImportOrigin, auth, event_log, serializer};
 
 /// Format 1 held values, visibility and public namespaces only. It can still be read.
 const STATE_FORMAT_VERSION: u32 = 2;
+
+/// Envelope wrapping newly written state files so truncation, trailing garbage,
+/// and bit flips are detected before decoding:
+///   magic   (5 bytes): `MTNS\x01`
+///   length  (8 bytes): payload byte length, little-endian `u64`
+///   crc32   (4 bytes): IEEE CRC-32 of payload, little-endian `u32`
+///   payload (N bytes): encoded `pb::RootStateSnapshot`
+/// Legacy raw Protobuf v1/v2 files without the magic prefix remain readable.
+const STATE_ENVELOPE_MAGIC: &[u8; 5] = b"MTNS\x01";
+const STATE_ENVELOPE_HEADER_LEN: usize = 5 + 8 + 4;
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn encode_state_envelope(payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u64;
+    let crc = crc32_ieee(payload);
+    let mut out = Vec::with_capacity(STATE_ENVELOPE_HEADER_LEN + payload.len());
+    out.extend_from_slice(STATE_ENVELOPE_MAGIC);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_state_payload(bytes: &[u8]) -> Result<pb::RootStateSnapshot, String> {
+    let payload = if bytes.starts_with(STATE_ENVELOPE_MAGIC) {
+        if bytes.len() < STATE_ENVELOPE_HEADER_LEN {
+            return Err("state file envelope is truncated".to_string());
+        }
+        let expected_len =
+            u64::from_le_bytes(bytes[5..13].try_into().expect("slice length is 8"));
+        let expected_crc =
+            u32::from_le_bytes(bytes[13..17].try_into().expect("slice length is 4"));
+        let body = &bytes[STATE_ENVELOPE_HEADER_LEN..];
+        if (body.len() as u64) != expected_len {
+            return Err(format!(
+                "state file length mismatch (expected {expected_len} byte(s), got {})",
+                body.len()
+            ));
+        }
+        let actual_crc = crc32_ieee(body);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "state file checksum mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+            ));
+        }
+        body
+    } else {
+        bytes
+    };
+    pb::RootStateSnapshot::decode(payload).map_err(|e| format!("failed to decode: {e}"))
+}
+
+/// Persist `bytes` to `path` via a unique sibling temp file, `sync_all`,
+/// atomic rename (without ever deleting `path` first), and parent directory sync.
+fn write_state_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            auth::ensure_private_dir(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("state file path '{}' has no valid file name", path.display()))?
+        .to_string_lossy();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.muton-tmp-{}-{seq}",
+        std::process::id()
+    ));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically save state file '{}': {err}",
+            path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        use std::io::ErrorKind;
+        match dir.sync_all() {
+            Err(e) if !matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+                return Err(format!(
+                    "failed to sync state directory '{}': {e}",
+                    parent.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    auth::restrict_file_permissions(path);
+    Ok(())
+}
 
 /// Deepest array stored as nested Protobuf messages. Protobuf decoders stop at 100 nested
 /// messages (two per array level), so deeper values are stored as text.
@@ -212,35 +337,15 @@ impl Remap {
 }
 
 impl Engine {
-    /// Write the local root state (values, attributes, definitions) to a state file
-    /// (atomically, via a temporary file). Returns the number of objects.
+    /// Durably write the local root state (values, attributes, definitions) to a state file
+    /// wrapped in a checksummed envelope via atomic replacement. Returns the number of objects.
     pub fn save_state(&self, path: impl AsRef<Path>) -> Result<usize, String> {
         let path = path.as_ref();
         let payload = self.state_snapshot();
         let count = payload.objects.len();
-        let bytes = payload.encode_to_vec();
-
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                auth::ensure_private_dir(parent)?;
-            }
-        }
-        let tmp_path = path.with_extension("tmp");
-        fs::write(&tmp_path, &bytes)
-            .map_err(|e| format!("failed to write state file '{}': {e}", tmp_path.display()))?;
-        auth::restrict_file_permissions(&tmp_path);
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            // Fallback on Windows if rename over existing target fails
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path).map_err(|e2| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "failed to finalize state file '{}' ({err}; retry: {e2})",
-                    path.display()
-                )
-            })?;
-        }
-        auth::restrict_file_permissions(path);
+        let encoded = payload.encode_to_vec();
+        let framed = encode_state_envelope(&encoded);
+        write_state_atomic(path, &framed)?;
         Ok(count)
     }
 
@@ -248,6 +353,10 @@ impl Engine {
         let self_prefix = format!("mutonse.{}.", self.id);
         // Objects of connected peers (`mutonse.<other id>.*`) belong to those engines.
         let is_local = |p: &String| !p.starts_with("mutonse.") || p.starts_with(&self_prefix);
+
+        // Lock order: `graph` -> `funcs` -> `loaded_imports` (leaf lock) for a single point-in-time snapshot.
+        let g = self.graph.read().expect("object graph poisoned");
+        let reg = self.funcs.read().expect("func registry poisoned");
         let imports = self
             .loaded_imports
             .lock()
@@ -262,9 +371,6 @@ impl Engine {
                 optional: matches!(origin, ImportOrigin::Plugin),
             })
             .collect();
-
-        let g = self.graph.read().expect("object graph poisoned");
-        let reg = self.funcs.read().expect("func registry poisoned");
         let local = |paths: &mut dyn Iterator<Item = &String>| -> Vec<String> {
             paths.filter(|p| is_local(p)).cloned().collect()
         };
@@ -321,8 +427,8 @@ impl Engine {
         }
         let bytes = fs::read(path)
             .map_err(|e| format!("failed to read state file '{}': {e}", path.display()))?;
-        let snap = pb::RootStateSnapshot::decode(bytes.as_slice())
-            .map_err(|e| format!("failed to decode state file '{}': {e}", path.display()))?;
+        let snap = decode_state_payload(&bytes)
+            .map_err(|e| format!("failed to load state file '{}': {e}", path.display()))?;
         if !(1..=STATE_FORMAT_VERSION).contains(&snap.format_version) {
             return Err(format!(
                 "unsupported state file format version {} (expected 1 to {STATE_FORMAT_VERSION})",
@@ -633,7 +739,7 @@ mod tests {
         assert_eq!(repl(&b, "stdout << g();"), "7");
 
         fs::remove_dir_all(dir.join("libs")).unwrap();
-        let mut bad_func = pb::RootStateSnapshot::decode(good.as_slice()).unwrap();
+        let mut bad_func = decode_state_payload(good.as_slice()).unwrap();
         bad_func.definitions[0].items[0].source = "func g() { return ; ; }}".into();
         let mut future = bad_func.clone();
         future.format_version = STATE_FORMAT_VERSION + 1;
@@ -731,6 +837,126 @@ mod tests {
         assert_eq!(reg.script_func_origins["same"], current.replace("st_a", "st_b"));
         assert_eq!(reg.imported_funcs["same"].len(), 2);
         drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn envelope_roundtrip_and_corruption_detection() {
+        let dir = temp_dir("env_crc");
+        let file = dir.join("s.bin");
+        let a = engine("st_crc");
+        repl(&a, "var x = 42;\nvar msg = \"durable\";");
+        a.save_state(&file).unwrap();
+        let good = fs::read(&file).unwrap();
+        assert!(good.starts_with(STATE_ENVELOPE_MAGIC));
+
+        // 1. Single bit flip inside payload -> checksum mismatch, file untouched
+        let mut flipped = good.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::write(&file, &flipped).unwrap();
+        let e1 = engine("st_crc_1");
+        let err = e1.enable_state_file(&file).unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+        assert!(e1.snapshot().is_empty());
+        drop(e1);
+        assert_eq!(fs::read(&file).unwrap(), flipped);
+
+        // 2. Truncated envelope header -> truncated error
+        let trunc_hdr = good[..STATE_ENVELOPE_HEADER_LEN - 2].to_vec();
+        fs::write(&file, &trunc_hdr).unwrap();
+        let err = engine("st_crc_2").load_state(&file).unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+
+        // 3. Truncated payload -> length mismatch
+        let trunc_body = good[..good.len() - 2].to_vec();
+        fs::write(&file, &trunc_body).unwrap();
+        let err = engine("st_crc_3").load_state(&file).unwrap_err();
+        assert!(err.contains("length mismatch"), "{err}");
+
+        // 4. Trailing garbage -> length mismatch
+        let mut trailing = good.clone();
+        trailing.push(0xAA);
+        fs::write(&file, &trailing).unwrap();
+        let err = engine("st_crc_4").load_state(&file).unwrap_err();
+        assert!(err.contains("length mismatch"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_overwrite_leaves_no_tmp_and_ignores_stale_tmp() {
+        let dir = temp_dir("atomic_tmp");
+        let file = dir.join("s.bin");
+        let a = engine("st_atom");
+        repl(&a, "var n = 1;");
+        a.save_state(&file).unwrap();
+        repl(&a, "n = 2;");
+        a.save_state(&file).unwrap();
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["s.bin".to_string()]);
+
+        // Simulate a crashed save leaving a corrupt sibling temp file.
+        let stale = dir.join(".s.bin.muton-tmp-99999-0");
+        fs::write(&stale, b"partial-corrupt-data").unwrap();
+        let b = engine("st_atom_2");
+        b.load_state(&file).unwrap();
+        assert_eq!(repl(&b, "stdout << n;"), "2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_is_in_memory_only_and_save_state_persists() {
+        let dir = temp_dir("commit_mem");
+        let file = dir.join("s.bin");
+        let a = engine("st_mem");
+        repl(&a, "var v = 10;");
+        a.save_state(&file).unwrap();
+        let before = fs::read(&file).unwrap();
+
+        let e = engine("st_mem_run");
+        e.enable_state_file(&file).unwrap();
+        repl(&e, "v = 99;");
+        e.commit();
+        // `commit()` only finalizes in-memory Undo history; disk snapshot is unchanged.
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        // Explicit `save_state()` durably persists the committed value.
+        e.save_state(&file).unwrap();
+        let after = engine("st_mem_after");
+        after.load_state(&file).unwrap();
+        assert_eq!(repl(&after, "stdout << v;"), "99");
+
+        // Drop `e` before cleaning up so its Drop save doesn't recreate `file`.
+        drop(e);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_raw_format_2_remains_readable_and_upgrades_on_save() {
+        let dir = temp_dir("legacy_v2");
+        let file = dir.join("s.bin");
+        let raw = pb::RootStateSnapshot {
+            format_version: STATE_FORMAT_VERSION,
+            engine_id: "old2".into(),
+            objects: vec![object_entry("mutonse.old2.repl.k".into(), &Value::Int(55), 0)],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(!raw.starts_with(STATE_ENVELOPE_MAGIC));
+        fs::write(&file, &raw).unwrap();
+
+        let e = engine("st_v2_new");
+        assert_eq!(e.load_state(&file), Ok(1));
+        assert_eq!(repl(&e, "stdout << k;"), "55");
+        e.save_state(&file).unwrap();
+        let upgraded = fs::read(&file).unwrap();
+        assert!(upgraded.starts_with(STATE_ENVELOPE_MAGIC));
         let _ = fs::remove_dir_all(&dir);
     }
 }
