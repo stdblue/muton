@@ -111,6 +111,10 @@ pub fn run_program_with_origin(
     let boundary_dot = format!("{boundary_ns}.");
     let engine_prefix = format!("mutonse.{}.", ir.engine_id);
     let is_repl = ir.script_id == "repl";
+    let started_at = graph
+        .read()
+        .expect("object graph poisoned")
+        .disposal_epoch();
 
     // ADR-022 2.6: a boundary declared in this program must not be used by a block that comes
     // before its declaration in source order. Checked before anything runs.
@@ -389,10 +393,6 @@ pub fn run_program_with_origin(
             || !strict_to_mark.is_empty()
         {
             let mut g = graph.write().expect("object graph poisoned");
-            // Explicit boundary declaration starts a fresh living generation (ADR-027).
-            for m in &ir.modules {
-                g.clear_disposed(&m.full_name());
-            }
             for ns in public_ns_to_mark {
                 g.mark_public_namespace(ns);
             }
@@ -427,6 +427,11 @@ pub fn run_program_with_origin(
     // Also mark any top-level `public` / `protected` / `strict` var declarations in blocks
     {
         let mut g = graph.write().expect("object graph poisoned");
+        // Declaring a disposed boundary again starts a new generation even if it holds no value yet
+        // (ADR-027). Boundaries with values were revived when the values were attached.
+        for m in &ir.modules {
+            g.revive_boundary(&m.full_name(), is_repl);
+        }
         for block in &ir.blocks {
             for v in &block.init_vars {
                 if v.visibility != Visibility::Private {
@@ -547,7 +552,7 @@ pub fn run_program_with_origin(
                     Arc::clone(&cached_funcs.read().expect("cached_funcs poisoned"));
 
                 // 4. Execute block (Step 5) via selected backend (Interpreter or LLVM JIT)
-                let outcome = match execute_block_with_mode(
+                let outcome = 'commit: { match execute_block_with_mode(
                     block,
                     working_copy,
                     const_paths,
@@ -589,6 +594,29 @@ pub fn run_program_with_origin(
                             let mut freeze_diffs: Vec<(String, bool)> = Vec::new();
                             {
                                 let mut g = graph.write().expect("object graph poisoned");
+                                // A boundary disposed while this program was running must not come
+                                // back, and the block must not commit half of its changes (ADR-027).
+                                if let Some(path) = res
+                                    .changes
+                                    .keys()
+                                    .chain(res.deleted.iter())
+                                    .find(|p| g.disposed_after(p, started_at))
+                                {
+                                    let err = RuntimeError::with_code(
+                                        "lifetime.disposed",
+                                        format!(
+                                            "cannot write to '{path}': its boundary was disposed while this script was running"
+                                        ),
+                                    );
+                                    drop(g);
+                                    block_stdouts.lock().expect("stdout mutex poisoned")
+                                        [block.id] = res.stdout;
+                                    block_stderrs.lock().expect("stderr mutex poisoned")
+                                        [block.id] = res.stderr;
+                                    block_errors.lock().expect("errors mutex poisoned")
+                                        [block.id] = Some(err);
+                                    break 'commit BlockOutcome::NotCommitted;
+                                }
                                 if res.frozen_changed {
                                     let prev_frozen = g.frozen_paths();
                                     for p in res.frozen_paths.difference(&prev_frozen) {
@@ -604,9 +632,6 @@ pub fn run_program_with_origin(
                                 for sp in res.new_stricts {
                                     g.mark_strict(sp);
                                 }
-                                // Never let delayed writes resurrect a disposed boundary (ADR-027).
-                                res.changes.retain(|k, _| !g.is_disposed(k));
-                                res.deleted.retain(|k| !g.is_disposed(k));
                                 if !res.changes.is_empty()
                                     || !res.deleted.is_empty()
                                     || res.frozen_changed
@@ -659,7 +684,7 @@ pub fn run_program_with_origin(
                         errors[block.id] = Some(err);
                         BlockOutcome::NotCommitted
                     }
-                };
+                }};
 
                 // 6. Release LockGuard (via Drop) & signal Promise completion
                 drop(_guard);
