@@ -320,19 +320,31 @@ mod resident {
                 tokio::spawn(async move {
                     for i in last + 1.. {
                         let src = format!("{{ k.a = {i}; k.b = {i}; }}");
-                        if c.exec_snippet(&src, false).await.is_err()
-                            || c.exec_command(":save").await.is_err()
-                        {
-                            break;
+                        if let Err(err) = c.exec_snippet(&src, false).await {
+                            return err;
+                        }
+                        if let Err(err) = c.exec_command(":save").await {
+                            return err;
                         }
                         acked.store(i, std::sync::atomic::Ordering::SeqCst);
                     }
+                    unreachable!()
                 })
             };
-            tokio::time::sleep(Duration::from_millis(150 + round * 37)).await;
+            // How long a save takes depends on the disk, so wait for the first one and only then
+            // pick the moment to kill. A writer that stops earlier has hit a real error.
+            for _ in 0..3000 {
+                if acked.load(std::sync::atomic::Ordering::SeqCst) > last || writer.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(round * 37)).await;
+            let stopped_early = writer.is_finished();
             child.kill().unwrap();
             child.wait().unwrap();
-            writer.await.unwrap();
+            let err = writer.await.unwrap();
+            assert!(!stopped_early, "round {round}: failed before the kill: {err}");
             let e = read_back(&state);
             let (a, b) = (e.read("k.a"), e.read("k.b"));
             assert_eq!(a, b);
@@ -340,7 +352,7 @@ mod resident {
                 panic!("round {round}: {a:?}")
             };
             let acked = acked.load(std::sync::atomic::Ordering::SeqCst);
-            assert!(acked > last, "round {round}: nothing was saved");
+            assert!(acked > last, "round {round}: no save finished within 30 seconds");
             assert!(a >= acked, "round {round}: saved {acked}, restored {a}");
             last = a;
         }
