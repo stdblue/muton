@@ -8,7 +8,7 @@ import muton.compress;
 import muton.csv;
 import muton.toml;
 import muton.yaml;
-import muton.process;
+import muton.script;
 
 var mark:byte = 0xFF:byte;
 var data:byte[] = [1, 2, 3]:byte[];
@@ -34,4 +34,4 @@ conf { var port = 80; }
 stdout << conf:to_yaml;
 
 // 失敗ではない終わり方に、終了コードを付ける（それまでの変更は確定する）
-muton.process:exit(3);
+muton.script:exit(3);

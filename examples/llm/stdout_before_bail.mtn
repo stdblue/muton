@@ -1,6 +1,6 @@
 // 停止する前に出した出力は残る
 // 仕様: 捕捉されない bail でスクリプトは止まるが、それまでに確定した出力は失われない。
-//       bail の終了コードは、user_code に関係なく常に 1（ADR-010）。終了コードを選ぶには muton.process:exit を使う。
+//       bail の終了コードは、user_code に関係なく常に 1（ADR-010）。終了コードを選ぶには muton.script:exit を使う。
 import muton.io.console;
 
 stdout << "step 1 done" << endl;

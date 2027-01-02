@@ -198,7 +198,7 @@ use very.long.path as short;            // 静的別名
 - `muton.compress`（v0.4.1、`byte[]` → `byte[]`）: `gzip gunzip zlib unzlib`。展開後の上限は 256 MiB で、`gunzip_with(b, max)` / `unzlib_with(b, max)` で変える。
 - `muton.csv`（v0.4.1）: `parse(text)` は行の配列（欄はすべて `string`）、`format(rows)`、`parse_with(text, d)` / `format_with(rows, d)` で区切り文字を変える。
 - `muton.random`（v0.4.1）: `uuid() integer(min, max) float()`。`integer` は両端を含む。シードは無い。
-- `muton.process`（v0.4.1、ADR-029）: `exit(code)`（0〜255）。そこまでの変更を確定してスクリプトを終える。`try` / `recover` では捕まらず、後に書いた `{ }` は動かない。取り消して止めるときは `bail`。
+- `muton.script`（v0.4.1、ADR-029）: `exit(code)`（0〜255）。そこまでの変更を確定してスクリプトを終える。`try` / `recover` では捕まらず、後に書いた `{ }` は動かない。取り消して止めるときは `bail`。
 - `muton.path`（v0.3.2、ファイルには触れない）: `join(base, child) join_all(array) parent file_name stem extension is_abs normalize`。該当する部分がなければ `""`。
 - `muton.http`（v0.3.0、ADR-023）: `get(url, ms) post(url, body, ms) request(method, url, body, ms)` は本文の string、`request_with_headers(method, url, [["名前", "値"]], body, ms)`（v0.4.1）は任意のヘッダー付き、`status(url, ms)` はステータスコードの integer を返す。`ms` は合計の期限（ミリ秒、省略不可）。`http://` だけ（`https://` は未対応）。失敗は `e.code` で分かる: 未送信 `net.unreachable` `net.connect_timeout`、結果不明 `net.timeout` `net.response_lost`、相手の失敗 `http.status`（非 2xx）、不正な URL・応答 `net.protocol_error`。
 - `muton.net`（v0.3.1、ADR-024）: `within(ms, f)`。`muton.net:within(5000, func [url, body]() { return ext.curl:post(url, body); })` のように、渡した関数の中の通信をまとめて `ms` ミリ秒以内に制限する。超えると `net.timeout`。計算は打ち切らない。`timeout` 構文は無い。
@@ -215,7 +215,7 @@ use very.long.path as short;            // 静的別名
 - `https://` は `muton.http` では使えない（`v0.8.0` の予定）。
 - 再帰は 16,384 段まで（超えると停止。`recover` で受けられる）。ループの回数に上限は無い。
 - 構文の入れ子は 200 段、データの入れ子は 1,000 段まで。
-- `bail` と実行時エラーの終了コードは常に 1。ほかの値を返すには `muton.process:exit(code)` を使う。
+- `bail` と実行時エラーの終了コードは常に 1。ほかの値を返すには `muton.script:exit(code)` を使う。
 
 ## 関連ファイル
 

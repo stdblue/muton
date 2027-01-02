@@ -1,0 +1,5 @@
+// 目的: 取り込んだファイルの直下で muton.script:exit を呼んでも、後の文と {} は動かない（ADR-029）
+// 状態: PASS（v0.4.1）。入れ子の取り込みも同じ
+warding i "fixtures/includes_exits.mtn";
+stdout << "後の文も動かない\n";
+{ stdout << "後の {} も動かない\n"; }

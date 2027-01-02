@@ -19,7 +19,7 @@ enum BlockOutcome {
     Committed,
     /// Failed, or never ran because a block it depends on did not commit.
     NotCommitted,
-    /// Committed, and then ended the script with `muton.process:exit` (ADR-029).
+    /// Committed, and then ended the script with `muton.script:exit` (ADR-029).
     Exited,
 }
 
@@ -32,7 +32,7 @@ pub struct ScheduleResult {
     pub attached_changes: Vec<(String, Value)>,
     pub attached_deletes: Vec<String>,
     pub attached_freezes: Vec<(String, bool)>,
-    /// Set when a block called `muton.process:exit` (ADR-029).
+    /// Set when a block called `muton.script:exit` (ADR-029).
     pub exit_code: Option<i64>,
     /// Unrecovered errors in source order. The changes above were committed regardless (ADR-025).
     pub errors: Vec<RuntimeError>,

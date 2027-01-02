@@ -1,0 +1,4 @@
+import muton.script;
+func stop(code) { muton.script:exit(code); }
+stdout << "取り込み\n";
+muton.script:exit(9);

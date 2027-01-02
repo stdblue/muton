@@ -1525,7 +1525,7 @@ pub struct RemoteExecOutput {
     pub stdout: String,
     pub stderr: String,
     pub anonymous_result: Option<(String, Value)>,
-    /// Code of `muton.process:exit`, 0 if the script ended normally.
+    /// Code of `muton.script:exit`, 0 if the script ended normally.
     pub exit_code: i32,
 }
 

@@ -1,6 +1,6 @@
-// 目的: muton.process:exit(0) は成功として終わる（ADR-029）
+// 目的: muton.script:exit(0) は成功として終わる（ADR-029）
 // 状態: PASS（v0.4.1）
-import muton.process;
+import muton.script;
 stdout << "a\n";
-if (true) { muton.process:exit(0); }
+if (true) { muton.script:exit(0); }
 stdout << "b\n";

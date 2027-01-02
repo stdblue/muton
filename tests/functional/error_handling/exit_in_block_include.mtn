@@ -1,0 +1,6 @@
+// 目的: {} の中の取り込みと、取り込みを使う func の中の exit でも、後の {} は動かない（ADR-029）
+// 状態: PASS（v0.4.1）
+func run(code) { warding t "fixtures/exits_in_func.mtn"; if (code > 0) { t:stop(code); } }
+{ run(0); stdout << "前\n"; }
+{ run(5); }
+{ stdout << "後の {} も動かない\n"; }

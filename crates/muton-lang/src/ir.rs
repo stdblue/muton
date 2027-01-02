@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -208,9 +209,22 @@ pub fn lower_to_ir_with_warding(
     script_id: &str,
     file_warding: Option<SpaceKind>,
 ) -> IrProgram {
+    lower_to_ir_with_includes(program, engine_id, script_id, file_warding, |_| false)
+}
+
+/// `include_may_exit` tells whether the script file at an include path may call
+/// `muton.script:exit`. The blocks that reach such a file are barriers, like direct calls (ADR-029).
+pub fn lower_to_ir_with_includes(
+    program: &Program,
+    engine_id: &str,
+    script_id: &str,
+    file_warding: Option<SpaceKind>,
+    include_may_exit: impl Fn(&str) -> bool + 'static,
+) -> IrProgram {
     // ADR-022: statements and non-constant initializers inside boundary declarations run.
     let program = crate::boundary_init::desugar_boundary_bodies(program);
     let mut builder = IrBuilder::new(engine_id.to_string(), script_id.to_string(), file_warding);
+    builder.include_may_exit = Box::new(include_may_exit);
     builder.lower_program(&program);
     builder.finish()
 }
@@ -247,8 +261,11 @@ struct IrBuilder {
     last_reader: BTreeMap<String, BTreeSet<usize>>,
     /// Last block ID that strict-locked a given target path
     last_strict: BTreeMap<String, usize>,
-    /// Last block that may call `muton.process:exit`; every later block waits for it (ADR-029).
+    /// Last block that may call `muton.script:exit`; every later block waits for it (ADR-029).
     last_exit: Option<usize>,
+    include_may_exit: Box<dyn Fn(&str) -> bool>,
+    /// Targets of includes whose file may call `muton.script:exit`.
+    exiting_includes: RefCell<BTreeSet<String>>,
     /// Full paths declared with `strict var` in this script (ADR-018)
     strict_vars: BTreeSet<String>,
 }
@@ -279,6 +296,8 @@ impl IrBuilder {
             last_reader: BTreeMap::new(),
             last_strict: BTreeMap::new(),
             last_exit: None,
+            include_may_exit: Box::new(|_| false),
+            exiting_includes: RefCell::default(),
             strict_vars: BTreeSet::new(),
         }
     }
@@ -676,6 +695,12 @@ impl IrBuilder {
         );
     }
 
+    fn note_include(&self, path: &str, full_target: &str) {
+        if (self.include_may_exit)(path) {
+            self.exiting_includes.borrow_mut().insert(full_target.to_string());
+        }
+    }
+
     fn resolve_include_target_path(&self, name: &[String]) -> String {
         if name.first().is_some_and(|s| s == "mutonse") {
             return name.join(".");
@@ -803,7 +828,7 @@ impl IrBuilder {
                 );
             }
             Stmt::Include {
-                kind, name, span, ..
+                kind, name, path, span,
             } => {
                 let mut reads = BTreeSet::new();
                 let mut writes = BTreeSet::new();
@@ -820,6 +845,7 @@ impl IrBuilder {
                     reads.insert(parent_full.clone());
                     writes.insert(parent_full);
                 }
+                self.note_include(path, &full_target);
                 writes.insert(full_target);
                 let _ = span;
                 let mods = BlockModifiers {
@@ -1377,8 +1403,9 @@ impl IrBuilder {
                 }
                 self.collect_stmt_list_io(body, &for_locals, reads, writes);
             }
-            Stmt::Include { name, .. } => {
+            Stmt::Include { name, path, .. } => {
                 let full_target = self.resolve_include_target_path(name);
+                self.note_include(path, &full_target);
                 if name.len() > 1 {
                     let parent = name[..name.len() - 1].join(".");
                     let parent_full = self
@@ -1788,6 +1815,10 @@ impl IrBuilder {
         visited: &mut BTreeSet<String>,
     ) {
         match stmt {
+            // The namespace is local to the func, so only the exit matters to other blocks.
+            Stmt::Include { path, .. } if (self.include_may_exit)(path) => {
+                writes.insert(EXIT_BOUNDARY.to_string());
+            }
             Stmt::VarDecl(decl) | Stmt::Define(decl) => {
                 for b in &decl.bindings {
                     if let Some(init) = &b.init {
@@ -2574,7 +2605,13 @@ impl IrBuilder {
                 deps.insert(prev);
             }
         }
-        if writes.contains(EXIT_BOUNDARY) {
+        let may_exit = writes.contains(EXIT_BOUNDARY)
+            || self
+                .exiting_includes
+                .borrow()
+                .iter()
+                .any(|t| reads.iter().chain(&writes).any(|p| paths_overlap(p, t)));
+        if may_exit {
             self.last_exit = Some(id);
         }
 
@@ -3028,8 +3065,8 @@ fn paths_overlap(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// Virtual boundary written by `muton.process:exit`, which ends the whole script (ADR-029).
-const EXIT_BOUNDARY: &str = "muton.process";
+/// Virtual boundary written by `muton.script:exit`, which ends the whole script (ADR-029).
+const EXIT_BOUNDARY: &str = "muton.script";
 
 /// Known pure read-only L5 built-ins and pure native namespaces that do not mutate `target_path`.
 ///
