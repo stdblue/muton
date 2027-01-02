@@ -25,12 +25,12 @@
 
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 1 | func 経由の副作用がロック外で更新され、加算が消える | `tests/concept/seq_equiv_func_effect.mtn`<br>`examples/llm/pending/func_effect_in_blocks.mtn` | 20<br>5 | 100 回中 100 回 20<br>100 回中 100 回 5 | 解消（b1d66e5） |
-| 2 | WAR（読んでから書く）の順序が非決定 | `tests/concept/seq_equiv_war.mtn`<br>`examples/llm/pending/read_then_write_order.mtn` | 10 | 100 回中 100 回 10（両方） | 解消（b1d66e5） |
-| 3 | ブロック内 for/foreach・入れ子 var が外側変数を収集しない。単純名は `undefined variable`、修飾パスは書き込みが黙って消える | 単純名: `tests/functional/concurrency/block_for_outer_var.mtn`、`block_foreach_outer_var.mtn`、`nested_var_init_reads_outer.mtn`、`tests/concept/seq_equiv_mixed_blocks.mtn`、`examples/llm/pending/loop_in_block.mtn`<br>修飾パス: `tests/functional/concurrency/independent_boundary_loops.mtn`、`same_boundary_loops.mtn`、`tests/load/many_boundaries_200.mtn` | 外側変数に反映 | 8 本とも 50 回中 50 回正しい値 | 解消（4cfa6b1） |
+| 1 | func 経由の副作用がロック外で更新され、加算が消える | `tests/concept/seq_equiv_func_effect.mtn`<br>`examples/llm/func_effect_in_blocks.mtn` | 20<br>5 | 100 回中 100 回 20<br>100 回中 100 回 5 | 解消（b1d66e5） |
+| 2 | WAR（読んでから書く）の順序が非決定 | `tests/concept/seq_equiv_war.mtn`<br>`examples/llm/read_then_write_order.mtn` | 10 | 100 回中 100 回 10（両方） | 解消（b1d66e5） |
+| 3 | ブロック内 for/foreach・入れ子 var が外側変数を収集しない。単純名は `undefined variable`、修飾パスは書き込みが黙って消える | 単純名: `tests/functional/concurrency/block_for_outer_var.mtn`、`block_foreach_outer_var.mtn`、`nested_var_init_reads_outer.mtn`、`tests/concept/seq_equiv_mixed_blocks.mtn`、`examples/llm/loop_in_block.mtn`<br>修飾パス: `tests/functional/concurrency/independent_boundary_loops.mtn`、`same_boundary_loops.mtn`、`tests/load/many_boundaries_200.mtn` | 外側変数に反映 | 8 本とも 50 回中 50 回正しい値 | 解消（4cfa6b1） |
 | 4 | func 本体の自由変数が [in] に入らない | `tests/functional/concurrency/func_free_var.mtn` | 外側変数を読める | 50 回中 50 回 `6` | 解消（d6e2644） |
-| 5 | for/while 内の `:push` が消える | `tests/concept/seq_equiv_message_mutation.mtn`（1000 回）<br>`tests/functional/basic/array_push_in_loop.mtn`（2 万回）<br>`examples/llm/pending/push_in_for_loop.mtn`（4 回） | 1000 / 20000 / 4 | 100 回中 100 回正しい値（3 本とも） | 解消（b1d66e5） |
-| 6 | `freeze` 後も書き込みが通る | `tests/concept/freeze_blocks_write.mtn`<br>`examples/llm/pending/freeze.mtn` | `rejected` / `1 true` | 100 回中 100 回正しい結果（両方） | 解消（b1d66e5） |
+| 5 | for/while 内の `:push` が消える | `tests/concept/seq_equiv_message_mutation.mtn`（1000 回）<br>`tests/functional/basic/array_push_in_loop.mtn`（2 万回）<br>`examples/llm/push_in_for_loop.mtn`（4 回） | 1000 / 20000 / 4 | 100 回中 100 回正しい値（3 本とも） | 解消（b1d66e5） |
+| 6 | `freeze` 後も書き込みが通る | `tests/concept/freeze_blocks_write.mtn`<br>`examples/llm/freeze.mtn` | `rejected` / `1 true` | 100 回中 100 回正しい結果（両方） | 解消（b1d66e5） |
 | 7 | serialize→restore の順序が不定（restore が書き出しより先に走る） | `tests/redundancy/serialize_file_roundtrip.mtn` | `5a` | 50 回中 50 回 `5a` | 解消（63eabe4） |
 
 ## B. トランザクション / エラー処理
@@ -38,8 +38,8 @@
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 8 | （仕様どおりと判断。下の「優先度と対応版」を参照）try のロールバック後も try 内で `fs:write` したファイルが残る | `tests/concept/rollback_external_fs.mtn` | ファイルが残る（ADR-019。旧期待は `false`） | 毎回残る | 仕様どおり（障害ではない） |
-| 9 | `err.code` が `runtime.error` に潰れる | `tests/functional/error_handling/err_codes_distinguish_kinds.mtn`<br>`examples/llm/pending/err_code_kinds.mtn` | 種類ごとに別コード | `math.division_by_zero` / `type.mismatch` 等に分離（`true`） | 解消（f7c4378） |
-| 10 | （仕様どおりと判断。2026-12-19 明確化）`bail` の `user_code` は終了コードにならない | ★`tests/functional/error_handling/bail_exit_code.mtn`<br>`tests/redundancy/stdout_before_bail.mtn` | 終了コード 1（ADR-010 明確化。任意の終了コードでのスクリプト離脱は派生 Issue #38 `:exit(code)`） | 毎回 1 | 仕様どおり（障害ではない） |
+| 9 | `err.code` が `runtime.error` に潰れる | `tests/functional/error_handling/err_codes_distinguish_kinds.mtn`<br>`examples/llm/err_code_kinds.mtn` | 種類ごとに別コード | `math.division_by_zero` / `type.mismatch` 等に分離（`true`） | 解消（f7c4378） |
+| 10 | （仕様どおりと判断。2026-12-19 明確化）`bail` の `user_code` は終了コードにならない | ★`tests/functional/error_handling/bail_exit_code.mtn`<br>`tests/redundancy/stdout_before_bail.mtn` | 終了コード 1（ADR-010 明確化。任意の終了コードでのスクリプト離脱は派生 Issue #38 `muton.process:exit(code)`、v0.4.1 で実装） | 毎回 1 | 仕様どおり（障害ではない） |
 | 11 | 実行時エラーに行番号が出ない | ★`tests/functional/error_handling/runtime_error_line_number.mtn`<br>`tests/concept/failfast_undefined_function_message.mtn`（#22 と複合） | stderr に `5:` / `2:` | `RuntimeError at 5:...: division by zero`、`err.span.line` / `err.span.col` 公開 | 解消（`executor.rs`） |
 
 ## C. 実行環境・安定性
@@ -47,7 +47,7 @@
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | 12 | 深い再帰で stack overflow、プロセスが abort | `tests/functional/basic/recursion_depth_1000.mtn`<br>`tests/redundancy/recursion_overflow_catchable.mtn`<br>`tests/load/deep_recursion_10000.mtn` | 完走 / recover で捕捉 | `1000` / `recovered` / `10000`（明示的ヒープコールスタック + `MAX_CALL_DEPTH = 16384`） | 解消（b966a21） |
-| 13 | stdout がブロック終了まで出ず、bail 前の出力が消える | `tests/redundancy/stdout_before_bail.mtn`<br>`examples/llm/pending/stdout_before_bail.mtn` | `a` が出る | 毎回 `a` を即時出力 | 解消（a9a5f24） |
+| 13 | stdout がブロック終了まで出ず、bail 前の出力が消える | `tests/redundancy/stdout_before_bail.mtn`<br>`examples/llm/stdout_before_bail.mtn` | `a` が出る | 毎回 `a` を即時出力 | 解消（a9a5f24） |
 | 14 | 整数オーバーフローが黙ってラップ | `tests/functional/basic/int_overflow_fail_fast.mtn` | `overflow` | `overflow`（`math.overflow` で Fail-Fast） | 解消（82785bf） |
 | 15 | ループ上限が固定値（100 万、ブロック内 10 万） | `tests/functional/basic/loop_no_fixed_limit.mtn`<br>`tests/load/long_loop_10m.mtn`<br>`tests/functional/basic/nested_loop_no_fixed_limit.mtn` | 完走 | 固定上限撤廃・定期 `yield_now`（1,024 回ごと）で完走 | 解消（17a3dc2。暴走検出・中断は v0.6.0） |
 
@@ -55,9 +55,9 @@
 
 | # | 障害 | 再現スクリプト | 期待 | master での結果 | 再現 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 16 | バウンダリーを値として関数の引数に渡せない（ADR-012） | ★`tests/functional/basic/boundary_as_func_arg.mtn`<br>`examples/llm/pending/option_boundary_argument.mtn`（契約付き） | 9000 | 値コピー渡し（`BoundarySnapshot`）＋仮引数 `contract` 検証で PASS | 解消（`executor.rs` ADR-012） |
+| 16 | バウンダリーを値として関数の引数に渡せない（ADR-012） | ★`tests/functional/basic/boundary_as_func_arg.mtn`<br>`examples/llm/option_boundary_argument.mtn`（契約付き） | 9000 | 値コピー渡し（`BoundarySnapshot`）＋仮引数 `contract` 検証で PASS | 解消（`executor.rs` ADR-012） |
 | 17 | `obj.xs:push(v)` でバウンダリー内の配列に追加できない | ★`tests/functional/basic/boundary_array_push.mtn` | 2 | `2`（バウンダリー変数の配列初期値を保持） | 解消（`ir.rs` / `scheduler.rs`） |
-| 18 | `import ... as`、`use ... as` が構文エラー（`import "path"` は ADR-015 改訂で廃止。#27 を参照）。バウンダリー宣言の中の `import` が受理される（ADR-003 改訂でファイル直下だけ） | ★`tests/syntax/import_alias_ok.mtn`<br>★`tests/syntax/use_alias_ok.mtn`<br>`tests/syntax/use_in_block_ok.mtn`<br>`tests/syntax/import_in_boundary_rejected.mtn`<br>`examples/llm/pending/import_alias.mtn`<br>（`tests/syntax/import_in_block_rejected.mtn` は現状でも PASS） | parse 成功 / 拒否 | 静的エイリアス展開・配置/順序チェックで PASS | 解消（107aee0） |
+| 18 | `import ... as`、`use ... as` が構文エラー（`import "path"` は ADR-015 改訂で廃止。#27 を参照）。バウンダリー宣言の中の `import` が受理される（ADR-003 改訂でファイル直下だけ） | ★`tests/syntax/import_alias_ok.mtn`<br>★`tests/syntax/use_alias_ok.mtn`<br>`tests/syntax/use_in_block_ok.mtn`<br>`tests/syntax/import_in_boundary_rejected.mtn`<br>`examples/llm/import_alias.mtn`<br>（`tests/syntax/import_in_block_rejected.mtn` は現状でも PASS） | parse 成功 / 拒否 | 静的エイリアス展開・配置/順序チェックで PASS | 解消（107aee0） |
 | 27 | スクリプトの取り込み構文 `warding` / `unwarded <name> "<path>";`（ADR-015 5 章、2026-12-19）が未実装 | `tests/syntax/include_warding_ok.mtn`、`tests/syntax/include_unwarded_ok.mtn`、`tests/syntax/include_in_block_ok.mtn`（受理）<br>`tests/syntax/import_path_rejected.mtn`、`include_requires_granularity.mtn`、`include_no_contract.mtn`（拒否） | 受理 / 拒否 | 全件期待通り PASS | 解消（5151f2e） |
 
 補足: 「foreach の対象にバウンダリーを渡すと `undefined variable`」は、仕様上 foreach は配列と `stdin:lines` だけが対象（`docs/llm/good-vs-bad.md` 4.2）なので障害ではありません。#16 は関数引数に絞っています。
@@ -141,7 +141,7 @@
 | — | JSON の `\uXXXX` の 2 つ組が黙って消える | `tests/functional/io_stdlib/json_unicode_escape.mtn` | 解消（v0.3.2） |
 | — | 配列の入れ子が 49 段前後を超える値は、状態ファイルと `:serialize("binary")` に書けるが読み戻せない（Protobuf の再帰上限）。状態ファイルでは全体が復元されない | `tests/functional/io_stdlib/serialize_binary_deep.mtn`、`crates/mutonse/src/state_file.rs` | 解消（v0.4.0、ADR-026） |
 | — | `loop` の中の `const` が 2 周目でエラーになり、終わった `loop` の `const` が次の `loop` の同名の `const` を妨げる | `tests/functional/basic/const_in_loop.mtn` | 解消（v0.4.0） |
-| — | ファイル直下や取り込んだスクリプトの `var t:integer` は、宣言したセルの外（別の `{}`、REPL の次の行）から違う型を代入できる。状態ファイルにも型が残らない。バウンダリーのメンバーは止まる | なし（`var t:integer = 0; { t = "a"; }` で確認） | 未対応 |
+| — | ファイル直下や取り込んだスクリプトの `var t:integer` は、宣言したセルの外（別の `{}`、REPL の次の行）から違う型を代入できる。状態ファイルにも型が残らない。バウンダリーのメンバーは止まる | `tests/functional/error_handling/typed_var_from_other_block.mtn` | 解消（v0.4.1） |
 
 ## 優先度と対応版（2026-12-18 振り分け、master `0564c3e`）
 
@@ -166,7 +166,7 @@
 | :-- | :-- | :-- |
 | 16 | バウンダリーを関数引数に渡せない | v0.2.0 完了条件「設定を検証してから反映し、失敗時には元の設定が残る例を既知の回避策なしで」。設定を ADR-012 のオプションバウンダリーで渡す書き方が回避策なしでは書けない |
 | 17 | `obj.xs:push` | v0.2.0「代表例に必要な JSON・配列・文字列操作を優先」。バウンダリー内の配列更新は代表例で使う |
-| 10 | 仕様どおり（`e1d3e88`） | 未捕捉 `bail` の終了コードは常に `1`（任意終了コードでの離脱は派生 Issue #38 `:exit(code)`） |
+| 10 | 仕様どおり（`e1d3e88`） | 未捕捉 `bail` の終了コードは常に `1`（任意終了コードでの離脱は派生 Issue #38 `muton.process:exit(code)`、v0.4.1 で実装） |
 | 11, 22 | 行番号なし、AST の Debug 表現 | 診断（v1.0.0「利用者自身が … 調べられる」、基本診断は前段階から備える）。小さい |
 | 18 | 解消済み（`107aee0`） | `import ... as`、`use ... as`、`import` の位置・順序制限 |
 | 26 | `strict var` 未実装、ブロック `strict` が残る | v0.2.0「strict は … 粒度指定とは区別する」。同一スクリプト内の結果は依存辺で既に一致するので、完了条件の比較には影響しない。効くのは別スクリプトとの並行時（write skew）のため P2（うぇね了承 2026-12-19） |

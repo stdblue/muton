@@ -3,8 +3,8 @@
 LLM（と人間）が「まとんは普通こう書く」を学ぶためのサンプルです。言語の要点は [llms.txt](../../llms.txt)、書き間違えやすい箇所は [docs/llm/good-vs-bad.md](../../docs/llm/good-vs-bad.md) にまとめています。
 
 - 各 `.mtn` は仕様（docs/muton-script.md、docs/mutonse.md、ADR-010〜016）どおりの正しい書き方だけで書いています。廃止構文や、わざとエラーにするコードは入れていません。
-- 冒頭のコメントに、そのサンプルの要点と v0.1.3 での動作を書いています。
-- `.out` は期待する標準出力、`.in` は標準入力です。直下の 12 件は v0.1.3 で期待どおりに動きます（20 回連続実行で確認）。
+- 冒頭のコメントに、そのサンプルの要点を書いています。
+- `.out` は期待する標準出力、`.in` は標準入力、`.exit` は期待する終了コードです。全件が v0.4.1 で期待どおりに動きます。
 
 | ファイル | 内容 |
 | :--- | :--- |
@@ -20,22 +20,21 @@ LLM（と人間）が「まとんは普通こう書く」を学ぶためのサ�
 | [10_text_processing.mtn](10_text_processing.mtn) | stdin の行処理、muton.str、正規表現 |
 | [11_json_fs_time_env.mtn](11_json_fs_time_env.mtn) | JSON と NULL、ファイル、時刻、環境変数、数学 |
 | [12_const_and_serialize.mtn](12_const_and_serialize.mtn) | const、serialize / restore |
+| [13_bytes_and_formats.mtn](13_bytes_and_formats.mtn) | byte / byte[]、圧縮、CSV / TOML / YAML、`muton.process:exit`（v0.4.1） |
 
-## pending/ — 仕様どおりだが v0.1.3 では動かない書き方
+1 つの要点だけを示す短いサンプルです。
 
-[pending/](pending/) には、仕様上は正しいが v0.1.3 の既知不具合で期待どおりに動かないものを分けています。各ファイルの冒頭に、仕様上の結果・v0.1.3 での実際の動き・回避策を書いています。`.out` は仕様どおりの期待出力なので、不具合が直れば通るようになります。
-
-| ファイル | 不具合 |
+| ファイル | 内容 |
 | :--- | :--- |
-| [loop_in_block.mtn](pending/loop_in_block.mtn) | ブロック内のループから外側変数を参照すると undefined variable |
-| [func_effect_in_blocks.mtn](pending/func_effect_in_blocks.mtn) | 並列ブロックから呼んだ func の書き込みが消える |
-| [read_then_write_order.mtn](pending/read_then_write_order.mtn) | 読み→書き（WAR）の順序が守られない |
-| [push_in_for_loop.mtn](pending/push_in_for_loop.mtn) | for / while 内の `:push` が消える |
-| [option_boundary_argument.mtn](pending/option_boundary_argument.mtn) | バウンダリーを関数の引数に渡せない |
-| [freeze.mtn](pending/freeze.mtn) | `:freeze` 後の書き込みが通ることがある |
-| [err_code_kinds.mtn](pending/err_code_kinds.mtn) | システムエラーの err.code が区別されない |
-| [stdout_before_bail.mtn](pending/stdout_before_bail.mtn) | 停止前の stdout が消え、bail のコードが終了コードにならない |
-| [import_alias.mtn](pending/import_alias.mtn) | `import ... as` が構文エラー |
+| [loop_in_block.mtn](loop_in_block.mtn) | ブロックの中のループから外側の変数を更新する |
+| [func_effect_in_blocks.mtn](func_effect_in_blocks.mtn) | 並列ブロックからメッセージで状態を更新する |
+| [read_then_write_order.mtn](read_then_write_order.mtn) | 先に読むブロックと後で書くブロックの順序 |
+| [push_in_for_loop.mtn](push_in_for_loop.mtn) | for の中で配列に `:push` する |
+| [option_boundary_argument.mtn](option_boundary_argument.mtn) | オプション用バウンダリーを契約付きで関数に渡す |
+| [freeze.mtn](freeze.mtn) | `:freeze` / `:unfreeze` |
+| [err_code_kinds.mtn](err_code_kinds.mtn) | `err.code` で失敗の種類を見分ける |
+| [stdout_before_bail.mtn](stdout_before_bail.mtn) | 停止する前の出力は残り、終了コードは 1 になる |
+| [import_alias.mtn](import_alias.mtn) | `import ... as` |
 
 ## 実行
 
@@ -45,5 +44,4 @@ LLM（と人間）が「まとんは普通こう書く」を学ぶためのサ�
 cargo build --release -p muton-cli
 scripts/check-llm-docs.sh                    # 対比集のコードブロックと直下のサンプルを検証
 tests/run.sh -n 20 $(ls examples/llm/*.mtn)  # サンプルだけを 20 回ずつ
-tests/run.sh -n 1 examples/llm/pending       # 不具合の修正状況を確認（v0.1.3 では全件 FAIL）
 ```

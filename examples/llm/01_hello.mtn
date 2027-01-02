@@ -4,7 +4,6 @@
 //   - 出力は C++ 風のストリーム演算子 `<<`。`endl` で改行。
 //   - `stdout << ...` は左辺のストリーム自身を返すので連鎖できる。
 //   - エラー出力は `stderr`（stdout には混ざらない）。
-// v0.1.3: 期待どおり動作
 import muton.io.console;
 
 stdout << "Hello, World!" << endl;

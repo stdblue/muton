@@ -7,7 +7,6 @@
 //     C 風キャスト `(integer)x` は廃止。
 //   - 例外: 四則演算と比較では integer と float の数値昇格だけ許される。
 //   - 数値リテラルの `_` は読みやすさのための区切りで、値には影響しない。
-// v0.1.3: 期待どおり動作
 import muton.io.console;
 
 var count = 0;                  // 型は推論（integer）

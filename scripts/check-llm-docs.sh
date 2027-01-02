@@ -4,7 +4,7 @@
 #       // ✅ GOOD … 終了コード 0 であること
 #       // ❌ BAD  … 構文エラーか実行時エラーで止まること（「エラーにならず」と書いた例は除く）
 #       // ⚠️ AVOID … 実行するだけ（結果は検査しない）
-#   - examples/llm/ のサンプルを tests/run.sh で検証する（pending/ は除く）
+#   - examples/llm/ のサンプルを tests/run.sh で検証する
 # 使い方（リポジトリ直下で）: scripts/check-llm-docs.sh [-b muton_cli のパス]
 set -u
 BIN=./target/release/muton_cli

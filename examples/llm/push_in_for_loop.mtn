@@ -1,0 +1,7 @@
+// for / while の中で配列に :push する
+// 仕様: ループ内のメッセージ経由の変更（:push）もループ終了時に反映される。
+import muton.io.console;
+
+var squares = [];
+for (var i = 1; i <= 4; i += 1) { squares:push(i * i); }
+stdout << squares:len << endl;

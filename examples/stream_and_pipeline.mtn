@@ -1,4 +1,4 @@
-// muton v0.1.3 Example: Stream (`<<`), Pipeline (`>>`), Bit-shift (`<<<` / `>>>`),
+// muton Example: Stream (`<<`), Pipeline (`>>`), Bit-shift (`<<<` / `>>>`),
 // `return`, and direct `Streamable` contract attachment (ADR-007 / ADR-016)
 import muton.io.console;
 import muton.str;

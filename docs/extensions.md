@@ -37,6 +37,14 @@ Wasm モジュールが以下をエクスポートしている場合、Protobuf 
 - `muton_alloc(size: i32) -> i32`: リクエスト書き込み用バッファを確保してポインタを返す
 - `muton_call(req_ptr: i32, req_len: i32) -> i64`: `CallMessageRequest` の Protobuf バイト列を受け取り、`CallMessageResponse` の Protobuf バイト列を線形メモリへ書き込んで `(resp_ptr << 32) | resp_len` の `i64` を返す
 
+### `byte` と `byte[]`（`v0.4.1`、[ADR-028](design-decisions.md)）
+`ValueProto` に `bytes_val = 7`（`byte[]`）と `byte_val = 8`（`byte`）が加わりました。
+
+- `v0.4.0` までの `mutonse.proto` で作ったプラグインは、これらを値なしとして読みます。`byte` / `byte[]` を受け取るプラグインは、新しい `mutonse.proto` で作り直してください。使わないプラグインは、そのままで動きます。
+- 返す `ValueProto` の `kind` は空にできません。空か未知の種類を受け取ると、`mutonse` はエラーにします。値が無いときは `null_val` を入れます。
+- 別の `mutonse` との間では、相手が `v0.4.1` より古いと分かったら送りません。要求のメタデータ `muton-reads-bytes` が、読めることの印です。
+- Rust の `mutonse::mesh::proto_to_value` は `Result` を返します。
+
 ### Wasm 直接数値呼び出し（軽量互換モード）
 `muton_call` を持たない単純な Wasm モジュール（例: `(export "add") (param i64 i64) (result i64)`）も、数値型引数・戻り値でそのまま直接呼び出せます。
 

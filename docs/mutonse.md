@@ -107,15 +107,18 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 
 - `mutonse` は起動時にルートオブジェクト状態（値・可視性 `private`/`protected`/`public`・`public` 名前空間と、`v0.4.0` からは `func`・`contract`・`const`・`strict`・型・freeze。[ADR-026](design-decisions.md)）を Protobuf バイナリスナップショット（`RootStateSnapshot`）から自動復元し、終了時に原子的に保存する（一時ファイル経由のリネーム）。
 - 複数エンジン・複数ユーザー間の衝突を防ぐため、デフォルト保存先はユーザー別・エンジン ID 別に分離される（Windows: `%LOCALAPPDATA%\muton\state\<engine_id>.bin`、Unix: `$HOME/.muton/state/<engine_id>.bin`、`0700`/`0600`）。優先順位は `--no-state` > `--state <file>` > `--state-dir <dir>` > `MUTON_STATE_DIR` > ユーザー別デフォルト。
+- `byte` / `byte[]` を含む状態は形式の版を 3 にして保存する（`v0.4.1`、[ADR-028](design-decisions.md)）。`v0.4.0` はこれを読まずに止まり、ファイルを変えない。含まなければ版 2 のままで、`v0.4.0` でも読める。
 - 他ノードからマウントしたリモートコピー（`mutonse.<other_id>.*`）は保存対象から除外し、前回セッションの REPL 変数は新しいエンジン ID へ自動リマップされる。
 - `func` と `contract` はソースの文字列で保存し、起動時に構文解析し直して登録する。ファイル直下の文は再実行しない。`import` したライブラリは名前で読み直す（`v0.4.0`、ADR-026）。
 - 復元は全部か、なしか。読めない・定義を解析できない・ライブラリが見つからないときは、終了コード 1 で起動を止め、状態ファイルを変えない。つながらないプラグインと、型の合わない値は、イベントログに警告を残して続ける。
 - **耐久確定とメモリ確定の境界（`v0.4.0`）**: `commit` / `:commit` はメモリ上の Undo 履歴を確定するだけ（ディスクには書かない）。耐久確定は `save_state` / `:save` / グレースフル終了時に行い、チェックサム付きエンベロープ（`MTNS\x01` + 長さ + IEEE CRC-32、旧生の Protobuf v1/v2 も読み込み互換）をユニークな一時ファイルへ書き出し、`sync_all` → 元ファイルを消さない原子的置換 → 親ディレクトリ同期（Unix）の完了をもって確定する。書き込み途中に残った `.muton-tmp-*` は起動時の復元には影響せず、10 分より古いものは起動時と保存時に消す。
 - **停止時の保存（`v0.4.0`）**: `muton_se --permanent` は `Ctrl+C`・`SIGTERM`（Windows では `Ctrl+Break`・コンソールを閉じる操作・システムの終了も）・`:shutdown` で、確定済みの状態を保存して終わる。`kill -9` や電源断では、最後に保存した時点に戻る。
+- **スクリプトが失敗したとき・`muton.process:exit` で終えたとき（`v0.4.1`）**: `muton_cli run --state` は、確定済みの `{}` の変更を保存してから終わる。終了コードは、失敗なら 1、`exit(code)` なら `code`（[ADR-029](design-decisions.md)）。
+- **Undo 履歴の上限（`v0.4.1`）**: 既定は 100 件。`muton_cli repl` と `muton_se` の `--history-limit <n>`、または設定ファイルの `history_limit` で変える。`0` は無制限。常駐エンジンでは、起動するときに指定する（`--attach` とは併用できない）。
 - 状態ファイルには `func` のソースが入る。読み込むだけでは実行されないが、呼べば動く。出どころの分からない状態ファイルを `--state` や `:load` に渡さないこと。
 - CLI オプション：`--state <file>` / `--state-dir <dir>` で保存先を指定、`--no-state` で無効化。REPL からは `:save [file]` / `:load [file]` で手動保存・復元も可能。
 - **オブジェクト単位の基本メソッド（`:serialize` / `:restore`）と `contract Serializable`**:
-  - すべてのオブジェクト／名前空間に対し、テキスト形式（`MUTON_TEXT_V1`）または Protobuf バイナリ形式（`MTNB\x01`）で保存・復元できる。
+  - すべてのオブジェクト／名前空間に対し、テキスト形式（`MUTON_TEXT_V1`）または Protobuf バイナリ形式（`MTNB\x01`、`byte` / `byte[]` を含むときは `MTNB\x02`）で保存・復元できる。
   - 標準ライブラリ `std/muton/serializable.mtn` で `public contract Serializable { func serialize; func restore(data); }` を定義し、`to_text` / `to_binary` / `save_text` / `save_binary` / `load` を提供（各オブジェクト内で `func serialize` を定義してカスタム出力へオーバーライド可能）。
   - JSON 変換は言語構文（`{ "k": v }` 等）へ混ぜず、標準ライブラリ `std/muton/json.mtn`（`to_json` / `load_json`、内部は `Serializable` ＋ `muton.json` ネイティブ）として独立提供。コレクション操作は `std/muton/collection.mtn`（`contract Collection` / `Dictionary`）に統一。
   - インメモリ返却：`Obj:serialize`（テキスト）/ `Obj:serialize("binary")`（バイナリ）→ `Target:restore(data)`（パイプライン `Obj:serialize >> Target:restore;` も可）。
