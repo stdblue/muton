@@ -105,7 +105,17 @@ fn reads_bytes<T>(req: &Request<T>) -> bool {
     req.metadata().contains_key(READS_BYTES)
 }
 
-fn answer_call(engine: &Engine, request: Request<pb::CallMessageRequest>) -> pb::CallMessageResponse {
+fn answer_call(
+    engine: &Engine,
+    request: Request<pb::CallMessageRequest>,
+) -> Result<pb::CallMessageResponse, Status> {
+    // Peers call public objects without a token; a token that is present must be valid.
+    let caller = if request.metadata().contains_key("authorization") {
+        authenticate_admin(engine, request.metadata())?;
+        RemoteCaller::Admin
+    } else {
+        RemoteCaller::Peer
+    };
     let can_read = reads_bytes(&request);
     let req = request.into_inner();
     let result = req
@@ -114,7 +124,7 @@ fn answer_call(engine: &Engine, request: Request<pb::CallMessageRequest>) -> pb:
         .map(proto_to_value)
         .collect::<Result<Vec<_>, _>>()
         .and_then(|args| {
-            run_script(|| engine.handle_remote_call(&req.target_path, &req.selector, &args))
+            run_script(|| engine.handle_remote_call(caller, &req.target_path, &req.selector, &args))
         })
         .and_then(|val| {
             if val.has_bytes() && !can_read {
@@ -122,10 +132,10 @@ fn answer_call(engine: &Engine, request: Request<pb::CallMessageRequest>) -> pb:
             }
             Ok(value_to_proto(&val))
         });
-    match result {
+    Ok(match result {
         Ok(val) => pb::CallMessageResponse { ok: true, result: Some(val), error: String::new() },
         Err(error) => pb::CallMessageResponse { ok: false, result: None, error },
-    }
+    })
 }
 
 /// Log that a peer does not get `path`, which it would otherwise read as nothing.
@@ -162,6 +172,15 @@ fn version_reads_bytes(version: &str) -> bool {
     (next(), next(), next()) >= (0, 4, 1)
 }
 
+/// Who sent a `CallMessage` RPC.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteCaller {
+    /// Presented the admin bearer token.
+    Admin,
+    /// Presented no token: may only use what the engine makes public (ADR-006).
+    Peer,
+}
+
 #[derive(Clone)]
 struct MeshService {
     engine: Arc<Engine>,
@@ -173,7 +192,7 @@ impl MutonPlugin for MeshService {
         &self,
         request: Request<pb::CallMessageRequest>,
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
-        Ok(Response::new(answer_call(&self.engine, request)))
+        answer_call(&self.engine, request).map(Response::new)
     }
 }
 
@@ -364,7 +383,7 @@ impl MutonseMesh for MeshService {
         &self,
         request: Request<pb::CallMessageRequest>,
     ) -> Result<Response<pb::CallMessageResponse>, Status> {
-        Ok(Response::new(answer_call(&self.engine, request)))
+        answer_call(&self.engine, request).map(Response::new)
     }
 
     async fn announce_service(
@@ -1529,6 +1548,20 @@ pub struct RemoteExecOutput {
     pub exit_code: i32,
 }
 
+/// Adds the admin bearer token, if there is one, to a request.
+pub fn attach_admin_token<T>(
+    mut req: tonic::Request<T>,
+    token: Option<&str>,
+) -> Result<tonic::Request<T>, String> {
+    if let Some(tok) = token {
+        let val: tonic::metadata::MetadataValue<_> = format!("Bearer {tok}")
+            .parse()
+            .map_err(|e| format!("invalid admin token header: {e}"))?;
+        req.metadata_mut().insert("authorization", val);
+    }
+    Ok(req)
+}
+
 /// gRPC client used by `muton_cli` to attach to a running `muton_se` server
 /// (local or over the network).
 #[derive(Clone)]
@@ -1578,14 +1611,8 @@ impl RemoteClient {
         self.token = token;
     }
 
-    fn attach_auth<T>(&self, mut req: tonic::Request<T>) -> Result<tonic::Request<T>, String> {
-        if let Some(ref tok) = self.token {
-            let val: tonic::metadata::MetadataValue<_> = format!("Bearer {tok}")
-                .parse()
-                .map_err(|e| format!("invalid admin token header: {e}"))?;
-            req.metadata_mut().insert("authorization", val);
-        }
-        Ok(req)
+    fn attach_auth<T>(&self, req: tonic::Request<T>) -> Result<tonic::Request<T>, String> {
+        attach_admin_token(req, self.token.as_deref())
     }
 
     /// Execute a muton script snippet on the attached `muton_se`.

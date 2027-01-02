@@ -8,6 +8,9 @@
 //!   muton-plugin-mcp --connect http://127.0.0.1:50051
 //!   muton-plugin-mcp --connect mutonse.e_xxxx
 //!
+//! Running scripts needs the admin token of that node: `--token`, `MUTON_ADMIN_TOKEN` or the
+//! token file of the same user on the same machine (read automatically).
+//!
 //!   # Or launch with an embedded standalone `mutonse` engine:
 //!   muton-plugin-mcp
 
@@ -16,7 +19,7 @@ mod json;
 use std::sync::Arc;
 
 use json::Json;
-use mutonse::mesh::{proto_to_value, request, value_to_proto};
+use mutonse::mesh::{attach_admin_token, proto_to_value, request, value_to_proto};
 use mutonse::pb::mutonse_mesh_client::MutonseMeshClient;
 use mutonse::pb::{
     CallMessageRequest, GetPublicRequest, HandshakeRequest, PutObjectRequest,
@@ -32,6 +35,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct McpServer {
     endpoint: String,
     client_id: String,
+    token: Option<String>,
 }
 
 impl McpServer {
@@ -39,7 +43,14 @@ impl McpServer {
         Self {
             endpoint: endpoint.into(),
             client_id: format!("mcp_{}", Engine::generate_id()),
+            token: None,
         }
+    }
+
+    /// Use this admin token instead of looking one up.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     async fn connect(&self) -> Result<MutonseMeshClient<tonic::transport::Channel>, String> {
@@ -231,13 +242,24 @@ impl McpServer {
         args: Vec<Value>,
     ) -> Result<Value, String> {
         let mut client = self.connect().await?;
+        // Asked every time, because the engine may have been restarted with another token.
+        let engine_id = client
+            .handshake(HandshakeRequest {
+                client_engine_id: self.client_id.clone(),
+            })
+            .await
+            .map_err(|e| format!("gRPC Handshake failed: {e}"))?
+            .into_inner()
+            .engine_id;
+        let token = mutonse::auth::resolve_client_token(&engine_id, self.token.as_deref());
+        let call = request(CallMessageRequest {
+            sender_engine_id: self.client_id.clone(),
+            target_path: target.to_string(),
+            selector: selector.to_string(),
+            args: args.iter().map(value_to_proto).collect(),
+        });
         let resp = client
-            .call_message(request(CallMessageRequest {
-                sender_engine_id: self.client_id.clone(),
-                target_path: target.to_string(),
-                selector: selector.to_string(),
-                args: args.iter().map(value_to_proto).collect(),
-            }))
+            .call_message(attach_admin_token(call, token.as_deref())?)
             .await
             .map_err(|e| format!("gRPC CallMessage failed: {e}"))?
             .into_inner();
@@ -532,6 +554,7 @@ fn resource_definitions() -> Json {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut connect_target: Option<String> = None;
+    let mut token: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -540,8 +563,12 @@ async fn main() {
                 i += 1;
                 connect_target = args.get(i).cloned();
             }
+            "--token" => {
+                i += 1;
+                token = args.get(i).cloned();
+            }
             "--help" | "-h" => {
-                eprintln!("Usage: muton-plugin-mcp [--connect <http://host:port | mutonse.id>]");
+                eprintln!("Usage: muton-plugin-mcp [--connect <http://host:port | mutonse.id>] [--token <admin token>]");
                 return;
             }
             _ => {}
@@ -561,6 +588,7 @@ async fn main() {
         },
         None => {
             let engine = Arc::new(Engine::spawn());
+            token = Some(engine.admin_token().to_string());
             match engine.serve_grpc("127.0.0.1:0".parse().unwrap()).await {
                 Ok((addr, srv)) => {
                     _embedded_srv = Some(srv);
@@ -574,7 +602,7 @@ async fn main() {
         }
     };
 
-    let server = McpServer::new(endpoint);
+    let server = McpServer::new(endpoint).with_token(token);
     let stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut lines = stdin.lines();

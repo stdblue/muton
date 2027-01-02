@@ -114,6 +114,7 @@
      - エンジン起動時に 256-bit ランダム管理トークンを生成し、`<base>/run/<engine_id>.token` へ書き出す（終了時に削除）。
      - `ExecCommand` および `ExecSnippet` の gRPC 呼び出しでは、メタデータ `authorization: Bearer <token>` の提示を必須とし、定数時間比較で照合する。
      - `muton_cli`（`RemoteClient`）は接続先 `engine_id` のトークンファイルを自動読み込みするため、起動ユーザー本人の操作感は維持しつつ、他ユーザーおよび未認証 TCP からの不正実行・管理操作（`muton.fs` 悪用や不正終了等）を遮断する。管理者やリモート運用では `--token` または `MUTON_ADMIN_TOKEN` で明示指定できる。
+     - （`v0.4.1` で追加）`CallMessage` はピアが公開オブジェクトへメッセージを送るために使うので、トークンなしでも受け付ける。ただし、エンジンの操作、ネイティブ関数、プラグインの中継、ファイルの読み書き、`private` への操作にはトークンを必須とする。範囲は [mutonse.md 9 章](mutonse.md) を参照。
 - **理由**:
   - **デフォルトの安全性（Secure by Default）**: 現状のデフォルト `.mutonse_state.bin` 固定では複数エンジン間で状態ファイルの意図しない読み込み・上書き衝突が発生しており、また無認証の `ExecCommand` / `ExecSnippet` では他ユーザーやネットワーク上の第三者が `muton_se` の OS 権限を悪用できてしまうため。
   - **OS 権限との自然な統合**: ユーザープロファイル配下（Windows `%LOCALAPPDATA%` / Unix `$HOME/.muton` `0700`）のトークンファイルを用いることで、起動ユーザー本人と管理者（Administrators / root）のみがアクセス可能という要件をクロスプラットフォームに簡潔に実現できる。

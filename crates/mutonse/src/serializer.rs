@@ -275,6 +275,21 @@ fn parse_serialize_args(args: &[Value]) -> Result<(SerializeFormat, Option<Strin
     }
 }
 
+/// Whether `:serialize(args)` writes a file.
+pub(crate) fn writes_file(args: &[Value]) -> bool {
+    !matches!(parse_serialize_args(args), Ok((_, None)))
+}
+
+/// Whether `:restore(args)` gets the data itself, so that it does not open a file.
+pub(crate) fn is_inline_restore(args: &[Value]) -> bool {
+    match parse_restore_args(args) {
+        Ok((Some(SerializeFormat::Text), src)) => src.starts_with(TEXT_HEADER),
+        Ok((Some(SerializeFormat::Binary), src)) => src.starts_with(BINARY_HEX_PREFIX),
+        Ok((None, src)) => src.starts_with(TEXT_HEADER) || src.starts_with(BINARY_HEX_PREFIX),
+        Err(_) => false,
+    }
+}
+
 fn parse_restore_args(args: &[Value]) -> Result<(Option<SerializeFormat>, String), String> {
     match args {
         [Value::String(src)] => Ok((None, src.to_string())),
