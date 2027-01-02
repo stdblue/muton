@@ -84,6 +84,7 @@ Wasm モジュールが以下をエクスポートしている場合、Protobuf 
 - **起動方法**:
   - 既存の公開 `mutonse` へ接続: `muton-plugin-mcp --connect http://127.0.0.1:50051`（または `--connect mutonse.<id>`）
   - 単体起動（内蔵 `mutonse` を自動起動）: `muton-plugin-mcp`
+  - 接続先の管理トークン（`v0.4.1`）: `muton_eval` や `muton_undo` などの実行に必要。同じマシンの同じユーザーが起動した `mutonse` なら自動で読み込む。それ以外は `--token <token>` か `MUTON_ADMIN_TOKEN` で渡す。
 - **公開 Tools**:
   - `muton_eval` / `muton_call_message` / `muton_list_objects` / `muton_get_object` / `muton_put_object`
   - `muton_undo` / `muton_redo` / `muton_commit`（AI の試行錯誤を Object Graph で即座に巻き戻し可能）

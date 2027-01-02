@@ -153,7 +153,7 @@ fn name_resolution_free_var_static_on_remote_call() {
     e.run_source(BANK).unwrap();
     e.run_source("var bonus = 1000;\n").unwrap();
     let target = "mutonse.local.script_1.bank";
-    e.handle_remote_call(target, "deposit", &[Value::Int(1)])
+    e.handle_remote_call(crate::mesh::RemoteCaller::Admin, target, "deposit", &[Value::Int(1)])
         .unwrap();
     assert_eq!(
         int(&e, "mutonse.local.script_1.bank.balance"),

@@ -18,6 +18,7 @@ pub mod native;
 mod net_limit;
 pub mod object_graph;
 pub mod pb;
+mod remote_access;
 pub mod scheduler;
 pub mod serializer;
 mod state_file;
@@ -1668,12 +1669,26 @@ impl Engine {
 
     pub(crate) fn handle_remote_call(
         &self,
+        caller: mesh::RemoteCaller,
         target_path: &str,
         selector: &str,
         args: &[Value],
     ) -> Result<Value, String> {
+        let is_admin = caller == mesh::RemoteCaller::Admin;
+        let denied = |what: &str| {
+            self.log_event(
+                event_log::LogLevel::Warn,
+                "auth",
+                format!("rejected '{target_path}:{selector}' without an admin token: {what}"),
+            );
+            format!("unauthorized: '{target_path}:{selector}' {what}")
+        };
+
         // Engine-level control messages (`mutonse:eval`, `mutonse:undo`, `mutonse:redo`, `mutonse:commit`, `mutonse:uml`)
         if target_path == "mutonse" || target_path.is_empty() {
+            if !is_admin && matches!(selector, "eval" | "undo" | "redo" | "commit" | "uml") {
+                return Err(denied(remote_access::NEEDS_TOKEN));
+            }
             match selector {
                 "eval" => {
                     let source = match args.first() {
@@ -1721,7 +1736,7 @@ impl Engine {
             }
         }
 
-        let (working_copy, started_at) = {
+        let (mut working_copy, started_at) = {
             let g = self.graph.read().expect("object graph poisoned");
             (g.clone_working_copy(), g.disposal_epoch())
         };
@@ -1746,6 +1761,25 @@ impl Engine {
         } else {
             target_path.to_string()
         };
+        // What the engine itself provides sees only public data and never touches files.
+        let mut public_only = false;
+        if !is_admin {
+            let g = self.graph.read().expect("object graph poisoned");
+            let access = remote_access::peer_access(
+                &funcs_snapshot,
+                &g,
+                &working_copy,
+                &self.id,
+                &resolved_target,
+                selector,
+                args,
+            )
+            .map_err(denied)?;
+            if access == remote_access::PeerAccess::PublicData {
+                public_only = true;
+                working_copy.retain(|path, _| g.is_remotely_accessible(path));
+            }
+        }
         let (val, changes) = executor::execute_direct_message(
             &resolved_target,
             selector,
@@ -1766,6 +1800,13 @@ impl Engine {
                 let mut g = self.graph.write().expect("object graph poisoned");
                 if let Some(path) = changes.keys().find(|p| g.disposed_after(p, started_at)) {
                     return Err(format!("object '{path}' belongs to a disposed boundary"));
+                }
+                if public_only {
+                    if let Some(path) = changes.keys().find(|p| !g.can_remote_put(p)) {
+                        return Err(format!(
+                            "object '{path}' is not writable or its namespace forbids extension"
+                        ));
+                    }
                 }
                 g.attach(format!("remote_call:{target_path}:{selector}"), changes);
             }
@@ -5388,6 +5429,134 @@ stdout << c << "|" << d << "|" << e << endl;
         // 不正な引数は使い方を返す
         assert!(run(":ls --limit 10").unwrap_err().contains("usage: :ls"));
         assert!(run(":count a b").unwrap_err().contains("usage: :count"));
+    }
+
+    /// `CallMessage` without the admin token reaches public objects only (ADR-006).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn call_message_without_token_is_limited_to_public_objects() {
+        let dir = std::env::temp_dir().join(format!("muton_peer_access_{}", Engine::generate_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        fs::write(dir.join("in.txt"), "kept").unwrap();
+
+        let engine = Arc::new(Engine::spawn());
+        engine.add_search_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std"));
+        engine
+            .run_source(
+                r#"
+                import muton.serializable;
+                import muton.collection;
+                var pin = 1234;
+                public board {
+                    var items = [1];
+                    func check(n) { return n == pin; }
+                }
+                protected fixed { var n = 1; }
+                vault { var secret = 42; func open { return secret; } }
+                func twice(n) { return n * 2; }
+                func put<T>(path, text) { return T:write(path, text); }
+                "#,
+            )
+            .unwrap();
+        engine.mount_plugin("ext.demo", "http://127.0.0.1:1");
+        let secret = engine.snapshot().keys().find(|k| k.ends_with("vault.secret")).unwrap().clone();
+        let vault = secret.strip_suffix(".secret").unwrap();
+        let (addr, _srv) = engine.serve_grpc("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let channel = mesh::connect_channel(&format!("http://{addr}")).await.unwrap();
+
+        let call = |token: Option<&str>, target: &str, selector: &str, args: &[Value]| {
+            let req = mesh::attach_admin_token(
+                mesh::request(pb::CallMessageRequest {
+                    sender_engine_id: "peer".to_string(),
+                    target_path: target.to_string(),
+                    selector: selector.to_string(),
+                    args: args.iter().map(mesh::value_to_proto).collect(),
+                }),
+                token,
+            )
+            .unwrap();
+            // Both services of the engine answer `CallMessage`.
+            let (mut plugin, mut mesh_client) = (
+                pb::muton_plugin_client::MutonPluginClient::new(channel.clone()),
+                pb::mutonse_mesh_client::MutonseMeshClient::new(channel.clone()),
+            );
+            let via_plugin = selector.len() % 2 == 0;
+            async move {
+                let resp = if via_plugin {
+                    plugin.call_message(req).await
+                } else {
+                    mesh_client.call_message(req).await
+                };
+                let resp = resp.map_err(|s| format!("{:?}", s.code()))?.into_inner();
+                if resp.ok {
+                    mesh::proto_to_value(&resp.result.unwrap())
+                } else {
+                    Err(resp.error)
+                }
+            }
+        };
+        let s = |text: &str| Value::str(text.to_string());
+
+        let full = format!("mutonse.{}", engine.id);
+        let denied: Vec<(&str, &str, Vec<Value>)> = vec![
+            ("mutonse", "eval", vec![s("vault { secret = 0; }")]),
+            ("", "eval", vec![s("1;")]),
+            ("mutonse", "undo", vec![]),
+            ("mutonse", "redo", vec![]),
+            ("mutonse", "commit", vec![]),
+            ("mutonse", "ir", vec![]),
+            (&full, "uml", vec![]),
+            ("muton.fs", "write", vec![s(&file("a")), s("x")]),
+            ("muton.fs", "read", vec![s(&file("in.txt"))]),
+            ("muton.fs", "put", vec![s(&file("b")), s("x")]),
+            ("muton.env", "ls", vec![]),
+            ("stdin", "read_line", vec![]),
+            ("ext.demo", "get", vec![]),
+            ("board", "serialize", vec![s("text"), s(&file("c"))]),
+            ("board", "serialize", vec![s(&file("d"))]),
+            ("board", "save_text", vec![s(&file("e"))]),
+            ("board", "restore", vec![s(&file("in.txt"))]),
+            ("board", "load", vec![s(&file("in.txt"))]),
+            (vault, "open", vec![]),
+            (vault, "to_text", vec![]),
+            (&secret, "integer", vec![]),
+        ];
+        let history = engine.history_len();
+        for (target, selector, args) in denied {
+            let err = call(None, target, selector, &args).await.unwrap_err();
+            assert!(err.starts_with("unauthorized: "), "{target}:{selector}: {err}");
+        }
+        assert_eq!(engine.history_len(), history);
+        assert_eq!(engine.read(&secret), Some(Value::Int(42)));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // A wrong token is an error, even where no token is needed.
+        assert_eq!(call(Some("wrong"), "ext", "twice", &[Value::Int(2)]).await.unwrap_err(), "PermissionDenied");
+
+        // Peers still use public objects and the funcs of scripts.
+        assert_eq!(call(None, "ext", "twice", &[Value::Int(2)]).await, Ok(Value::Int(4)));
+        assert_eq!(call(None, "board", "check", &[Value::Int(1234)]).await, Ok(Value::Bool(true)));
+        assert_eq!(call(None, "board.items", "push", &[Value::Int(2)]).await, Ok(Value::Int(2)));
+        assert_eq!(call(None, "board", "keys", &[]).await, Ok(Value::array(vec![s("items")])));
+        assert_eq!(call(None, "board", "size", &[]).await, Ok(Value::Int(1)));
+        let text = call(None, "board", "serialize", &[]).await.unwrap();
+        assert!(call(None, "board", "restore", &[text]).await.is_ok());
+        let listed = call(None, "mutonse", "ls", &[]).await.unwrap().to_string();
+        assert!(listed.contains("board.items") && !listed.contains("secret"), "{listed}");
+        // `protected` allows changing existing members, not adding new ones.
+        let extra = s(&serializer::encode_text(&[
+            ("n".to_string(), Value::Int(5)),
+            ("extra".to_string(), Value::Int(1)),
+        ]));
+        assert!(call(None, "fixed", "restore", &[extra]).await.is_err());
+        assert_eq!(call(None, "fixed.n", "integer", &[]).await, Ok(Value::Int(1)));
+
+        // The admin token allows everything, as before.
+        let token = Some(engine.admin_token());
+        assert_eq!(call(token, "mutonse", "eval", &[s("stdout << 1 + 1;")]).await, Ok(s("2")));
+        assert_eq!(call(token, vault, "open", &[]).await, Ok(Value::Int(42)));
+        assert!(call(token, "muton.fs", "write", &[s(&file("f")), s("x")]).await.is_ok());
+        assert!(dir.join("f").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

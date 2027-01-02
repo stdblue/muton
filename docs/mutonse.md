@@ -130,6 +130,17 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 
 - **ユーザー別ランタイム領域**: Windows は `%LOCALAPPDATA%\muton\`、Unix は `$HOME/.muton/`（`0700`/`0600`）配下に `profiles/<name>.conf`、`state/<engine_id>.bin`、`run/<engine_id>.token`、`logs/<engine_id>.log` を分離配置する。
 - **Bearer トークン認証（Phase 1）**: `Engine` 起動時に 256-bit ランダム管理トークンを生成し `run/<engine_id>.token` へ書き出す。`ExecCommand` / `ExecSnippet` の gRPC 呼び出しでは `authorization: Bearer <token>` の検証を必須とする（`muton_cli` はローカルのトークンファイルを自動読み込み、`--token` / `MUTON_ADMIN_TOKEN` 指定も可）。
+- **`CallMessage` の権限（`v0.4.1`）**: 他エンジンの公開オブジェクトへメッセージを送るための RPC なので、トークンなしでも受け付ける。ただし、できることは次の範囲に限る。トークンを付けた呼び出しには制限がなく、誤ったトークンは `PermissionDenied` になる。
+
+  | 呼び出し | トークンなし |
+  |---|---|
+  | スクリプトで定義した `func`（`public` / `protected` のバウンダリー内、またはバウンダリーに属さないもの） | 可 |
+  | 組み込みメッセージ（`:ls`、`:push`、`:serialize` など）と `import muton.*` の `func` | 公開データだけが対象。ファイルの読み書き、`:ir`、`:uml` は不可 |
+  | `private` のバウンダリーと変数 | 不可 |
+  | エンジンの操作（`mutonse:eval` / `undo` / `redo` / `commit` / `uml`） | 不可 |
+  | ネイティブ関数（`muton.fs` など）、`stdin`、マウント済みの Wasm / gRPC プラグイン | 不可 |
+
+  スクリプトの `func` は、中で `private` 変数やファイルを使っていても、そのまま動く。外部に呼ばせてよい処理だけを公開すること。
 - **グレースフル終了（`Engine::graceful_shutdown`）**: `Ctrl+C` または認証済み `:shutdown`（`muton_cli stop`）を受け取ると、進行中 gRPC をドレインしたうえで **① `public shared` 最新状態のピアフラッシュ → ② オーナーサービスの `unregister` ＆ `LeavePeer` RPC 送信（相手側の `mutonse.<peer_id>.*` マウント削除）→ ③ `save_state` → ④ エンドポイント・トークン削除** を順に実行する。
 - **起動プロファイル（`--profile <name>`）**: 標準プロファイル `default` を中心とし、`muton_cli` が非 `permanent` で起動した `muton_se` は `:quit` / EOF 時に自動でグレースフル終了する。
 - **構造化イベントログ**: `EventLogger` によりライフサイクル・認証・メッシュ・管理コマンドをリングバッファ（512 件）および `logs/<engine_id>.log` に記録し、`-v`/`--verbose`/`--log-level` で制御、`:logs [N]` および `muton_cli logs` で参照できる。
