@@ -131,7 +131,7 @@ muton スクリプト側からはすべて統一的なメッセージング構�
 - **ユーザー別ランタイム領域**: Windows は `%LOCALAPPDATA%\muton\`、Unix は `$HOME/.muton/`（`0700`/`0600`）配下に `profiles/<name>.conf`、`state/<engine_id>.bin`、`run/<engine_id>.token`、`logs/<engine_id>.log` を分離配置する。
 - **Bearer トークン認証（Phase 1）**: `Engine` 起動時に 256-bit ランダム管理トークンを生成し `run/<engine_id>.token` へ書き出す。`ExecCommand` / `ExecSnippet` の gRPC 呼び出しでは `authorization: Bearer <token>` の検証を必須とする（`muton_cli` はローカルのトークンファイルを自動読み込み、`--token` / `MUTON_ADMIN_TOKEN` 指定も可）。
 - **グレースフル終了（`Engine::graceful_shutdown`）**: `Ctrl+C` または認証済み `:shutdown`（`muton_cli stop`）を受け取ると、進行中 gRPC をドレインしたうえで **① `public shared` 最新状態のピアフラッシュ → ② オーナーサービスの `unregister` ＆ `LeavePeer` RPC 送信（相手側の `mutonse.<peer_id>.*` マウント削除）→ ③ `save_state` → ④ エンドポイント・トークン削除** を順に実行する。
-- **スクリプトの離脱とエンジンの離脱（[ADR-029](design-decisions.md)）**: `muton.script:exit(code)` は、呼んだスクリプトだけを終える。エンジンをメッシュから離脱させて止めるのは `mutonse:shutdown` である。REPL の `:exit` は匿名のスクリプト空間の離脱で、その結果、稼働するオブジェクトが無くなったエンジンは停止する。
+- **スクリプトの離脱とエンジンの離脱（[ADR-029](design-decisions.md)）**: `muton.script:exit(code)` は、呼んだスクリプトだけを終える。エンジンをメッシュから離脱させて止めるのは `mutonse:shutdown` である。REPL の `:exit` は匿名のスクリプト空間の離脱である。`muton_cli` が自動で起動したエンジンは、その REPL の配下にあるので一緒に止まる。常駐エンジンは動き続ける。常駐エンジンに残る匿名の空間は、`v0.4.2` から破棄する予定（[ADR-030](design-decisions.md)）。
 - **起動プロファイル（`--profile <name>`）**: 標準プロファイル `default` を中心とし、`muton_cli` が非 `permanent` で起動した `muton_se` は `:quit` / EOF 時に自動でグレースフル終了する。
 - **構造化イベントログ**: `EventLogger` によりライフサイクル・認証・メッシュ・管理コマンドをリングバッファ（512 件）および `logs/<engine_id>.log` に記録し、`-v`/`--verbose`/`--log-level` で制御、`:logs [N]` および `muton_cli logs` で参照できる。
 
