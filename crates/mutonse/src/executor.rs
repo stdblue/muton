@@ -9,9 +9,10 @@ use muton_lang::uml::{generate_uml, UmlFormat, UmlKind};
 
 use crate::native::NativeRegistry;
 use crate::stdio::StdioContext;
-use crate::key_path::{decode_key, display_path, resolve_key};
+use crate::key_path::{decode_key, display_path, resolve_key_cow};
 use crate::value::{MAX_VALUE_NESTING, TOO_DEEP, Value, array_nesting, visible_text};
 use crate::wasm_plugin::WasmPlugin;
+use crate::working_memory::WorkingMemory;
 
 /// Prevalidated script include entry prepared before execution (ADR-015 section 5, #27).
 #[derive(Debug, Clone)]
@@ -504,7 +505,7 @@ enum ControlFlow {
 /// 3. Local boundary: REPL vars (`mutonse.<engine_id>.repl.<var>`) and `public`/`protected` engine roots.
 /// Other scripts' private file boundaries are intentionally NOT searched (Issue #23 Option 2).
 fn build_static_name_map(
-    memory: &BTreeMap<String, Value>,
+    memory: &WorkingMemory,
     engine_id: &str,
     origin_ns: &str,
     engine_roots: &BTreeSet<String>,
@@ -522,25 +523,32 @@ fn build_static_name_map(
     }
 
     // Step 3: REPL variables & declared boundaries (`mutonse.<engine_id>.repl.<var>`)
-    for path in memory.keys().chain(declared_boundaries.iter()) {
+    for path in memory
+        .keys_with_prefix(&repl_prefix)
+        .into_iter()
+        .chain(declared_boundaries.iter().cloned())
+    {
         if let Some(rest) = path.strip_prefix(&repl_prefix) {
             if let Some((first, _)) = rest.split_once('.') {
                 map.entry(first.to_string())
                     .or_insert_with(|| format!("{repl_prefix}{first}"));
             } else if !rest.is_empty() {
-                map.entry(rest.to_string())
-                    .or_insert_with(|| path.clone());
+                map.entry(rest.to_string()).or_insert(path);
             }
         }
     }
 
     // Step 2 (higher priority): direct children of the defining file boundary
-    for path in memory.keys().chain(declared_boundaries.iter()) {
+    for path in memory
+        .keys_with_prefix(&origin_dot)
+        .into_iter()
+        .chain(declared_boundaries.iter().cloned())
+    {
         if let Some(rest) = path.strip_prefix(&origin_dot) {
             if let Some((first, _)) = rest.split_once('.') {
                 map.insert(first.to_string(), format!("{origin_dot}{first}"));
             } else if !rest.is_empty() {
-                map.insert(rest.to_string(), path.clone());
+                map.insert(rest.to_string(), path);
             }
         }
     }
@@ -672,7 +680,7 @@ struct SavedCallState {
 
 #[derive(Clone)]
 struct RollbackSnapshot {
-    memory: BTreeMap<String, Value>,
+    memory: WorkingMemory,
     mutated_paths: BTreeSet<String>,
     deleted_paths: BTreeSet<String>,
     frozen_paths: BTreeSet<String>,
@@ -780,27 +788,18 @@ enum LoopKind<'a> {
     For { cond: Option<ExprRef<'a>>, post: Option<ExprRef<'a>> },
 }
 
-fn drain_arg_map(map: &mut BTreeMap<String, Value>) -> Vec<(String, Value)> {
+fn drain_arg_map(map: &mut WorkingMemory) -> Vec<(String, Value)> {
     if map.is_empty() {
         return Vec::new();
     }
-    let keys: Vec<String> = map
-        .range::<str, _>((
-            std::ops::Bound::Included(ARG_RANGE_START),
-            std::ops::Bound::Excluded(ARG_RANGE_END),
-        ))
-        .map(|(k, _)| k.clone())
-        .collect();
-    if keys.is_empty() {
+    let entries = map.entries_in_range(ARG_RANGE_START, Some(ARG_RANGE_END));
+    if entries.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(keys.len());
-    for k in keys {
-        if let Some(v) = map.remove(&k) {
-            out.push((k, v));
-        }
+    for (k, _) in &entries {
+        map.remove(k);
     }
-    out
+    entries
 }
 
 fn drain_arg_set(set: &mut BTreeSet<String>) -> Vec<String> {
@@ -826,7 +825,7 @@ fn in_ns(path: &str, ns: &str) -> bool {
 }
 
 /// Move the entries under `ns` from `drained` back into `map` (they stay visible to the callee).
-fn keep_ns_entries(map: &mut BTreeMap<String, Value>, drained: &mut Vec<(String, Value)>, ns: &str) {
+fn keep_ns_entries(map: &mut WorkingMemory, drained: &mut Vec<(String, Value)>, ns: &str) {
     drained.retain(|(k, v)| {
         if in_ns(k, ns) {
             map.insert(k.clone(), v.clone());
@@ -848,14 +847,13 @@ fn keep_ns_set(set: &mut BTreeSet<String>, drained: &mut Vec<String>, ns: &str) 
     });
 }
 
-fn take_ns_entries(map: &BTreeMap<String, Value>, ns: &str) -> Vec<(String, Value)> {
+fn take_ns_entries(map: &WorkingMemory, ns: &str) -> Vec<(String, Value)> {
     if map.is_empty() {
         return Vec::new();
     }
-    map.range::<str, _>((std::ops::Bound::Included(ns), std::ops::Bound::Unbounded))
-        .take_while(|(k, _)| k.starts_with(ns))
+    map.entries_with_prefix(ns)
+        .into_iter()
         .filter(|(k, _)| in_ns(k, ns))
-        .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
 
@@ -884,15 +882,16 @@ pub fn execute_direct_message(
         .get(&(target_path.to_string(), selector.to_string()))
         .cloned()
         .unwrap_or_else(|| format!("mutonse.{engine_id}.repl"));
+    let working_memory = WorkingMemory::from_map(working_copy);
     let external_name_map = std::rc::Rc::new(build_static_name_map(
-        &working_copy,
+        &working_memory,
         engine_id,
         &origin_ns,
         &funcs.engine_roots,
         &funcs.declared_boundaries,
     ));
     let mut ctx = ExecContext {
-        memory: working_copy,
+        memory: working_memory,
         name_map: HashMap::new(),
         external_name_map,
         ext_map_valid: true,
@@ -942,13 +941,14 @@ pub fn execute_direct_message(
 
 pub fn execute_block(
     block: &IrBlock,
-    mut working_copy: BTreeMap<String, Value>,
+    working_copy: Arc<BTreeMap<String, Value>>,
     const_paths: BTreeSet<String>,
     frozen_paths: BTreeSet<String>,
     engine_id: &str,
     funcs: &FuncRegistry,
     stdio: &StdioContext,
 ) -> Result<BlockExecResult, RuntimeError> {
+    let mut working_copy = WorkingMemory::from_arc(working_copy);
     let mut external_name_map: HashMap<String, String> = HashMap::new();
     let mut name_map: HashMap<String, String> = HashMap::new();
     let mut pending_consts: BTreeSet<String> = BTreeSet::new();
@@ -976,7 +976,11 @@ pub fn execute_block(
         name_map.entry(root.clone()).or_insert_with(|| full.clone());
         external_name_map.entry(root.clone()).or_insert(full);
     }
-    for path in working_copy.keys().chain(funcs.declared_boundaries.iter()) {
+    for path in working_copy
+        .keys_with_prefix(&repl_prefix)
+        .into_iter()
+        .chain(funcs.declared_boundaries.iter().cloned())
+    {
         if let Some(rest) = path.strip_prefix(&repl_prefix) {
             if let Some((first, _)) = rest.split_once('.') {
                 let full = format!("{repl_prefix}{first}");
@@ -990,7 +994,7 @@ pub fn execute_block(
                     .or_insert_with(|| path.clone());
                 external_name_map
                     .entry(rest.to_string())
-                    .or_insert_with(|| path.clone());
+                    .or_insert(path);
             }
         }
     }
@@ -1011,9 +1015,7 @@ pub fn execute_block(
                 };
                 let full_dot = format!("{full}.");
                 let exists_in_mem = funcs.declared_boundaries.contains(&full)
-                    || working_copy
-                        .keys()
-                        .any(|k| k == &full || k.starts_with(&full_dot));
+                    || working_copy.has_key_or_prefix(&full, &full_dot);
                 if exists_in_mem || !name_map.contains_key(&short) {
                     name_map.insert(short.clone(), full.clone());
                     external_name_map.insert(short, full);
@@ -1034,7 +1036,7 @@ pub fn execute_block(
     let mut type_constraints: HashMap<String, String> = HashMap::new();
     for var in &block.init_vars {
         name_map.insert(var.name.clone(), var.path.clone());
-        working_copy.entry(var.path.clone()).or_insert(Value::Void);
+        working_copy.entry_or_insert(var.path.clone(), Value::Void);
         if var.is_const {
             pending_consts.insert(var.path.clone());
         }
@@ -1419,7 +1421,7 @@ fn is_callback_namespace(target_path: &str) -> bool {
 }
 
 struct ExecContext<'f> {
-    memory: BTreeMap<String, Value>,
+    memory: WorkingMemory,
     name_map: HashMap<String, String>,
     /// Script-scope / external short-name mappings inherited by `func` invocations (Issue #28).
     /// Wrapped in `Rc` so non-lambda calls share it in O(1) without cloning the map.
@@ -1487,7 +1489,7 @@ impl<'f> ExecContext<'f> {
     fn suggest_sibling_paths(&self, short_name: &str) -> Vec<String> {
         let engine_prefix = format!("mutonse.{}.", self.engine_id);
         let mut found = BTreeSet::new();
-        for k in self.memory.keys() {
+        for k in self.memory.all_keys() {
             if let Some(after_engine) = k.strip_prefix(&engine_prefix) {
                 if let Some((_, rest)) = after_engine.split_once('.') {
                     let first = rest.split('.').next().unwrap_or("");
@@ -1539,10 +1541,7 @@ impl<'f> ExecContext<'f> {
             return true;
         }
         let dot = format!("{path}.");
-        self.memory
-            .range(dot.clone()..)
-            .next()
-            .is_some_and(|(k, _)| k.starts_with(&dot))
+        self.memory.has_prefix(&dot)
     }
 
     /// ADR-011 / ADR-020 4-3 (うぇね決定 2026-12-20): assignment never declares a variable.
@@ -1769,10 +1768,7 @@ impl<'f> ExecContext<'f> {
                 parent_raw.clone()
             };
             let parent_dot = format!("{parent_full}.");
-            let parent_exists = self
-                .memory
-                .keys()
-                .any(|k| k == &parent_full || k.starts_with(&parent_dot))
+            let parent_exists = self.memory.has_key_or_prefix(&parent_full, &parent_dot)
                 || self
                     .funcs
                     .module_funcs
@@ -1889,7 +1885,7 @@ impl<'f> ExecContext<'f> {
                     Some(Literal::Bool(b)) => Value::Bool(*b),
                     None => Value::Void,
                 };
-                child_memory.entry(vp.clone()).or_insert(init_val);
+                child_memory.entry_or_insert(vp.clone(), init_val);
                 if v.is_const {
                     child_const_paths.insert(vp);
                 }
@@ -1959,7 +1955,7 @@ impl<'f> ExecContext<'f> {
                 child.name_map.insert(v.name.clone(), vp.clone());
                 std::rc::Rc::make_mut(&mut child.external_name_map)
                     .insert(v.name.clone(), vp.clone());
-                child.memory.entry(vp.clone()).or_insert(Value::Void);
+                child.memory.entry_or_insert(vp.clone(), Value::Void);
                 if v.is_const {
                     child.pending_consts.insert(vp.clone());
                 }
@@ -1985,7 +1981,7 @@ impl<'f> ExecContext<'f> {
             // Expose short name within this block/func scope only; cleaned up when frame exits
             self.name_map.insert(name[0].clone(), target_full_ns.clone());
             let target_dot = format!("{target_full_ns}.");
-            for (k, v) in child.memory {
+            for (k, v) in child.memory.entries_with_prefix(&target_full_ns) {
                 if k == target_full_ns || k.starts_with(&target_dot) {
                     self.memory.insert(k, v);
                 }
@@ -2006,7 +2002,7 @@ impl<'f> ExecContext<'f> {
             }
         } else {
             self.name_map.insert(name.join("."), target_full_ns.clone());
-            for (k, v) in child.memory {
+            for (k, v) in child.memory.entries_with_prefix("") {
                 if !k.starts_with("__arg.") && self.memory.get(&k) != Some(&v) {
                     self.memory.insert(k.clone(), v);
                     self.deleted_paths.remove(&k);
@@ -2173,10 +2169,10 @@ impl<'f> ExecContext<'f> {
         let end = format!("{path}/");
         let mut entries = Vec::new();
         let mut consts = Vec::new();
-        for (k, v) in self.memory.range(start..end) {
+        for (k, v) in self.memory.entries_in_range(&start, Some(&end)) {
             if let Some(rel) = k.strip_prefix(&format!("{path}.")) {
                 entries.push((rel.to_string(), v.clone()));
-                if preserve_consts && crate::object_graph::path_or_ancestor_in(&self.const_paths, k)
+                if preserve_consts && crate::object_graph::path_or_ancestor_in(&self.const_paths, &k)
                 {
                     consts.push(rel.to_string());
                 }
@@ -2296,12 +2292,10 @@ impl<'f> ExecContext<'f> {
     ) -> Result<(), RuntimeError> {
         let is_local = dest.starts_with(ARG_RANGE_START);
         let dest_dot = format!("{dest}.");
-        let stale_keys: Vec<String> = self
-            .memory
-            .keys()
-            .filter(|k| *k == dest || k.starts_with(&dest_dot))
-            .cloned()
-            .collect();
+        let mut stale_keys = self.memory.keys_with_prefix(&dest_dot);
+        if self.memory.contains_key(dest) {
+            stale_keys.push(dest.to_string());
+        }
         for k in stale_keys {
             self.memory.remove(&k);
             if !is_local {
@@ -2330,7 +2324,7 @@ impl<'f> ExecContext<'f> {
             if self.funcs.contracts.contains_key(&expected) {
                 verify_contract_against(
                     self.funcs,
-                    &self.memory,
+                    &self.memory.materialize(),
                     &self.const_paths,
                     dest,
                     hint_parts,
@@ -2463,8 +2457,7 @@ impl<'f> ExecContext<'f> {
                 }
                 if let Ok(resolved) = self.resolve_path(expr) {
                     let resolved_dot = format!("{resolved}.");
-                    if self.memory.contains_key(&resolved)
-                        || self.memory.keys().any(|k| k.starts_with(&resolved_dot))
+                    if self.memory.has_key_or_prefix(&resolved, &resolved_dot)
                     {
                         return Ok(None);
                     }
@@ -2823,7 +2816,7 @@ impl<'f> ExecContext<'f> {
         for (local_key, contract_path) in &contract_checks {
             if let Err(err) = verify_contract_against(
                 self.funcs,
-                &self.memory,
+                &self.memory.materialize(),
                 &self.const_paths,
                 local_key,
                 contract_path,
@@ -2993,8 +2986,7 @@ impl<'f> ExecContext<'f> {
             let base = format!("__arg.{ev}");
             // Clear any stale diagnostic fields from an earlier recover with the same variable name
             let prefix_dot = format!("{base}.");
-            self.memory
-                .retain(|k, _| k != &base && !k.starts_with(&prefix_dot));
+            self.memory.remove_exact_and_prefix(&base, &prefix_dot);
             self.memory
                 .insert(base.clone(), Value::str(err.message.clone()));
             self.memory
@@ -4791,7 +4783,7 @@ impl<'f> ExecContext<'f> {
                             ));
                         }
                     };
-                    let path = resolve_key(&self.memory, &base, visible_text(&key));
+                    let path = resolve_key_cow(&self.memory, &base, visible_text(&key));
                     if self.in_lambda && !path.starts_with(ARG_RANGE_START) {
                         return Err(self.lambda_uncaptured_write_error(&base));
                     }
@@ -5189,7 +5181,7 @@ impl<'f> ExecContext<'f> {
                             })?;
                             val_stack.push(val);
                         } else {
-                            let full_path = resolve_key(&self.memory, &base, visible_text(&key));
+                            let full_path = resolve_key_cow(&self.memory, &base, visible_text(&key));
                             let val = self.memory.get(&full_path).cloned().ok_or_else(|| {
                                 RuntimeError::with_code(
                                     "name.undefined",
@@ -5494,10 +5486,7 @@ impl<'f> ExecContext<'f> {
             }
             let raw_dot = format!("{raw}.");
             if self.funcs.declared_boundaries.contains(&raw)
-                || self
-                    .memory
-                    .keys()
-                    .any(|k| k == &raw || k.starts_with(&raw_dot))
+                || self.memory.has_key_or_prefix(&raw, &raw_dot)
             {
                 return Ok(raw);
             }
@@ -5505,10 +5494,7 @@ impl<'f> ExecContext<'f> {
             let resolved = self.resolve_path(target)?;
             let resolved_dot = format!("{resolved}.");
             if !self.funcs.declared_boundaries.contains(&resolved)
-                && !self
-                    .memory
-                    .keys()
-                    .any(|k| k == &resolved || k.starts_with(&resolved_dot))
+                && !self.memory.has_key_or_prefix(&resolved, &resolved_dot)
             {
                 return Ok(raw);
             }
@@ -5549,10 +5535,7 @@ impl<'f> ExecContext<'f> {
                 .as_ref()
                 .is_some_and(|p| resolved_path.starts_with(&format!("{p}.")));
         let resolved_exists = resolved_path != raw
-            && (self
-                .memory
-                .keys()
-                .any(|k| k == &resolved_path || k.starts_with(&resolved_dot))
+            && (self.memory.has_key_or_prefix(&resolved_path, &resolved_dot)
                 || self
                     .funcs
                     .module_funcs
@@ -5578,10 +5561,7 @@ impl<'f> ExecContext<'f> {
                     || qualifier.is_some()
                     || self.funcs.has_any_global(selector))
                     && !self.memory.contains_key(&resolved_path))
-                || self
-                    .memory
-                    .keys()
-                    .any(|k| k == &raw || k.starts_with(&raw_dot))
+                || self.memory.has_key_or_prefix(&raw, &raw_dot)
             {
                 return Ok(raw);
             }
@@ -5716,8 +5696,7 @@ impl<'f> ExecContext<'f> {
             && !prefix.starts_with(ARG_RANGE_START)
             && !matches!(prefix.as_str(), "stdin" | "stdout" | "stderr" | "this")
             && !prefix.starts_with("muton")
-            && !self.memory.contains_key(&prefix)
-            && !self.memory.keys().any(|k| k.starts_with(&format!("{prefix}.")))
+            && !self.memory.has_key_or_prefix(&prefix, &format!("{prefix}."))
         {
             return Err(RuntimeError::with_code(
                 "name.undefined",
@@ -5768,31 +5747,29 @@ impl<'f> ExecContext<'f> {
                 Value::array(lines.into_iter().map(Value::str).collect())
             }
             "ls" | "objects" => {
-                let keys: Vec<Value> = self
-                    .memory
-                    .keys()
-                    .filter(|k| *k == &prefix || k.starts_with(&prefix_dot))
-                    .map(|k| Value::str(display_path(k)))
-                    .collect();
+                let mut keys: Vec<Value> = Vec::new();
+                if self.memory.contains_key(&prefix) {
+                    keys.push(Value::str(display_path(&prefix)));
+                }
+                for k in self.memory.keys_with_prefix(&prefix_dot) {
+                    keys.push(Value::str(display_path(&k)));
+                }
                 Value::array(keys)
             }
             "count" => match self.memory.get(&prefix) {
                 Some(Value::Array(items)) => Value::Int(items.len() as i64),
                 _ => {
-                    let count = self
-                        .memory
-                        .keys()
-                        .filter(|k| *k == &prefix || k.starts_with(&prefix_dot))
-                        .count() as i64;
-                    Value::Int(count)
+                    let count = usize::from(self.memory.contains_key(&prefix))
+                        + self.memory.keys_with_prefix(&prefix_dot).len();
+                    Value::Int(count as i64)
                 }
             },
             "keys" => {
                 let keys: Vec<Value> = self
                     .memory
-                    .keys()
-                    .filter_map(|k| k.strip_prefix(&prefix_dot))
-                    .map(|rel| Value::str(decode_key(rel)))
+                    .keys_with_prefix(&prefix_dot)
+                    .into_iter()
+                    .filter_map(|k| k.strip_prefix(&prefix_dot).map(|rel| Value::str(decode_key(rel))))
                     .collect();
                 Value::array(keys)
             }
@@ -5812,7 +5789,7 @@ impl<'f> ExecContext<'f> {
                         ))
                     }
                 };
-                let full_key = resolve_key(&self.memory, &prefix, key);
+                let full_key = resolve_key_cow(&self.memory, &prefix, key);
                 self.check_writable(&full_key)?;
                 if self.funcs.contract_protected_fields.contains_key(&full_key) {
                     return Err(RuntimeError::with_code(
@@ -5832,14 +5809,7 @@ impl<'f> ExecContext<'f> {
             "len" => match self.memory.get(&prefix) {
                 Some(Value::Array(items)) => Value::Int(items.len() as i64),
                 Some(Value::String(s)) => Value::Int(visible_text(s).chars().count() as i64),
-                _ => {
-                    let count = self
-                        .memory
-                        .keys()
-                        .filter(|k| k.starts_with(&prefix_dot))
-                        .count() as i64;
-                    Value::Int(count)
-                }
+                _ => Value::Int(self.memory.keys_with_prefix(&prefix_dot).len() as i64),
             },
             "push" => {
                 let item = args.first().cloned().ok_or_else(|| {
@@ -5865,7 +5835,7 @@ impl<'f> ExecContext<'f> {
                     }
                 }
             }
-            "serialize" => crate::serializer::serialize_object(&self.memory, &prefix, args)
+            "serialize" => crate::serializer::serialize_object(&self.memory.materialize(), &prefix, args)
                 .map_err(RuntimeError::new)?,
             "restore" => {
                 self.check_writable(&prefix)?;
@@ -5953,7 +5923,7 @@ impl<'f> ExecContext<'f> {
                 match kind {
                     UmlKind::Object => {
                         if let Some(diagram) = render_runtime_object_uml(
-                            &self.memory,
+                            &self.memory.materialize(),
                             self.funcs,
                             &prefix,
                             &self.engine_id,
@@ -6383,7 +6353,7 @@ impl<'f> ExecContext<'f> {
     ) -> Result<(), RuntimeError> {
         verify_contract_against(
             self.funcs,
-            &self.memory,
+            &self.memory.materialize(),
             &self.const_paths,
             target_path,
             contract_path,
@@ -6629,12 +6599,12 @@ pub(crate) fn verify_contract_against_deferred(
 }
 
 /// Members below `path`, by relative path.
-fn capture_entries(memory: &BTreeMap<String, Value>, path: &str) -> Vec<(String, Value)> {
+fn capture_entries(memory: &WorkingMemory, path: &str) -> Vec<(String, Value)> {
     let dot = format!("{path}.");
     memory
-        .range(dot.clone()..)
-        .take_while(|(k, _)| k.starts_with(&dot))
-        .map(|(k, v)| (k[dot.len()..].to_string(), v.clone()))
+        .entries_with_prefix(&dot)
+        .into_iter()
+        .map(|(k, v)| (k[dot.len()..].to_string(), v))
         .collect()
 }
 

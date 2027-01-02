@@ -23,6 +23,7 @@ mod state_file;
 pub mod stdio;
 pub mod value;
 pub mod wasm_plugin;
+pub mod working_memory;
 #[cfg(test)]
 mod name_resolution_tests;
 

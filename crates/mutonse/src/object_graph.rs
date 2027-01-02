@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use muton_lang::ast::{FuncDecl, Visibility};
 use muton_lang::ir::IrProgram;
@@ -49,8 +50,8 @@ pub struct GraphNode {
     pub id: usize,
     pub parent: Option<usize>,
     pub label: String,
-    pub snapshot: BTreeMap<String, Value>,
-    pub frozen_paths: BTreeSet<String>,
+    pub snapshot: Arc<BTreeMap<String, Value>>,
+    pub frozen_paths: Arc<BTreeSet<String>>,
     /// Present only on nodes created by boundary disposal so Undo/Redo restores metadata & funcs.
     pub disposed: Option<DisposedBoundary>,
 }
@@ -64,9 +65,9 @@ pub struct ObjectGraph {
     path_visibility: BTreeMap<String, Visibility>,
     extensible_namespaces: BTreeSet<String>,
     shared_namespaces: BTreeSet<String>,
-    const_paths: BTreeSet<String>,
+    const_paths: Arc<BTreeSet<String>>,
     /// Variables declared with `strict var` (ADR-018: exclusive lock on both reads and writes).
-    strict_paths: BTreeSet<String>,
+    strict_paths: Arc<BTreeSet<String>>,
     /// Per-path latest `(hlc, origin_engine_id)` for deterministic LWW conflict resolution.
     path_hlc: BTreeMap<String, (u64, String)>,
     /// Active transaction savepoint indices into `nodes` (adjusted automatically on trim).
@@ -95,8 +96,8 @@ impl ObjectGraph {
             id: 0,
             parent: None,
             label: "root".to_string(),
-            snapshot: BTreeMap::new(),
-            frozen_paths: BTreeSet::new(),
+            snapshot: Arc::new(BTreeMap::new()),
+            frozen_paths: Arc::new(BTreeSet::new()),
             disposed: None,
         };
         Self {
@@ -106,8 +107,8 @@ impl ObjectGraph {
             path_visibility: BTreeMap::new(),
             extensible_namespaces: BTreeSet::new(),
             shared_namespaces: BTreeSet::new(),
-            const_paths: BTreeSet::new(),
-            strict_paths: BTreeSet::new(),
+            const_paths: Arc::new(BTreeSet::new()),
+            strict_paths: Arc::new(BTreeSet::new()),
             path_hlc: BTreeMap::new(),
             tx_stack: Vec::new(),
             max_history: Some(DEFAULT_MAX_HISTORY),
@@ -246,7 +247,7 @@ impl ObjectGraph {
 
     /// Freeze paths read from a state file, as part of the restored version.
     pub fn freeze_restored(&mut self, paths: Vec<String>) {
-        self.nodes[self.cursor].frozen_paths.extend(paths);
+        Arc::make_mut(&mut self.nodes[self.cursor].frozen_paths).extend(paths);
     }
 
     pub fn is_shared(&self, path: &str) -> bool {
@@ -254,7 +255,7 @@ impl ObjectGraph {
     }
 
     pub fn mark_const(&mut self, path: impl Into<String>) {
-        self.const_paths.insert(path.into());
+        Arc::make_mut(&mut self.const_paths).insert(path.into());
     }
 
     pub fn is_const(&self, path: &str) -> bool {
@@ -262,11 +263,16 @@ impl ObjectGraph {
     }
 
     pub fn const_paths(&self) -> BTreeSet<String> {
-        self.const_paths.clone()
+        (*self.const_paths).clone()
+    }
+
+    /// O(1) shared snapshot of `const` paths (CoW via `Arc`).
+    pub fn const_paths_arc(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(&self.const_paths)
     }
 
     pub fn mark_strict(&mut self, path: impl Into<String>) {
-        self.strict_paths.insert(path.into());
+        Arc::make_mut(&mut self.strict_paths).insert(path.into());
     }
 
     pub fn is_strict(&self, path: &str) -> bool {
@@ -274,11 +280,21 @@ impl ObjectGraph {
     }
 
     pub fn strict_paths(&self) -> BTreeSet<String> {
-        self.strict_paths.clone()
+        (*self.strict_paths).clone()
+    }
+
+    /// O(1) shared snapshot of `strict` paths (CoW via `Arc`).
+    pub fn strict_paths_arc(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(&self.strict_paths)
     }
 
     pub fn frozen_paths(&self) -> BTreeSet<String> {
-        self.current_node().frozen_paths.clone()
+        (*self.current_node().frozen_paths).clone()
+    }
+
+    /// O(1) shared snapshot of `frozen` paths (CoW via `Arc`).
+    pub fn frozen_paths_arc(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(&self.current_node().frozen_paths)
     }
 
     pub fn is_frozen(&self, path: &str) -> bool {
@@ -375,7 +391,12 @@ impl ObjectGraph {
 
     /// Clone current memory state for isolated block execution (Step 4).
     pub fn clone_working_copy(&self) -> BTreeMap<String, Value> {
-        self.current_node().snapshot.clone()
+        (*self.current_node().snapshot).clone()
+    }
+
+    /// O(1) shared CoW snapshot of the current Object Graph state (ADR-027 / Track 3).
+    pub fn snapshot_arc(&self) -> Arc<BTreeMap<String, Value>> {
+        Arc::clone(&self.current_node().snapshot)
     }
 
     /// Attach block outputs to the Object Graph, creating a new version node (Step 6).
@@ -390,7 +411,7 @@ impl ObjectGraph {
         changes: BTreeMap<String, Value>,
         deletes: BTreeSet<String>,
     ) -> usize {
-        let frozen = self.current_node().frozen_paths.clone();
+        let frozen = self.frozen_paths();
         self.attach_full(label, changes, deletes, frozen)
     }
 
@@ -411,7 +432,7 @@ impl ObjectGraph {
                 self.path_visibility.remove(k);
                 self.path_hlc.remove(k);
             }
-            let mut frozen = self.current_node().frozen_paths.clone();
+            let mut frozen = self.frozen_paths();
             frozen.retain(|p| p != prefix && !p.starts_with(&prefix_dot));
             self.attach_full(format!("peer_leave:{prefix}"), BTreeMap::new(), deletes, frozen);
         }
@@ -445,13 +466,18 @@ impl ObjectGraph {
 
         if !keep_history && self.tx_stack.is_empty() && self.cursor + 1 == self.nodes.len() {
             let cur = &mut self.nodes[self.cursor];
-            for del in deletes {
-                cur.snapshot.remove(&del);
+            if !deletes.is_empty() || !changes.is_empty() {
+                let snap = Arc::make_mut(&mut cur.snapshot);
+                for del in deletes {
+                    snap.remove(&del);
+                }
+                for (k, v) in changes {
+                    snap.insert(k, v);
+                }
             }
-            for (k, v) in changes {
-                cur.snapshot.insert(k, v);
+            if *cur.frozen_paths != frozen_paths {
+                cur.frozen_paths = Arc::new(frozen_paths);
             }
-            cur.frozen_paths = frozen_paths;
             cur.label = label.into();
             cur.id = id;
             cur.disposed = None;
@@ -463,13 +489,22 @@ impl ObjectGraph {
             self.nodes.truncate(self.cursor + 1);
         }
 
-        let mut next_snapshot = self.current_node().snapshot.clone();
-        for del in deletes {
-            next_snapshot.remove(&del);
+        let mut next_snapshot = Arc::clone(&self.current_node().snapshot);
+        if !deletes.is_empty() || !changes.is_empty() {
+            let snap = Arc::make_mut(&mut next_snapshot);
+            for del in deletes {
+                snap.remove(&del);
+            }
+            for (k, v) in changes {
+                snap.insert(k, v);
+            }
         }
-        for (k, v) in changes {
-            next_snapshot.insert(k, v);
-        }
+
+        let next_frozen = if *self.current_node().frozen_paths == frozen_paths {
+            Arc::clone(&self.current_node().frozen_paths)
+        } else {
+            Arc::new(frozen_paths)
+        };
 
         let parent = Some(self.current_node().id);
 
@@ -478,7 +513,7 @@ impl ObjectGraph {
             parent,
             label: label.into(),
             snapshot: next_snapshot,
-            frozen_paths,
+            frozen_paths: next_frozen,
             disposed: None,
         });
         self.cursor = self.nodes.len() - 1;
@@ -568,13 +603,16 @@ impl ObjectGraph {
         prefix: &str,
         funcs: DisposedBoundaryFuncs,
     ) -> (usize, u64) {
-        let mut next_snapshot = self.current_node().snapshot.clone();
-        let before = next_snapshot.len();
-        next_snapshot.retain(|k, _| !Self::matches_prefix(k, prefix));
-        let removed_count = before - next_snapshot.len();
+        let mut next_snapshot = Arc::clone(&self.current_node().snapshot);
+        let snap_mut = Arc::make_mut(&mut next_snapshot);
+        let before = snap_mut.len();
+        snap_mut.retain(|k, _| !Self::matches_prefix(k, prefix));
+        let removed_count = before - snap_mut.len();
 
-        let mut frozen_paths = self.current_node().frozen_paths.clone();
-        frozen_paths.retain(|p| !Self::matches_prefix(p, prefix));
+        let mut frozen_paths = Arc::clone(&self.current_node().frozen_paths);
+        if frozen_paths.iter().any(|p| Self::matches_prefix(p, prefix)) {
+            Arc::make_mut(&mut frozen_paths).retain(|p| !Self::matches_prefix(p, prefix));
+        }
 
         let mut visibilities = BTreeMap::new();
         self.path_visibility.retain(|k, v| {
@@ -604,7 +642,7 @@ impl ObjectGraph {
             }
         });
         let mut const_paths = BTreeSet::new();
-        self.const_paths.retain(|k| {
+        Arc::make_mut(&mut self.const_paths).retain(|k| {
             if Self::matches_prefix(k, prefix) {
                 const_paths.insert(k.clone());
                 false
@@ -613,7 +651,7 @@ impl ObjectGraph {
             }
         });
         let mut strict_paths = BTreeSet::new();
-        self.strict_paths.retain(|k| {
+        Arc::make_mut(&mut self.strict_paths).retain(|k| {
             if Self::matches_prefix(k, prefix) {
                 strict_paths.insert(k.clone());
                 false
@@ -671,8 +709,11 @@ impl ObjectGraph {
         self.extensible_namespaces
             .extend(d.extensible_namespaces.clone());
         self.shared_namespaces.extend(d.shared_namespaces.clone());
-        self.const_paths.extend(d.const_paths.clone());
-        self.strict_paths.extend(d.strict_paths.clone());
+        self.const_paths
+            .iter()
+            .next();
+        Arc::make_mut(&mut self.const_paths).extend(d.const_paths.clone());
+        Arc::make_mut(&mut self.strict_paths).extend(d.strict_paths.clone());
         self.path_hlc.extend(d.hlcs.clone());
         if d.prev_generation == 0 {
             self.disposed_generations.remove(&d.prefix);
@@ -689,9 +730,9 @@ impl ObjectGraph {
             .retain(|k| !Self::matches_prefix(k, &d.prefix));
         self.shared_namespaces
             .retain(|k| !Self::matches_prefix(k, &d.prefix));
-        self.const_paths
+        Arc::make_mut(&mut self.const_paths)
             .retain(|k| !Self::matches_prefix(k, &d.prefix));
-        self.strict_paths
+        Arc::make_mut(&mut self.strict_paths)
             .retain(|k| !Self::matches_prefix(k, &d.prefix));
         self.path_hlc
             .retain(|k, _| !Self::matches_prefix(k, &d.prefix));
@@ -745,8 +786,8 @@ impl ObjectGraph {
             id: self.current_node().id,
             parent: None,
             label: "committed".to_string(),
-            snapshot: self.current_node().snapshot.clone(),
-            frozen_paths: self.current_node().frozen_paths.clone(),
+            snapshot: Arc::clone(&self.current_node().snapshot),
+            frozen_paths: Arc::clone(&self.current_node().frozen_paths),
             disposed: None,
         };
         self.nodes = vec![committed];
@@ -757,7 +798,7 @@ impl ObjectGraph {
 
     /// Return a cloned snapshot of all objects at the current cursor.
     pub fn snapshot(&self) -> BTreeMap<String, Value> {
-        self.current_node().snapshot.clone()
+        (*self.current_node().snapshot).clone()
     }
 
     /// Return `(node_id, label, is_current)` for every node in the history buffer.
@@ -805,12 +846,21 @@ impl ObjectGraph {
     pub fn purge_prefix_everywhere(&mut self, prefix: &str) -> usize {
         let mut removed = 0;
         for (idx, node) in self.nodes.iter_mut().enumerate() {
-            let before = node.snapshot.len();
-            node.snapshot.retain(|k, _| !Self::matches_prefix(k, prefix));
-            if idx == self.cursor {
-                removed = before - node.snapshot.len();
+            if node.snapshot.keys().any(|k| Self::matches_prefix(k, prefix)) {
+                let snap = Arc::make_mut(&mut node.snapshot);
+                let before = snap.len();
+                snap.retain(|k, _| !Self::matches_prefix(k, prefix));
+                if idx == self.cursor {
+                    removed = before - snap.len();
+                }
             }
-            node.frozen_paths.retain(|p| !Self::matches_prefix(p, prefix));
+            if node
+                .frozen_paths
+                .iter()
+                .any(|p| Self::matches_prefix(p, prefix))
+            {
+                Arc::make_mut(&mut node.frozen_paths).retain(|p| !Self::matches_prefix(p, prefix));
+            }
         }
         self.path_visibility
             .retain(|k, _| !Self::matches_prefix(k, prefix));
@@ -818,10 +868,12 @@ impl ObjectGraph {
             .retain(|k| !Self::matches_prefix(k, prefix));
         self.shared_namespaces
             .retain(|k| !Self::matches_prefix(k, prefix));
-        self.const_paths
-            .retain(|k| !Self::matches_prefix(k, prefix));
-        self.strict_paths
-            .retain(|k| !Self::matches_prefix(k, prefix));
+        if self.const_paths.iter().any(|k| Self::matches_prefix(k, prefix)) {
+            Arc::make_mut(&mut self.const_paths).retain(|k| !Self::matches_prefix(k, prefix));
+        }
+        if self.strict_paths.iter().any(|k| Self::matches_prefix(k, prefix)) {
+            Arc::make_mut(&mut self.strict_paths).retain(|k| !Self::matches_prefix(k, prefix));
+        }
         self.path_hlc
             .retain(|k, _| !Self::matches_prefix(k, prefix));
         removed
@@ -850,7 +902,7 @@ impl ObjectGraph {
         if !changes.is_empty() {
             if self.is_pristine() {
                 self.nodes[0].label = "restored_root".to_string();
-                self.nodes[0].snapshot = changes;
+                self.nodes[0].snapshot = Arc::new(changes);
             } else {
                 self.attach("restored", changes);
             }

@@ -6,10 +6,6 @@
 //! written as `ESC <hex code point> ;`. Ordinary keys are stored unchanged.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::ops::Bound;
-
-use crate::value::Value;
 
 const ESC: char = '\u{1}';
 
@@ -82,18 +78,13 @@ pub fn display_path(path: &str) -> Cow<'_, str> {
 
 /// Path that `base[key]` means: the member whose key is exactly `key` if there is one,
 /// then a nested member (`o["a.b"]` for `o.a.b`), then any member that `:keys` lists as `key`.
-pub fn resolve_key(memory: &BTreeMap<String, Value>, base: &str, key: &str) -> String {
+pub fn resolve_key_cow(memory: &crate::working_memory::WorkingMemory, base: &str, key: &str) -> String {
     let exact = format!("{base}.{}", encode_key(key));
     if !key.contains('.') {
         return exact;
     }
     let inside = format!("{exact}.");
-    let exact_exists = memory.contains_key(&exact)
-        || memory
-            .range::<str, _>((Bound::Included(inside.as_str()), Bound::Unbounded))
-            .next()
-            .is_some_and(|(k, _)| k.starts_with(&inside));
-    if exact_exists {
+    if memory.has_key_or_prefix(&exact, &inside) {
         return exact;
     }
     let nested = format!("{base}.{key}");
@@ -102,11 +93,9 @@ pub fn resolve_key(memory: &BTreeMap<String, Value>, base: &str, key: &str) -> S
     }
     let under = format!("{base}.");
     memory
-        .range::<str, _>((Bound::Included(under.as_str()), Bound::Unbounded))
-        .map(|(k, _)| k)
-        .take_while(|k| k.starts_with(&under))
+        .keys_with_prefix(&under)
+        .into_iter()
         .find(|k| k.contains(ESC) && decode_key(&k[under.len()..]) == key)
-        .cloned()
         .unwrap_or(nested)
 }
 

@@ -5,7 +5,9 @@
 //! via LLVM's JIT execution engine. Dynamic operations (strings, streams, arrays)
 //! transparently fall back to the interpreter executor.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use muton_lang::ir::IrBlock;
 
@@ -35,7 +37,7 @@ impl ExecutionMode {
 /// Dispatch a block to the chosen execution backend.
 pub fn execute_block_with_mode(
     block: &IrBlock,
-    working_copy: BTreeMap<String, Value>,
+    working_copy: Arc<BTreeMap<String, Value>>,
     const_paths: BTreeSet<String>,
     frozen_paths: BTreeSet<String>,
     mode: ExecutionMode,
@@ -68,7 +70,7 @@ pub fn execute_block_with_mode(
 #[cfg(not(feature = "llvm-jit"))]
 fn execute_llvm_jit(
     _block: &IrBlock,
-    _working_copy: BTreeMap<String, Value>,
+    _working_copy: Arc<BTreeMap<String, Value>>,
     _const_paths: BTreeSet<String>,
     _frozen_paths: BTreeSet<String>,
     _engine_id: &str,
@@ -83,7 +85,7 @@ fn execute_llvm_jit(
 #[cfg(feature = "llvm-jit")]
 fn execute_llvm_jit(
     block: &IrBlock,
-    working_copy: BTreeMap<String, Value>,
+    working_copy: Arc<BTreeMap<String, Value>>,
     const_paths: BTreeSet<String>,
     frozen_paths: BTreeSet<String>,
     engine_id: &str,
